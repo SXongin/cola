@@ -4,6 +4,36 @@
 
 use std::io::BufRead;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unique_temp_name(kind: &str) -> String {
+    format!(
+        ".cola-acp-{kind}-{}-{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn parent_and_leaf(
+    relative: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<(std::path::PathBuf, std::ffi::OsString), String> {
+    let Some(leaf) = relative.file_name().map(std::ffi::OsStr::to_os_string) else {
+        return Err(format!("`{}` names a directory", path.display()));
+    };
+    let parent = relative
+        .parent()
+        .unwrap_or(std::path::Path::new(""))
+        .to_path_buf();
+    Ok((parent, leaf))
+}
+
 /// Read only the requested 1-based line range from a verified file handle.
 /// Skipped lines are consumed without buffering, and once the requested range
 /// is complete the rest of the file is never read or decoded.
@@ -143,44 +173,132 @@ mod platform {
             return Err(format!("`{}` is not a regular file", path.display()));
         }
         super::verify_open_file(anchor, path, &file, false)?;
-        if line.is_none() && limit.is_none() {
+        let read_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let (content, file) = if line.is_none() && limit.is_none() {
             let mut content = String::new();
             let mut file = file;
             file.read_to_string(&mut content)
                 .map_err(|error| format!("could not read `{}`: {error}", path.display()))?;
-            return Ok(content);
+            (content, file)
+        } else {
+            let mut reader = std::io::BufReader::new(file);
+            let content = super::read_line_range(&mut reader, line, limit)
+                .map_err(|error| format!("could not read `{}`: {error}", path.display()))?;
+            (content, reader.into_inner())
+        };
+        verify_opened_at_root(&root, &relative, &file, read_flags, path)?;
+        Ok(content)
+    }
+
+    fn prepare_temp_file(
+        root: &OwnedFd,
+        parent_fd: &OwnedFd,
+        parent_relative: &Path,
+        existing_mode: Option<rustix::fs::Mode>,
+        content: &str,
+        path: &Path,
+    ) -> Result<(File, String, OFlags), String> {
+        let temp_name = super::unique_temp_name("write");
+        let temp_fd = openat2(
+            parent_fd,
+            &temp_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o644),
+            ResolveFlags::empty(),
+        )
+        .map_err(|error| format!("could not create temp for `{}`: {error}", path.display()))?;
+        let mut temp = File::from(temp_fd);
+        if let Some(mode) = existing_mode
+            && let Err(error) = rustix::fs::fchmod(&temp, mode)
+        {
+            let _ = rustix::fs::unlinkat(parent_fd, &temp_name, rustix::fs::AtFlags::empty());
+            return Err(format!(
+                "could not set permissions on `{}`: {error}",
+                path.display()
+            ));
         }
-        let mut reader = std::io::BufReader::new(file);
-        super::read_line_range(&mut reader, line, limit)
-            .map_err(|error| format!("could not read `{}`: {error}", path.display()))
+        if let Err(error) = temp.write_all(content.as_bytes()) {
+            let _ = rustix::fs::unlinkat(parent_fd, &temp_name, rustix::fs::AtFlags::empty());
+            return Err(format!("could not write `{}`: {error}", path.display()));
+        }
+        let temp_relative = if parent_relative.as_os_str().is_empty() {
+            PathBuf::from(&temp_name)
+        } else {
+            parent_relative.join(&temp_name)
+        };
+        let read_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        if let Err(error) = verify_opened_at_root(root, &temp_relative, &temp, read_flags, path) {
+            let _ = rustix::fs::unlinkat(parent_fd, &temp_name, rustix::fs::AtFlags::empty());
+            return Err(error);
+        }
+        Ok((temp, temp_name, read_flags))
     }
 
     pub(crate) fn write_file_verified(anchor: &Path, path: &Path, content: &str) -> Result<(), String> {
         let root = open_anchor(anchor)?;
         let relative = relative_to_anchor(anchor, path)?;
-        if relative.as_os_str().is_empty() {
-            return Err(format!("`{}` names the anchor directory", path.display()));
-        }
-        let fd = openat2(
+        let (parent_relative, leaf) = super::parent_and_leaf(&relative, path)?;
+        let parent_arg = if parent_relative.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent_relative.as_path()
+        };
+        let parent_fd = openat2(
             &root,
-            &relative,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::from_bits_truncate(0o644),
+            parent_arg,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
             resolve_flags(),
         )
-        .map_err(|error| format!("could not open `{}`: {error}", path.display()))?;
-        let mut file = File::from(fd);
-        let meta = file
-            .metadata()
-            .map_err(|error| format!("could not inspect `{}`: {error}", path.display()))?;
-        if !meta.is_file() {
-            return Err(format!("`{}` is not a regular file", path.display()));
+        .map_err(|error| format!("could not open parent of `{}`: {error}", path.display()))?;
+        let existing_mode = match rustix::fs::statat(&parent_fd, &leaf, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        {
+            Ok(stat) => {
+                if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
+                    return Err(format!("`{}` is not a regular file", path.display()));
+                }
+                Some(rustix::fs::Mode::from_bits_truncate(stat.st_mode & 0o777))
+            }
+            Err(error) if error == rustix::io::Errno::NOENT => None,
+            Err(error) => return Err(format!("could not inspect `{}`: {error}", path.display())),
+        };
+        let backup_name = existing_mode.map(|_| super::unique_temp_name("backup"));
+        let (temp, temp_name, read_flags) =
+            prepare_temp_file(&root, &parent_fd, &parent_relative, existing_mode, content, path)?;
+        if let Some(backup) = &backup_name
+            && let Err(error) = rustix::fs::linkat(
+                &parent_fd,
+                &leaf,
+                &parent_fd,
+                backup,
+                rustix::fs::AtFlags::empty(),
+            )
+        {
+            let _ = rustix::fs::unlinkat(&parent_fd, &temp_name, rustix::fs::AtFlags::empty());
+            return Err(format!("could not back up `{}`: {error}", path.display()));
         }
-        super::verify_open_file(anchor, path, &file, true)?;
-        file.set_len(0)
-            .map_err(|error| format!("could not truncate `{}`: {error}", path.display()))?;
-        file.write_all(content.as_bytes())
-            .map_err(|error| format!("could not write `{}`: {error}", path.display()))?;
+        if let Err(error) = rustix::fs::renameat(&parent_fd, &temp_name, &parent_fd, &leaf) {
+            let _ = rustix::fs::unlinkat(&parent_fd, &temp_name, rustix::fs::AtFlags::empty());
+            if let Some(backup) = &backup_name {
+                let _ = rustix::fs::unlinkat(&parent_fd, backup, rustix::fs::AtFlags::empty());
+            }
+            return Err(format!("could not replace `{}`: {error}", path.display()));
+        }
+        if let Err(error) = verify_opened_at_root(&root, &relative, &temp, read_flags, path) {
+            let rollback = match &backup_name {
+                Some(backup) => rustix::fs::renameat(&parent_fd, backup, &parent_fd, &leaf)
+                    .map_err(|restore| format!("{error}; restoring `{}` failed: {restore}", path.display())),
+                None => rustix::fs::unlinkat(&parent_fd, &leaf, rustix::fs::AtFlags::empty())
+                    .map_err(|restore| format!("{error}; removing `{}` failed: {restore}", path.display())),
+            };
+            return Err(match rollback {
+                Ok(()) => error,
+                Err(error) => error,
+            });
+        }
+        if let Some(backup) = &backup_name {
+            let _ = rustix::fs::unlinkat(&parent_fd, backup, rustix::fs::AtFlags::empty());
+        }
         Ok(())
     }
 
@@ -359,48 +477,132 @@ mod platform {
             return Err(format!("`{}` is not a regular file", path.display()));
         }
         super::verify_open_file(anchor, path, &file, false)?;
-        if line.is_none() && limit.is_none() {
+        let read_flags =
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NOFOLLOW_ANY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let (content, file) = if line.is_none() && limit.is_none() {
             let mut content = String::new();
             let mut file = file;
             file.read_to_string(&mut content)
                 .map_err(|error| format!("could not read `{}`: {error}", path.display()))?;
-            return Ok(content);
+            (content, file)
+        } else {
+            let mut reader = std::io::BufReader::new(file);
+            let content = super::read_line_range(&mut reader, line, limit)
+                .map_err(|error| format!("could not read `{}`: {error}", path.display()))?;
+            (content, reader.into_inner())
+        };
+        verify_opened_at_root(&root, &relative, &file, read_flags, path)?;
+        Ok(content)
+    }
+
+    fn prepare_temp_file(
+        root: &OwnedFd,
+        parent_fd: &OwnedFd,
+        parent_relative: &Path,
+        existing_mode: Option<rustix::fs::Mode>,
+        content: &str,
+        path: &Path,
+    ) -> Result<(File, String, OFlags), String> {
+        let temp_name = super::unique_temp_name("write");
+        let temp_fd = rustix::fs::openat(
+            parent_fd,
+            &temp_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o644),
+        )
+        .map_err(|error| format!("could not create temp for `{}`: {error}", path.display()))?;
+        let mut temp = File::from(temp_fd);
+        if let Some(mode) = existing_mode
+            && let Err(error) = rustix::fs::fchmod(&temp, mode)
+        {
+            let _ = rustix::fs::unlinkat(parent_fd, &temp_name, rustix::fs::AtFlags::empty());
+            return Err(format!(
+                "could not set permissions on `{}`: {error}",
+                path.display()
+            ));
         }
-        let mut reader = std::io::BufReader::new(file);
-        super::read_line_range(&mut reader, line, limit)
-            .map_err(|error| format!("could not read `{}`: {error}", path.display()))
+        if let Err(error) = temp.write_all(content.as_bytes()) {
+            let _ = rustix::fs::unlinkat(parent_fd, &temp_name, rustix::fs::AtFlags::empty());
+            return Err(format!("could not write `{}`: {error}", path.display()));
+        }
+        let temp_relative = if parent_relative.as_os_str().is_empty() {
+            PathBuf::from(&temp_name)
+        } else {
+            parent_relative.join(&temp_name)
+        };
+        let read_flags =
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NOFOLLOW_ANY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        if let Err(error) = verify_opened_at_root(root, &temp_relative, &temp, read_flags, path) {
+            let _ = rustix::fs::unlinkat(parent_fd, &temp_name, rustix::fs::AtFlags::empty());
+            return Err(error);
+        }
+        Ok((temp, temp_name, read_flags))
     }
 
     pub(crate) fn write_file_verified(anchor: &Path, path: &Path, content: &str) -> Result<(), String> {
         let root = open_anchor(anchor)?;
         let relative = relative_to_anchor(anchor, path)?;
-        if relative.as_os_str().is_empty() {
-            return Err(format!("`{}` names the anchor directory", path.display()));
-        }
-        let fd = rustix::fs::openat(
+        let (parent_relative, leaf) = super::parent_and_leaf(&relative, path)?;
+        let parent_arg = if parent_relative.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent_relative.as_path()
+        };
+        let parent_fd = rustix::fs::openat(
             &root,
-            &relative,
-            OFlags::WRONLY
-                | OFlags::CREATE
-                | OFlags::NOFOLLOW
-                | OFlags::NOFOLLOW_ANY
-                | OFlags::NONBLOCK
-                | OFlags::CLOEXEC,
-            Mode::from_bits_truncate(0o644),
+            parent_arg,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW_ANY | OFlags::CLOEXEC,
+            Mode::empty(),
         )
-        .map_err(|error| format!("could not open `{}`: {error}", path.display()))?;
-        let mut file = File::from(fd);
-        let meta = file
-            .metadata()
-            .map_err(|error| format!("could not inspect `{}`: {error}", path.display()))?;
-        if !meta.is_file() {
-            return Err(format!("`{}` is not a regular file", path.display()));
+        .map_err(|error| format!("could not open parent of `{}`: {error}", path.display()))?;
+        let existing_mode = match rustix::fs::statat(&parent_fd, &leaf, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        {
+            Ok(stat) => {
+                if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
+                    return Err(format!("`{}` is not a regular file", path.display()));
+                }
+                Some(rustix::fs::Mode::from_bits_truncate(stat.st_mode & 0o777))
+            }
+            Err(error) if error == rustix::io::Errno::NOENT => None,
+            Err(error) => return Err(format!("could not inspect `{}`: {error}", path.display())),
+        };
+        let backup_name = existing_mode.map(|_| super::unique_temp_name("backup"));
+        let (temp, temp_name, read_flags) =
+            prepare_temp_file(&root, &parent_fd, &parent_relative, existing_mode, content, path)?;
+        if let Some(backup) = &backup_name
+            && let Err(error) = rustix::fs::linkat(
+                &parent_fd,
+                &leaf,
+                &parent_fd,
+                backup,
+                rustix::fs::AtFlags::empty(),
+            )
+        {
+            let _ = rustix::fs::unlinkat(&parent_fd, &temp_name, rustix::fs::AtFlags::empty());
+            return Err(format!("could not back up `{}`: {error}", path.display()));
         }
-        super::verify_open_file(anchor, path, &file, true)?;
-        file.set_len(0)
-            .map_err(|error| format!("could not truncate `{}`: {error}", path.display()))?;
-        file.write_all(content.as_bytes())
-            .map_err(|error| format!("could not write `{}`: {error}", path.display()))?;
+        if let Err(error) = rustix::fs::renameat(&parent_fd, &temp_name, &parent_fd, &leaf) {
+            let _ = rustix::fs::unlinkat(&parent_fd, &temp_name, rustix::fs::AtFlags::empty());
+            if let Some(backup) = &backup_name {
+                let _ = rustix::fs::unlinkat(&parent_fd, backup, rustix::fs::AtFlags::empty());
+            }
+            return Err(format!("could not replace `{}`: {error}", path.display()));
+        }
+        if let Err(error) = verify_opened_at_root(&root, &relative, &temp, read_flags, path) {
+            let rollback = match &backup_name {
+                Some(backup) => rustix::fs::renameat(&parent_fd, backup, &parent_fd, &leaf)
+                    .map_err(|restore| format!("{error}; restoring `{}` failed: {restore}", path.display())),
+                None => rustix::fs::unlinkat(&parent_fd, &leaf, rustix::fs::AtFlags::empty())
+                    .map_err(|restore| format!("{error}; removing `{}` failed: {restore}", path.display())),
+            };
+            return Err(match rollback {
+                Ok(()) => error,
+                Err(error) => error,
+            });
+        }
+        if let Some(backup) = &backup_name {
+            let _ = rustix::fs::unlinkat(&parent_fd, backup, rustix::fs::AtFlags::empty());
+        }
         Ok(())
     }
 
