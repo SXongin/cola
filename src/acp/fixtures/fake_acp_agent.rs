@@ -62,10 +62,14 @@ fn main() {
     let mut cancel_update_always = false;
     let mut stall_after_method: Option<String> = None;
     let mut client_requests: Vec<String> = Vec::new();
+    let mut client_notifications: Vec<String> = Vec::new();
+    let mut client_notifications_after_response: Vec<String> = Vec::new();
+    let mut notifications_on_method: Vec<(String, String)> = Vec::new();
     let mut client_request_trigger = "session/prompt".to_string();
     let mut client_request_force_on: Option<String> = None;
     let mut client_request_next: Option<usize> = None;
     let mut client_request_session = String::new();
+    let mut client_request_request_id: Option<String> = None;
     let mut client_request_pending: HashMap<String, usize> = HashMap::new();
     let mut client_request_counter = 0u64;
     let mut client_request_terminal_id: Option<String> = None;
@@ -208,6 +212,21 @@ fn main() {
                     client_requests.push(request);
                 }
             }
+            "--client-notification" => {
+                if let Some(notification) = arguments.next() {
+                    client_notifications.push(notification);
+                }
+            }
+            "--client-notification-after-response" => {
+                if let Some(notification) = arguments.next() {
+                    client_notifications_after_response.push(notification);
+                }
+            }
+            "--notify-on-method" => {
+                if let (Some(method), Some(template)) = (arguments.next(), arguments.next()) {
+                    notifications_on_method.push((method, template));
+                }
+            }
             "--client-request-trigger" => {
                 if let Some(trigger) = arguments.next() {
                     client_request_trigger = trigger;
@@ -283,6 +302,18 @@ fn main() {
         if method.is_empty() {
             record(trace.as_deref(), &format!("client_response {line}"));
             client_responses_seen += 1;
+            for notification in &client_notifications_after_response {
+                if !send_client_notification(
+                    &mut stdout,
+                    trace.as_deref(),
+                    notification,
+                    &client_request_session,
+                    client_request_request_id.as_deref(),
+                    Some(line),
+                ) {
+                    return;
+                }
+            }
             if die_after_client_responses.is_some_and(|limit| client_responses_seen >= limit) {
                 if die_after_client_responses_delay_ms > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(
@@ -338,6 +369,7 @@ fn main() {
                                 &client_request_session,
                                 Some(line),
                                 client_request_terminal_id.as_deref(),
+                                client_request_request_id.as_deref(),
                                 &mut client_request_counter,
                                 &mut client_request_pending,
                             ) {
@@ -390,6 +422,7 @@ fn main() {
                 &session_id,
                 None,
                 client_request_terminal_id.as_deref(),
+                None,
                 &mut client_request_counter,
                 &mut client_request_pending,
             ) {
@@ -437,13 +470,41 @@ fn main() {
         let Some(id) = id_token(line) else {
             continue;
         };
+        let line_session = string_field(line, "sessionId").unwrap_or_default();
+        for (expected, template) in &notifications_on_method {
+            if expected == &method
+                && !send_client_notification(
+                    &mut stdout,
+                    trace.as_deref(),
+                    template,
+                    &line_session,
+                    Some(id),
+                    None,
+                )
+            {
+                return;
+            }
+        }
         if method == client_request_trigger
             && !client_requests.is_empty()
             && client_request_next.is_none()
             && client_request_pending.is_empty()
         {
             client_request_session = string_field(line, "sessionId").unwrap_or_default();
+            client_request_request_id = id_token(line).map(str::to_string);
             client_request_next = Some(0);
+            for notification in &client_notifications {
+                if !send_client_notification(
+                    &mut stdout,
+                    trace.as_deref(),
+                    notification,
+                    &client_request_session,
+                    client_request_request_id.as_deref(),
+                    None,
+                ) {
+                    return;
+                }
+            }
             if client_request_delay_ms > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(client_request_delay_ms));
             }
@@ -461,6 +522,7 @@ fn main() {
                     &client_request_session,
                     None,
                     client_request_terminal_id.as_deref(),
+                    client_request_request_id.as_deref(),
                     &mut client_request_counter,
                     &mut client_request_pending,
                 ) {
@@ -819,21 +881,19 @@ fn expand_placeholders(
     body
 }
 
-fn send_client_request(
-    stdout: &mut io::Stdout,
-    trace: Option<&str>,
-    templates: &[String],
-    index: usize,
+fn expand_request_placeholders(
+    template: &str,
     session_id: &str,
+    request_id_token: Option<&str>,
     last_response: Option<&str>,
     remembered_terminal_id: Option<&str>,
-    counter: &mut u64,
-    pending: &mut HashMap<String, usize>,
-) -> bool {
-    let Some(template) = templates.get(index) else {
-        return true;
-    };
+) -> String {
     let mut body = template.replace("{{sessionId}}", &escape(session_id));
+    let request_value = match request_id_token.map(str::trim) {
+        Some(token) if !token.is_empty() => token.to_string(),
+        _ => String::new(),
+    };
+    body = body.replace("{{requestId}}", &request_value);
     while let Some(start) = body.find("{{last.") {
         let rest = &body[start + 7..];
         let Some(end) = rest.find("}}") else {
@@ -851,6 +911,31 @@ fn send_client_request(
         let replacement = escape(&value);
         body.replace_range(start..start + 7 + end + 2, &replacement);
     }
+    body
+}
+
+fn send_client_request(
+    stdout: &mut io::Stdout,
+    trace: Option<&str>,
+    templates: &[String],
+    index: usize,
+    session_id: &str,
+    last_response: Option<&str>,
+    remembered_terminal_id: Option<&str>,
+    request_id_token: Option<&str>,
+    counter: &mut u64,
+    pending: &mut HashMap<String, usize>,
+) -> bool {
+    let Some(template) = templates.get(index) else {
+        return true;
+    };
+    let body = expand_request_placeholders(
+        template,
+        session_id,
+        request_id_token,
+        last_response,
+        remembered_terminal_id,
+    );
     let trimmed = body.trim();
     if !trimmed.starts_with('{') {
         return false;
@@ -864,6 +949,24 @@ fn send_client_request(
     }
     pending.insert(id, index);
     true
+}
+
+fn send_client_notification(
+    stdout: &mut io::Stdout,
+    trace: Option<&str>,
+    template: &str,
+    session_id: &str,
+    request_id_token: Option<&str>,
+    last_response: Option<&str>,
+) -> bool {
+    let body = expand_request_placeholders(template, session_id, request_id_token, last_response, None);
+    let trimmed = body.trim();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let frame = format!("{{\"jsonrpc\":\"2.0\",{}", &trimmed[1..]);
+    record(trace, &format!("client_notification {frame}"));
+    writeln!(stdout, "{frame}").is_ok() && stdout.flush().is_ok()
 }
 
 fn record(trace: Option<&str>, line: &str) {

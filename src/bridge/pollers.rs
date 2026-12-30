@@ -365,6 +365,86 @@ pub(crate) async fn resolve_location_form_target(
     }
 }
 
+/// Resolve the live inline host for one question, bounded by `timeout_ms`.
+/// URL consent cards are always standalone, so `force_standalone` skips the
+/// walk and returns `None`.
+pub(crate) async fn resolve_inline_host(
+    cards: &CardsHandle,
+    backend: &Arc<dyn crate::backend::Backend>,
+    session_id: &str,
+    directory: &str,
+    timeout_ms: u64,
+    force_standalone: bool,
+) -> Option<String> {
+    if force_standalone {
+        return None;
+    }
+    crate::bridge::bounded_call(&format!("inline host ({session_id})"), timeout_ms, async {
+        Ok::<_, crate::error::BridgeError>(
+            inline_host_session(cards, backend, session_id, Some(directory)).await,
+        )
+    })
+    .await
+    .and_then(Result::ok)
+    .flatten()
+}
+
+/// Resolve the standalone card target for one question: a request-scoped
+/// elicitation tries its initiating Session's Chat first when known, else the
+/// Host's main conversation; every other request resolves its own Session.
+pub(crate) async fn resolve_question_target(
+    sessions: &SessionsHandle,
+    cards: &CardsHandle,
+    backend: &Arc<dyn crate::backend::Backend>,
+    platform: &Arc<dyn crate::feishu::Platform>,
+    session_id: &str,
+    request_scoped: bool,
+    directory: &str,
+) -> Option<CardTarget> {
+    if !request_scoped {
+        return resolve_card_target(sessions, cards, backend, platform, session_id, directory).await;
+    }
+    if !session_id.is_empty()
+        && let Some(target) =
+            resolve_card_target(sessions, cards, backend, platform, session_id, directory).await
+    {
+        return Some(target);
+    }
+    resolve_host_main_target(sessions, platform).await
+}
+
+/// Resolve the Host's main conversation target for a request-scoped ACP
+/// elicitation that names no Session and whose initiating operation is
+/// unknown. It prefers the oldest mapped p2p/lobby Chat (the Host's primary
+/// conversation) and never broadcasts: exactly one target is returned.
+pub(crate) async fn resolve_host_main_target(
+    sessions: &SessionsHandle,
+    platform: &Arc<dyn crate::feishu::Platform>,
+) -> Option<CardTarget> {
+    let mapped = {
+        let store = sessions.store.lock().await;
+        let entries = store.all_entries();
+        entries
+            .iter()
+            .rev()
+            .find(|entry| !entry.is_group && entry.thread_key.thread_id == entry.thread_key.chat_id)
+            .or_else(|| {
+                entries
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.thread_key.thread_id == entry.thread_key.chat_id)
+            })
+            .or_else(|| entries.last())
+            .map(|entry| entry.thread_key.clone())
+    }?;
+    match target_for_thread(sessions, platform, &mapped).await {
+        ThreadTarget::ReplyTo(anchor) => Some(CardTarget::ReplyTo(anchor)),
+        ThreadTarget::Chat(chat_id) | ThreadTarget::UnresolvedTopic(chat_id) => {
+            Some(CardTarget::Chat(chat_id))
+        }
+    }
+}
+
 /// Find the session whose streaming card an inline permission/question should
 /// be shown on: `session_id` itself when it has a LIVE card, else the nearest
 /// ancestor that does. Sub-task child sessions carry their own id and have no

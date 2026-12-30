@@ -15,7 +15,7 @@ use crate::bridge::handler::CardActionResult;
 use crate::bridge::handles::{CardsHandle, FlowHandles, RequestsHandle, SessionsHandle};
 use crate::bridge::pollers::{
     CardTarget, LocationTarget, inline_host_session, mark_stale_cards, resolve_card_target,
-    resolve_location_form_target, run_is_over,
+    resolve_inline_host, resolve_location_form_target, resolve_question_target, run_is_over,
 };
 use crate::bridge::question::{QuestionState, stale_question_card};
 use crate::bridge::surfaces::{CompanionDelivery, StandaloneSurface, Surfaces};
@@ -894,15 +894,15 @@ impl RequestFlow {
             .map(|s| s.request().clone())
     }
 
-    /// Whether `req_id` is a remembered directory-owned request (a Location
-    /// Form). A late click whose state is gone cannot say, and needs no answer:
-    /// it takes the neutral classification path instead of a reply.
-    pub(crate) async fn is_location_question(&self, req_id: &str) -> bool {
-        self.question_state
-            .lock()
-            .await
-            .get(req_id)
-            .is_some_and(|state| state.request().is_location())
+    /// The remembered ownership flags of one question request: whether it is
+    /// a Location Form, an ACP request-scoped elicitation, or a URL consent
+    /// surface. A click whose state is gone reads all false.
+    async fn question_click_flags(&self, req_id: &str) -> (bool, bool, bool) {
+        let guard = self.question_state.lock().await;
+        match guard.get(req_id).map(|state| state.request()) {
+            Some(request) => (request.is_location(), request.is_request(), request.is_url()),
+            None => (false, false, false),
+        }
     }
 
     /// The durable push/dismissal state `/mcp` renders for `req_id`: `None`
@@ -1363,7 +1363,10 @@ impl RequestFlow {
     /// Warn once and skip a session-less request that can never name a card
     /// target (#489); a Location Form keeps its own path.
     async fn skip_unaddressable(&self, handles: &FlowHandles, req: &PendingRequest, dir: &str) -> bool {
-        if req.is_location() || handles.backend.is_addressable_session_id(req.session_id()) {
+        if req.is_location()
+            || req.is_request()
+            || handles.backend.is_addressable_session_id(req.session_id())
+        {
             return false;
         }
         let first = self
@@ -1627,7 +1630,7 @@ impl RequestFlow {
                         // placeholder. It never joins the per-session liveness
                         // set, the Instant Reminder, or the inline-host walk —
                         // only the message-pin registry, later.
-                        let location_form = req.is_location();
+                        let addressless = req.is_addressless();
                         // #489: a session id that cannot name a session at all
                         // (the `global` sentinel, an empty optional id) is a
                         // structural, terminal condition — no parent chain and
@@ -1639,7 +1642,7 @@ impl RequestFlow {
                         if self.skip_unaddressable(handles, req, dir).await {
                             continue;
                         }
-                        if !location_form {
+                        if !addressless {
                             wait_candidates.push((req.id().to_string(), req.session_id().to_string()));
                         }
                         // Both pin surfaces need the listed candidates: the
@@ -1647,7 +1650,9 @@ impl RequestFlow {
                         // registry's host message. A Location Form is collected
                         // here only for the message pin; the reminder loop below
                         // skips it (it has no Turn to own a reminder).
-                        if handles.waits.reminder.enabled() || handles.waits.message_pins.enabled() {
+                        if (handles.waits.reminder.enabled() || handles.waits.message_pins.enabled())
+                            && !(req.is_request() && req.session_id().is_empty())
+                        {
                             pin_candidates.push((req.clone(), dir.clone()));
                         }
                         // One span per request (ADR-0048): its `prepare`, its
@@ -2324,12 +2329,13 @@ impl RequestFlow {
         let walk_timeout_ms = self.list_timeout_ms.load(std::sync::atomic::Ordering::Relaxed);
         let resolved_target = crate::bridge::bounded_call_quiet(walk_timeout_ms, async {
             Ok::<_, crate::error::BridgeError>(
-                resolve_card_target(
+                resolve_question_target(
                     &handles.sessions,
                     &handles.cards,
                     &handles.backend,
                     &handles.platform,
                     req.session_id(),
+                    req.is_request(),
                     dir,
                 )
                 .await,
@@ -2380,18 +2386,16 @@ impl RequestFlow {
         // lands). The liveness check is re-run under the HOST's lock below, so
         // a `/card` read or a follow that committed in this window wins
         // instead of letting the insert land on a card that stopped being live.
-        let resolved_host = crate::bridge::bounded_call(
-            &format!("{} inline host ({})", self.kind.label(), req.session_id()),
+        let force_standalone = req.is_url();
+        let resolved_host = resolve_inline_host(
+            &handles.cards,
+            &handles.backend,
+            req.session_id(),
+            dir,
             self.list_timeout_ms.load(std::sync::atomic::Ordering::Relaxed),
-            async {
-                Ok::<_, crate::error::BridgeError>(
-                    inline_host_session(&handles.cards, &handles.backend, req.session_id(), Some(dir)).await,
-                )
-            },
+            force_standalone,
         )
-        .await
-        .and_then(Result::ok)
-        .flatten();
+        .await;
         // A fallback card is standalone: withdraw any block a previous pass
         // already inserted for this request before posting it, so exactly one
         // surface carries the controls (ADR-0102 / #1013).
@@ -2423,7 +2427,7 @@ impl RequestFlow {
         // replaces that CardSession during the read, the block must not land on
         // an accumulator that never received the explanation (issue #1023) —
         // the request stays unmarked and the next sweep drains the new card.
-        let (asked_at, drained_card) = if fallback_summary.is_some() {
+        let (asked_at, drained_card) = if fallback_summary.is_some() || force_standalone {
             (None, None)
         } else {
             match resolved_host.as_deref() {
@@ -4185,13 +4189,18 @@ impl RequestFlow {
         // `session_info("")` read). The card's own callback marker covers a
         // plain click; the remembered owner covers a form submit whose routing
         // was rebuilt from the button name without the extra field.
+        let (remembered_location, remembered_request, url_question) = self.question_click_flags(req_id).await;
         let location_form = value
             .get("location_form")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
-            || self.is_location_question(req_id).await;
+            || remembered_location;
+        let request_scoped = !location_form && remembered_request;
+        let url_question = !location_form && url_question;
         let owner = if location_form {
             crate::backend::types::RequestScope::Location
+        } else if request_scoped {
+            crate::backend::types::RequestScope::Request
         } else {
             crate::backend::types::RequestScope::Session
         };
@@ -4209,7 +4218,7 @@ impl RequestFlow {
         // through its handle counts too: a re-adopted card after a restart has
         // no accumulator, but its cached JSON still carries the block and the
         // ack can edit it in place.
-        let host = if location_form {
+        let host = if location_form || url_question {
             None
         } else if Turn::is_running(&handles.cards, session_id).await {
             Some(session_id.to_string())
@@ -4217,6 +4226,7 @@ impl RequestFlow {
             inline_host_session(&handles.cards, &handles.backend, session_id, directory).await
         };
         let inline = !location_form
+            && !url_question
             && (host.is_some()
                 || match clicked {
                     Some(message_id) => handles

@@ -580,6 +580,8 @@ pub struct QuestionInfo {
     pub required: bool,
     /// The link of an `external` field (not answerable; acknowledged).
     pub url: Option<String>,
+    /// The schema's declared default value for the field, when it carries one.
+    pub default_value: Option<FormValue>,
     /// The wire marked this field as a secret (`format: "password"`): its
     /// value must never be collected on a shared card, so the whole request
     /// is uncollectable with [`UncollectableReason::SecretInput`].
@@ -776,6 +778,11 @@ pub enum RequestScope {
     /// adapter maps its wire sentinel to this scope, and the bridge never
     /// reads that sentinel.
     Location,
+    /// An ACP request-scoped elicitation outside a Session (ADR-0147): it may
+    /// name the Session whose in-flight request initiated the operation when
+    /// the adapter knows it, else `session_id` is empty and the bridge routes
+    /// it to the Host's main conversation.
+    Request,
 }
 
 /// A pending question (V1) / form (V2) request: the AI asks the user one or
@@ -800,6 +807,9 @@ pub struct QuestionRequest {
     /// The elicitation's message (`metadata.message`); `None` unless the wire
     /// carried one.
     pub message: Option<String>,
+    /// The URL of a URL-mode elicitation consent surface (ADR-0147). When set,
+    /// the request has no answerable form fields and renders a consent card.
+    pub url: Option<String>,
 }
 
 impl QuestionRequest {
@@ -824,12 +834,46 @@ impl QuestionRequest {
             scope: RequestScope::Location,
             server,
             message,
+            url: None,
+        }
+    }
+
+    /// Build the neutral request for an ACP request-scoped elicitation
+    /// (ADR-0147). `session_id` is the initiating Session when the adapter
+    /// knows it, else empty (the bridge routes to the Host's main chat).
+    pub fn request_scoped(
+        id: impl Into<String>,
+        session_id: Option<&str>,
+        title: String,
+        questions: Vec<QuestionInfo>,
+        uncollectable: Option<UncollectableReason>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            session_id: session_id.unwrap_or_default().to_string(),
+            title,
+            questions,
+            uncollectable,
+            scope: RequestScope::Request,
+            server: None,
+            message: None,
+            url: None,
         }
     }
 
     /// Whether this request belongs to a directory rather than a Session.
     pub fn is_location(&self) -> bool {
         self.scope == RequestScope::Location
+    }
+
+    /// Whether this request is an ACP request-scoped elicitation.
+    pub fn is_request(&self) -> bool {
+        self.scope == RequestScope::Request
+    }
+
+    /// Whether this request is a URL consent surface.
+    pub fn is_url(&self) -> bool {
+        self.url.is_some()
     }
 
     /// A request cola cannot safely collect at all — a secret input, which
@@ -846,6 +890,7 @@ impl QuestionRequest {
             scope: RequestScope::Session,
             server: None,
             message: None,
+            url: None,
         }
     }
 }

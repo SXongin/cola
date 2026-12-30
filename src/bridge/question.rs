@@ -46,6 +46,23 @@ pub struct QuestionState {
     drafts: Vec<String>,
 }
 
+/// The initial draft a typed field starts with from its schema default.
+fn default_draft(question: &crate::backend::types::QuestionInfo) -> String {
+    use crate::backend::types::FormFieldKind;
+    if !matches!(
+        question.kind,
+        FormFieldKind::String | FormFieldKind::Number | FormFieldKind::Integer
+    ) {
+        return String::new();
+    }
+    question
+        .default_value
+        .as_ref()
+        .map(crate::backend::types::FormValue::to_strings)
+        .and_then(|mut values| (!values.is_empty()).then(|| values.remove(0)))
+        .unwrap_or_default()
+}
+
 /// The most characters a question's draft may hold: the answer box's own
 /// `max_length`, which only the CLIENT enforces — the bridge caps it again so a
 /// stale or hand-made submit cannot seed a value every later repaint must render
@@ -107,7 +124,7 @@ pub(crate) enum OptionPageMove {
 impl QuestionState {
     pub(crate) fn new(request: crate::backend::types::QuestionRequest, dir: String) -> Self {
         let slots = vec![None; request.questions.len()];
-        let drafts = vec![String::new(); request.questions.len()];
+        let drafts = request.questions.iter().map(default_draft).collect::<Vec<_>>();
         let option_pages = vec![0; request.questions.len()];
         Self {
             request,

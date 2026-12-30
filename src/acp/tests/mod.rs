@@ -10,6 +10,7 @@ use serde_json::json;
 
 mod agent;
 mod bridge;
+mod elicitation;
 mod host;
 mod permissions;
 mod session;
@@ -111,9 +112,10 @@ async fn initialize_sends_protocol_version_client_info_and_staged_capabilities()
             "terminal": true,
             "plan": {},
             "session": { "compaction": {} },
+            "elicitation": { "form": {}, "url": {} },
         })
     );
-    for unhandled in ["subagents", "elicitation", "auth"] {
+    for unhandled in ["subagents", "auth"] {
         assert!(
             caps.get(unhandled).is_none(),
             "unimplemented capability `{unhandled}` must not be advertised: {caps}"

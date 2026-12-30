@@ -3,7 +3,7 @@
 //! agent-driven `session/request_permission`, all routed through the neutral
 //! Permission model.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,11 +12,12 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::backend::types::{
-    PermissionDecision, PermissionOption, PermissionOptionKind, PermissionRequest, PermissionToolContext,
-    default_permission_options,
+    FormAnswer, PermissionDecision, PermissionOption, PermissionOptionKind, PermissionRequest,
+    PermissionToolContext, QuestionRequest, RequestScope, default_permission_options,
 };
 use crate::error::BridgeError;
 
+use super::elicitation::{self, ElicitationKind, ElicitationScope, FormSchema};
 use super::paths::RootSet;
 use super::session::AcpSessionStore;
 use super::terminal::{HostTerminals, TerminalCreate};
@@ -41,6 +42,36 @@ enum PermissionResponder {
     Host(oneshot::Sender<bool>),
     /// An agent's `session/request_permission`, waiting for its JSON-RPC result.
     Agent(oneshot::Sender<AgentPermissionAnswer>),
+}
+/// What an elicitation JSON-RPC handler receives back from the UI.
+enum ElicitationAnswer {
+    Accept(Option<serde_json::Map<String, Value>>),
+    Decline,
+    Cancel,
+}
+
+/// The synchronous outcome of registering an `elicitation/create` request.
+enum StartedElicitation {
+    Immediate(Result<Value, RpcError>),
+    Waiting(oneshot::Receiver<ElicitationAnswer>),
+}
+
+struct PendingElicitation {
+    request: QuestionRequest,
+    form: Option<FormSchema>,
+    elicitation_id: Option<String>,
+    responder: oneshot::Sender<ElicitationAnswer>,
+    delivery: ResponseDelivery,
+}
+
+#[derive(Default)]
+struct Elicitations {
+    pending: BTreeMap<String, PendingElicitation>,
+    /// Role/connection-unique URL elicitation ids still awaiting
+    /// `elicitation/complete`. Completing an unknown or already-completed id
+    /// is a no-op.
+    outstanding_urls: HashSet<String>,
+    closed: bool,
 }
 
 struct PendingPermission {
@@ -105,6 +136,13 @@ pub(crate) struct AcpHost {
     confirmations: Mutex<Confirmations>,
     cancel_clock: AtomicU64,
     next_confirmation: AtomicU64,
+    next_elicitation: AtomicU64,
+    elicitations: Mutex<Elicitations>,
+    /// Outgoing client-request id → initiating neutral Session id, so a
+    /// request-scoped elicitation carrying that `requestId` can route to the
+    /// Chat that started the operation. Shared with the client's request
+    /// starts.
+    request_origins: Arc<Mutex<HashMap<String, String>>>,
     terminals: HostTerminals,
     /// Optional test seam: pauses one permission step deterministically —
     /// either a reply/close after the pending entry is removed and before its
@@ -114,7 +152,17 @@ pub(crate) struct AcpHost {
 }
 
 impl AcpHost {
+    #[allow(dead_code)]
     pub(crate) fn with_nonce(sessions: Arc<AcpSessionStore>, generation: u64, nonce: &str) -> Self {
+        Self::with_nonce_and_origins(sessions, generation, nonce, Default::default())
+    }
+
+    pub(crate) fn with_nonce_and_origins(
+        sessions: Arc<AcpSessionStore>,
+        generation: u64,
+        nonce: &str,
+        request_origins: Arc<Mutex<HashMap<String, String>>>,
+    ) -> Self {
         Self {
             sessions,
             generation,
@@ -122,6 +170,9 @@ impl AcpHost {
             confirmations: Mutex::new(Confirmations::default()),
             cancel_clock: AtomicU64::new(0),
             next_confirmation: AtomicU64::new(0),
+            next_elicitation: AtomicU64::new(0),
+            elicitations: Mutex::new(Elicitations::default()),
+            request_origins,
             terminals: HostTerminals::new(generation),
             permission_gate: Mutex::new(None),
         }
@@ -153,24 +204,360 @@ impl AcpHost {
         result
     }
 
+    async fn await_elicitation_answer(
+        &self,
+        answer: oneshot::Receiver<ElicitationAnswer>,
+    ) -> Result<Value, RpcError> {
+        match answer.await {
+            Ok(ElicitationAnswer::Accept(Some(content))) => {
+                Ok(json!({ "action": "accept", "content": content }))
+            }
+            Ok(ElicitationAnswer::Accept(None)) => Ok(json!({ "action": "accept" })),
+            Ok(ElicitationAnswer::Decline) => Ok(json!({ "action": "decline" })),
+            Ok(ElicitationAnswer::Cancel) => Ok(json!({ "action": "cancel" })),
+            Err(_) => Err(RpcError::failed(
+                "ACP elicitation request was cancelled before an answer",
+            )),
+        }
+    }
+
+    fn start_elicitation(
+        &self,
+        params: &Value,
+        arrival: &RequestArrival,
+        delivery: ResponseDelivery,
+    ) -> StartedElicitation {
+        if self.elicitations.lock().expect("acp elicitations").closed {
+            return StartedElicitation::Immediate(Err(RpcError::failed("ACP host is shutting down")));
+        }
+        let parsed = match elicitation::decode(params) {
+            Ok(parsed) => parsed,
+            Err(error) => return StartedElicitation::Immediate(Err(error)),
+        };
+        let (scope, session_id) = match parsed.scope {
+            ElicitationScope::Session(wire_id) => {
+                match self.sessions.neutral_for_wire(self.generation, &wire_id) {
+                    Some((neutral, _cwd)) => (RequestScope::Session, Some(neutral)),
+                    None => {
+                        return StartedElicitation::Immediate(Err(RpcError::invalid_params(format!(
+                            "unknown ACP session `{wire_id}`"
+                        ))));
+                    }
+                }
+            }
+            ElicitationScope::Request(request_id) => {
+                let neutral = arrival
+                    .origin_session
+                    .clone()
+                    .or_else(|| {
+                        request_id.as_deref().and_then(|id| {
+                            self.request_origins
+                                .lock()
+                                .expect("acp request origins")
+                                .get(id)
+                                .cloned()
+                        })
+                    })
+                    .filter(|neutral| self.sessions.contains(neutral));
+                (RequestScope::Request, neutral)
+            }
+        };
+        let (questions, form, url, elicitation_id, uncollectable) = match parsed.mode {
+            ElicitationKind::Form(schema) => {
+                let uncollectable = elicitation::secret_uncollectable(&schema);
+                let questions = schema.fields.iter().map(|field| field.info.clone()).collect();
+                (questions, Some(schema), None, None, uncollectable)
+            }
+            ElicitationKind::Url { elicitation_id, url } => {
+                (Vec::new(), None, Some(url), Some(elicitation_id), None)
+            }
+        };
+        let sequence = self.next_elicitation.fetch_add(1, Ordering::SeqCst) + 1;
+        let request_id = format!("acp-elicitation-{}-{}-{sequence}", self.nonce, self.generation);
+        let request = QuestionRequest {
+            id: request_id.clone(),
+            session_id: session_id.unwrap_or_default(),
+            title: parsed.message,
+            questions,
+            uncollectable,
+            scope,
+            server: None,
+            message: None,
+            url,
+        };
+        let (reply, answer) = oneshot::channel();
+        {
+            let mut state = self.elicitations.lock().expect("acp elicitations");
+            if state.closed {
+                return StartedElicitation::Immediate(Err(RpcError::failed("ACP host is shutting down")));
+            }
+            if let Some(id) = &elicitation_id
+                && !state.outstanding_urls.insert(id.clone())
+            {
+                return StartedElicitation::Immediate(Err(RpcError::invalid_params(format!(
+                    "elicitationId `{id}` is already outstanding"
+                ))));
+            }
+            state.pending.insert(
+                request_id,
+                PendingElicitation {
+                    request,
+                    form,
+                    elicitation_id,
+                    responder: reply,
+                    delivery,
+                },
+            );
+        }
+        StartedElicitation::Waiting(answer)
+    }
+
+    /// Pending elicitation requests for the poll sweep (same directory routing
+    /// as agent permissions: a request with a Session is visible only through
+    /// that Session's directory; a session-less request-scoped one is visible
+    /// through any listed directory so the Host main conversation can receive
+    /// it).
+    pub(crate) fn list_questions(&self, directory: Option<&str>) -> Vec<QuestionRequest> {
+        let requests: Vec<QuestionRequest> = self
+            .elicitations
+            .lock()
+            .expect("acp elicitations")
+            .pending
+            .values()
+            .map(|pending| pending.request.clone())
+            .collect();
+        let Some(directory) = directory else {
+            return requests;
+        };
+        requests
+            .into_iter()
+            .filter(|request| {
+                if request.session_id.is_empty() {
+                    request.scope == RequestScope::Request
+                } else {
+                    self.sessions
+                        .session_info(&request.session_id)
+                        .is_some_and(|info| directories_match(&info.directory, directory))
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) async fn reply_question(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        answers: &[FormAnswer],
+    ) -> Result<(), BridgeError> {
+        let (pending, answer) = {
+            let mut state = self.elicitations.lock().expect("acp elicitations");
+            if state.closed {
+                return Err(unanswerable_elicitation(request_id));
+            }
+            let Some(pending) = state.pending.get(request_id) else {
+                return Err(not_pending_question(request_id));
+            };
+            if !pending.request.session_id.is_empty() && pending.request.session_id != session_id {
+                return Err(BridgeError::NotFound(format!(
+                    "ACP elicitation `{request_id}` does not belong to session `{session_id}`"
+                )));
+            }
+            let answer = if pending.request.is_url() {
+                ElicitationAnswer::Accept(None)
+            } else {
+                let Some(schema) = pending.form.as_ref() else {
+                    return Err(not_pending_question(request_id));
+                };
+                let content =
+                    elicitation::accept_content(schema, answers).map_err(|detail| BridgeError::Client {
+                        client: "acp",
+                        detail: format!("ACP elicitation `{request_id}` answer is invalid: {detail}"),
+                    })?;
+                ElicitationAnswer::Accept(Some(content))
+            };
+            let pending = state
+                .pending
+                .remove(request_id)
+                .ok_or_else(|| not_pending_question(request_id))?;
+            (pending, answer)
+        };
+        pending.responder.send(answer).map_err(|_| {
+            BridgeError::NotFound(format!(
+                "ACP elicitation `{request_id}` is no longer waiting for an answer"
+            ))
+        })?;
+        await_elicitation_delivery(request_id, pending.delivery).await
+    }
+
+    pub(crate) async fn reject_question(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<(), BridgeError> {
+        self.settle_elicitation(session_id, request_id, false, ElicitationAnswer::Decline)
+            .await
+    }
+
+    pub(crate) async fn cancel_question(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<(), BridgeError> {
+        self.settle_elicitation(session_id, request_id, false, ElicitationAnswer::Cancel)
+            .await
+    }
+
+    async fn settle_elicitation(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        _accept: bool,
+        answer: ElicitationAnswer,
+    ) -> Result<(), BridgeError> {
+        let pending = {
+            let mut state = self.elicitations.lock().expect("acp elicitations");
+            if state.closed {
+                return Err(unanswerable_elicitation(request_id));
+            }
+            let Some(pending) = state.pending.get(request_id) else {
+                return Err(not_pending_question(request_id));
+            };
+            if !pending.request.session_id.is_empty() && pending.request.session_id != session_id {
+                return Err(BridgeError::NotFound(format!(
+                    "ACP elicitation `{request_id}` does not belong to session `{session_id}`"
+                )));
+            }
+            let pending = state
+                .pending
+                .remove(request_id)
+                .ok_or_else(|| not_pending_question(request_id))?;
+            if let Some(id) = &pending.elicitation_id {
+                state.outstanding_urls.remove(id);
+            }
+            pending
+        };
+        pending.responder.send(answer).map_err(|_| {
+            BridgeError::NotFound(format!(
+                "ACP elicitation `{request_id}` is no longer waiting for an answer"
+            ))
+        })?;
+        await_elicitation_delivery(request_id, pending.delivery).await
+    }
+
+    /// Cancel every pending elicitation belonging to one Session (session
+    /// cancel/close/timeout), replying with ACP's `cancel` action. Returns the
+    /// number of requests cancelled.
+    pub(crate) async fn cancel_session_elicitations(&self, session_id: &str) -> Result<usize, BridgeError> {
+        let drained: Vec<(String, PendingElicitation)> = {
+            let mut state = self.elicitations.lock().expect("acp elicitations");
+            let ids: Vec<String> = state
+                .pending
+                .iter()
+                .filter(|(_, pending)| {
+                    !pending.request.session_id.is_empty() && pending.request.session_id == session_id
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut drained = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(pending) = state.pending.remove(&id) {
+                    if let Some(elicitation_id) = &pending.elicitation_id {
+                        state.outstanding_urls.remove(elicitation_id);
+                    }
+                    drained.push((id, pending));
+                }
+            }
+            drained
+        };
+        let count = drained.len();
+        let mut first_error = None;
+        for (request_id, pending) in drained {
+            let sent = pending.responder.send(ElicitationAnswer::Cancel).map_err(|_| {
+                BridgeError::NotFound(format!(
+                    "ACP elicitation `{request_id}` is no longer waiting for an answer"
+                ))
+            });
+            let delivered = await_elicitation_delivery(&request_id, pending.delivery).await;
+            if let Err(error) = sent.and(delivered)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(count),
+        }
+    }
+
+    /// Clear one URL elicitation by its agent-chosen `elicitationId`. Unknown
+    /// and already-completed ids are ignored, as ACP requires.
+    pub(crate) fn complete_elicitation(&self, elicitation_id: Option<&str>) {
+        let Some(elicitation_id) = elicitation_id.filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let cancel = {
+            let mut state = self.elicitations.lock().expect("acp elicitations");
+            if !state.outstanding_urls.remove(elicitation_id) {
+                return;
+            }
+            let key = state
+                .pending
+                .iter()
+                .find(|(_, pending)| pending.elicitation_id.as_deref() == Some(elicitation_id))
+                .map(|(key, _)| key.clone());
+            key.and_then(|key| state.pending.remove(&key))
+        };
+        if let Some(pending) = cancel {
+            let _ = pending.responder.send(ElicitationAnswer::Cancel);
+        }
+    }
+
+    /// Handle an agent notification addressed to this host.
+    pub(crate) fn handle_notification(&self, method: &str, params: &Value) {
+        if method == "elicitation/complete" {
+            self.complete_elicitation(params.get("elicitationId").and_then(Value::as_str));
+        }
+    }
+
     /// Whether `request_id` was minted by this exact connection generation.
     /// A current-generation id that has left the pending map is `NotFound`;
     /// an id from an older connection/generation is unanswerable.
     pub(crate) fn owns_request_id(&self, request_id: &str) -> bool {
         request_id.starts_with(&format!("acp-permission-{}-{}-", self.nonce, self.generation))
             || request_id.starts_with(&format!("acp-host-{}-{}-", self.nonce, self.generation))
+            || request_id.starts_with(&format!("acp-elicitation-{}-{}-", self.nonce, self.generation))
     }
 
     /// Stamp a `session/request_permission` frame's arrival at the transport
     /// frame receipt. The atomic clock is read FIRST, before any Session
     /// lookup or lock, so a concurrent cancellation can never be overtaken by
     /// a lookup between the arrival stamp and the cancellation epoch.
-    pub(crate) fn request_arrival_epoch(&self, method: &str, _params: &Value) -> RequestArrival {
+    pub(crate) fn request_arrival_epoch(&self, method: &str, params: &Value) -> RequestArrival {
+        if method == "elicitation/create" {
+            let request_id = match params.get("requestId") {
+                Some(Value::String(id)) => Some(id.clone()),
+                Some(Value::Number(id)) => Some(id.to_string()),
+                _ => None,
+            };
+            let origin_session = request_id.and_then(|id| {
+                self.request_origins
+                    .lock()
+                    .expect("acp request origins")
+                    .get(&id)
+                    .cloned()
+            });
+            return RequestArrival {
+                epoch: self.cancel_clock.load(Ordering::SeqCst),
+                origin_session,
+            };
+        }
         if method != "session/request_permission" {
             return RequestArrival::default();
         }
         RequestArrival {
             epoch: self.cancel_clock.load(Ordering::SeqCst),
+            origin_session: None,
         }
     }
 
@@ -198,6 +585,14 @@ impl AcpHost {
                 StartedPermission::Immediate(result) => result,
                 StartedPermission::Waiting(answer) => self.await_permission_answer(answer).await,
             },
+            "elicitation/create" => match self.start_elicitation(&params, &arrival, delivery) {
+                StartedElicitation::Immediate(result) => result,
+                StartedElicitation::Waiting(answer) => self.await_elicitation_answer(answer).await,
+            },
+            "elicitation/complete" => {
+                self.complete_elicitation(params.get("elicitationId").and_then(Value::as_str));
+                Ok(json!({}))
+            }
             other => Err(RpcError::method_not_found(other)),
         }
     }
@@ -507,6 +902,12 @@ impl AcpHost {
             state.closed = true;
             state.pending.clear();
             state.cancelling.clear();
+        }
+        {
+            let mut state = self.elicitations.lock().expect("acp elicitations");
+            state.closed = true;
+            state.pending.clear();
+            state.outstanding_urls.clear();
         }
         self.terminals.shutdown_all().await;
     }
@@ -978,6 +1379,26 @@ fn deliver_cancel(responder: PermissionResponder, request_id: &str) -> Result<()
 
 fn not_pending(request_id: &str) -> BridgeError {
     BridgeError::NotFound(format!("ACP permission request `{request_id}` is not pending"))
+}
+
+async fn await_elicitation_delivery(request_id: &str, delivery: ResponseDelivery) -> Result<(), BridgeError> {
+    delivery.wait().await.map_err(|detail| BridgeError::Client {
+        client: "acp",
+        detail: format!("ACP elicitation `{request_id}` answer was not delivered to the agent: {detail}"),
+    })
+}
+
+fn not_pending_question(request_id: &str) -> BridgeError {
+    BridgeError::NotFound(format!("ACP elicitation `{request_id}` is not pending"))
+}
+
+fn unanswerable_elicitation(request_id: &str) -> BridgeError {
+    BridgeError::Client {
+        client: "acp",
+        detail: format!(
+            "ACP agent process exited; pending elicitation `{request_id}` is no longer answerable"
+        ),
+    }
 }
 
 fn unanswerable_permission(request_id: &str) -> BridgeError {

@@ -570,6 +570,7 @@ impl RawForm {
             scope: crate::backend::types::RequestScope::Session,
             server: metadata.server,
             message: metadata.message,
+            url: None,
         }
     }
 }
@@ -663,8 +664,7 @@ impl RawFormField {
             options: options.into_iter().map(RawFormOption::into_neutral).collect(),
             custom,
             required,
-            url: None,
-            secret: false,
+            ..Default::default()
         };
         match self {
             RawFormField::String {
@@ -762,7 +762,7 @@ impl RawFormField {
                 custom: None,
                 required: false,
                 url: Some(url),
-                secret: false,
+                ..Default::default()
             },
         }
     }

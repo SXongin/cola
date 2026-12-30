@@ -969,6 +969,196 @@ pub(super) async fn reject_question_click(
     Some(r)
 }
 
+/// One click on a URL elicitation consent card: accept, decline or cancel.
+/// The three actions stay distinct through the backend seam so ACP replies
+/// with the matching `accept` / `decline` / `cancel` action; accept also
+/// returns the clickable target link in its completion card.
+pub(super) async fn url_elicitation_click(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &QuestionClick<'_>,
+) -> Option<CardActionResult> {
+    if !matches!(click.reply, "accept" | "decline" | "cancel") {
+        return None;
+    }
+    if flow.is_answered(&handles.requests, click.req_id).await {
+        return Some(
+            flow.answered_result(click.req_id)
+                .await
+                .unwrap_or_else(|| url_elicitation_fallback(click.inline)),
+        );
+    }
+    if let Some(result) = flow
+        .question_gate(click.req_id, click.directory, click.inline)
+        .await
+    {
+        return Some(result);
+    }
+    if !flow.try_mark_answered(&handles.requests, click.req_id).await {
+        return Some(
+            flow.answered_result(click.req_id)
+                .await
+                .unwrap_or_else(|| url_elicitation_fallback(click.inline)),
+        );
+    }
+    let Some(req) = flow.question_request(click.req_id).await else {
+        return Some(
+            flow.missing_after_claim(&handles.requests, click.req_id, click.directory, click.inline)
+                .await,
+        );
+    };
+    if !req.is_url() {
+        return Some(url_elicitation_fallback(click.inline));
+    }
+    let url = req.url.clone().unwrap_or_default();
+    let reservation = Turn::reserve_interaction_cut(
+        &handles.cards,
+        click.host.as_deref().unwrap_or(click.session_id),
+        click.req_id,
+    )
+    .await;
+    let reply = send_url_elicitation_action(handles, click).await;
+    if let Some(result) = settle_question_reply(
+        flow,
+        &handles.cards,
+        &handles.requests,
+        click.req_id,
+        click.kind,
+        reply,
+        reservation,
+        click.inline,
+        click.host,
+        click.session_id,
+        click.clicked,
+        click.reply != "accept",
+        click.scope,
+    )
+    .await
+    {
+        return Some(result);
+    }
+    let r = finish_url_elicitation_click(flow, handles, click, &url).await;
+    flow.remember_answered_result(click.req_id, &r).await;
+    Some(r)
+}
+
+fn url_elicitation_fallback(inline: bool) -> CardActionResult {
+    let mut r = result_card(
+        "⚠️ 链接请求处理失败",
+        "red",
+        "该链接请求已经处理或已失效，请使用最新卡片。",
+    );
+    if inline {
+        r.card = None;
+    }
+    r
+}
+
+async fn send_url_elicitation_action(
+    handles: &FlowHandles,
+    click: &QuestionClick<'_>,
+) -> crate::error::Result<()> {
+    match click.reply {
+        "accept" => {
+            reply_question_scoped(
+                &handles.backend,
+                click.session_id,
+                click.req_id,
+                Some(&[]),
+                click.directory,
+                click.scope,
+            )
+            .await
+        }
+        "decline" => {
+            reply_question_scoped(
+                &handles.backend,
+                click.session_id,
+                click.req_id,
+                None,
+                click.directory,
+                click.scope,
+            )
+            .await
+        }
+        "cancel" => {
+            cancel_question_scoped(&handles.backend, click.session_id, click.req_id, click.directory).await
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn finish_url_elicitation_click(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &QuestionClick<'_>,
+    url: &str,
+) -> CardActionResult {
+    let receipt = match click.reply {
+        "accept" => "✅ 已接受链接请求".to_string(),
+        "decline" => denied_receipt("链接请求"),
+        _ => "🚫 已取消链接请求".to_string(),
+    };
+    let cached = resolve_blocks(
+        flow,
+        &handles.cards,
+        &handles.requests,
+        click.host,
+        click.session_id,
+        Origin::Click {
+            clicked: click.clicked,
+        },
+        &[click.req_id.to_string()],
+        Residue::PerBlock(&|_| receipt.clone()),
+    )
+    .await;
+    let (title, template, body) = match click.reply {
+        "accept" => (
+            "✅ 已接受",
+            "green",
+            format!("已接受并打开外部链接请求：\n\n[{url}]({url})"),
+        ),
+        "decline" => ("🚫 已拒绝", "red", "已拒绝该外部链接请求。".to_string()),
+        _ => ("🚫 已取消", "grey", "已取消该外部链接请求。".to_string()),
+    };
+    let mut r = result_card(title, template, &body);
+    r.toast = Some(match click.reply {
+        "accept" => "已接受".to_string(),
+        "decline" => "已拒绝".to_string(),
+        _ => "已取消".to_string(),
+    });
+    settle_ack(
+        &handles.cards,
+        click.host,
+        click.session_id,
+        click.inline,
+        cached,
+        &mut r,
+    )
+    .await;
+    r
+}
+
+/// Cancel a pending question/elicitation without selecting decline (ACP's
+/// `cancel` action). A Location Form has no URL cancel surface here.
+pub(super) async fn cancel_question_scoped(
+    backend: &Arc<dyn crate::backend::Backend>,
+    session_id: &str,
+    req_id: &str,
+    directory: Option<&str>,
+) -> crate::error::Result<()> {
+    let Some(dir) = directory else {
+        return Err(crate::error::BridgeError::OpenCode(
+            "question card carries no directory".into(),
+        ));
+    };
+    backend
+        .clone()
+        .for_directory(dir)
+        .cancel_question(session_id, req_id)
+        .await
+}
+
 /// The typed drafts a switch submit carried. The card's one input is named
 /// `custom_<question index>`, so the name itself says which question the text
 /// belongs to — a stale card that was showing a different question open cannot

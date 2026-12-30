@@ -35,6 +35,14 @@
 > `context_window`, ACP `usage_update` maps `used`/`size`/`cost` into the
 > Session's own usage snapshot (never a foreign Session's or the model-keyed
 > window read), and the Turn Footer renders the reported cost unit.
+> **Amended (2026-12-31, #1596)**: ACP elicitation lands — initialize advertises
+> `elicitation` with `form` and `url`; form requests map flat primitive/enum/
+> required/default schemas onto the neutral Question/Form surface with answer
+> validation before `accept` content, URL requests render a consent card with
+> the full host and full URL (not clickable before explicit accept), and
+> `elicitation/complete` clears the matching idempotent `elicitationId`.
+> Request-scoped `requestId` elicitations route to the initiating Chat when the
+> adapter knows its Session, else the Host's main conversation.
 
 ## Context
 
@@ -411,3 +419,39 @@ ACP `usage_update` now feeds the neutral Token Usage and Turn Footer surfaces:
 - Fake-agent wire, Backend conformance and card tests cover usage-only,
   usage+cost, malformed/missing cost, non-USD units and present/absent footer
   rendering.
+
+
+## Update (2026-12-31, ticket #1596): ACP elicitation form and URL modes landed
+
+The staged client-capability declaration now also advertises `elicitation`
+with explicit `form` and `url` capability objects, together with their
+handlers:
+
+- `elicitation/create` requires a supported mode (`form` or `url`); any other
+  mode is refused with JSON-RPC `-32602` before a pending surface is created.
+  Form requests decode a flat object schema of string/number/integer/boolean/
+  enum (including titled `oneOf` and string multiselect) fields with titles,
+  descriptions, `required`, size/range constraints and `default` values. They
+  become session-backed or request-scoped `QuestionRequest`s with typed
+  `QuestionInfo` fields (defaults are shown and pre-seeded for typed inputs).
+  Card answers are validated for required fields, primitive kinds, enum
+  membership and ranges before any `accept` reply is sent; optional unanswered
+  fields omit unless a declared default fills them. Accepted forms reply
+  `{"action":"accept","content":{...}}`, rejects reply `decline`, and session
+  cancellation/close/timeout or the explicit cancel seam reply `cancel`.
+- URL requests require a valid absolute http(s) URL with a host and a non-empty
+  `elicitationId`. They render a dedicated consent card naming the full target
+  host (with any explicit port) and the full URL as non-clickable text before
+  explicit consent; the card offers accept, decline and cancel controls.
+  Accept replies `{"action":"accept"}` and returns a result card carrying the
+  clickable link; decline/cancel return their matching actions. cola never
+  prefetches or opens the URL on its own. The agent's `elicitation/complete`
+  notification clears the matching outstanding `elicitationId`; unknown and
+  replayed ids are ignored.
+- Session-scoped requests resolve through their ACP `sessionId` to the owning
+  Chat. A request-scoped elicitation's `requestId` maps to the Session whose
+  in-flight client request initiated the operation when known, routing to that
+  Session's Chat; otherwise it routes once to the Host's main conversation and
+  never broadcasts to unrelated Chats. Adapter `AgentCapabilities.questions`
+  now declares the session/questions surface (`QuestionMode::Session`), while
+  existing MCP elicitation and Location Form behavior stays unchanged.

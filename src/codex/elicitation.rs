@@ -477,6 +477,7 @@ fn action_required_question(elicitation: &Elicitation) -> QuestionRequest {
         scope: crate::backend::types::RequestScope::Session,
         server: None,
         message: None,
+        url: None,
     }
 }
 
@@ -555,6 +556,7 @@ fn question_from_elicitation(
         scope: crate::backend::types::RequestScope::Session,
         server: None,
         message: None,
+        url: None,
     })
 }
 
@@ -605,6 +607,7 @@ fn elicitation_field(name: &str, field: &Value, required: bool) -> Option<Questi
         custom: Some(custom),
         required,
         url: None,
+        default_value: None,
         secret,
     })
 }

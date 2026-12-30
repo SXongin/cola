@@ -162,7 +162,7 @@ pub(crate) async fn gather_snapshot(
         .chain(
             questions
                 .into_iter()
-                .filter(|q| q.session_id == session_id)
+                .filter(|q| q.session_id == session_id && !q.is_url())
                 .map(crate::bridge::request::kind::PendingRequest::Question),
         )
         .collect();
