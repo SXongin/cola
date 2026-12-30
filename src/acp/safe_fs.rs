@@ -2,6 +2,79 @@
 //! after resolution must fail closed instead of letting the operation escape
 //! the Root Set through a symlinked parent.
 
+use std::io::BufRead;
+
+/// Read only the requested 1-based line range from a verified file handle.
+/// Skipped lines are consumed without buffering, and once the requested range
+/// is complete the rest of the file is never read or decoded.
+fn read_line_range<R: BufRead>(
+    reader: &mut R,
+    line: Option<usize>,
+    limit: Option<usize>,
+) -> Result<String, String> {
+    let start = line.unwrap_or(1).max(1) - 1;
+    let end = limit.map(|limit| start.saturating_add(limit));
+    if end == Some(start) {
+        return Ok(String::new());
+    }
+    let mut index = 0usize;
+    let mut collected: Vec<String> = Vec::new();
+    let mut current: Option<Vec<u8>> = None;
+    let mut saw_any = false;
+    let mut ended_with_newline = false;
+    loop {
+        let consumed = {
+            let buffer = reader.fill_buf().map_err(|error| format!("I/O error: {error}"))?;
+            if buffer.is_empty() {
+                break;
+            }
+            saw_any = true;
+            let mut position = 0usize;
+            while position < buffer.len() {
+                let newline = buffer[position..].iter().position(|byte| *byte == b'\n');
+                let segment_end = newline.map_or(buffer.len(), |offset| position + offset);
+                let segment = &buffer[position..segment_end];
+                let in_range = index >= start && end.is_none_or(|end| index < end);
+                if !segment.is_empty() && in_range {
+                    current.get_or_insert_with(Vec::new).extend_from_slice(segment);
+                }
+                match newline {
+                    Some(offset) => {
+                        if in_range {
+                            let bytes = current.take().unwrap_or_default();
+                            let text = String::from_utf8(bytes)
+                                .map_err(|_| "file is not valid UTF-8".to_string())?;
+                            collected.push(text);
+                        }
+                        ended_with_newline = true;
+                        index += 1;
+                        if let Some(end) = end
+                            && index >= end
+                        {
+                            return Ok(collected.join("\n"));
+                        }
+                        position = position + offset + 1;
+                    }
+                    None => {
+                        position = buffer.len();
+                    }
+                }
+            }
+            position
+        };
+        reader.consume(consumed);
+    }
+    if let Some(bytes) = current {
+        if index >= start && end.is_none_or(|end| index < end) {
+            let text = String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".to_string())?;
+            collected.push(text);
+        }
+    } else if (ended_with_newline || !saw_any) && index >= start && end.is_none_or(|end| index < end) {
+        collected.push(String::new());
+    }
+    Ok(collected.join("\n"))
+}
+
 #[cfg(unix)]
 mod platform {
     use std::ffi::{OsStr, OsString};
@@ -39,7 +112,11 @@ mod platform {
         }
     }
 
-    pub(crate) fn read_file_verified(path: &Path) -> Result<String, String> {
+    pub(crate) fn read_file_verified(
+        path: &Path,
+        line: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<String, String> {
         let components = absolute_components(path)?;
         let (parent, name) = open_parent(&components, false)?;
         let fd = rustix::fs::openat(
@@ -49,17 +126,23 @@ mod platform {
             Mode::empty(),
         )
         .map_err(|error| format!("could not open `{}`: {error}", path.display()))?;
-        let mut file = File::from(fd);
+        let file = File::from(fd);
         let meta = file
             .metadata()
             .map_err(|error| format!("could not inspect `{}`: {error}", path.display()))?;
         if !meta.is_file() {
             return Err(format!("`{}` is not a regular file", path.display()));
         }
-        let mut content = String::new();
-        file.read_to_string(&mut content)
-            .map_err(|error| format!("could not read `{}`: {error}", path.display()))?;
-        Ok(content)
+        if line.is_none() && limit.is_none() {
+            let mut content = String::new();
+            let mut file = file;
+            file.read_to_string(&mut content)
+                .map_err(|error| format!("could not read `{}`: {error}", path.display()))?;
+            return Ok(content);
+        }
+        let mut reader = std::io::BufReader::new(file);
+        super::read_line_range(&mut reader, line, limit)
+            .map_err(|error| format!("could not read `{}`: {error}", path.display()))
     }
 
     pub(crate) fn write_file_verified(path: &Path, content: &str) -> Result<(), String> {
@@ -210,18 +293,30 @@ mod platform {
         }
     }
 
-    pub(crate) fn read_file_verified(path: &Path) -> Result<String, String> {
+    pub(crate) fn read_file_verified(
+        path: &Path,
+        line: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<String, String> {
         let (handles, parent_path, leaf) = open_parent_dirs(path, false)?;
         let full = parent_path.join(&leaf);
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&full)
             .map_err(|error| format!("could not open `{}`: {error}", full.display()))?;
         verify_regular(&file, &full)?;
-        let mut content = String::new();
-        file.read_to_string(&mut content)
+        if line.is_none() && limit.is_none() {
+            let mut content = String::new();
+            let mut file = file;
+            file.read_to_string(&mut content)
+                .map_err(|error| format!("could not read `{}`: {error}", full.display()))?;
+            drop(handles);
+            return Ok(content);
+        }
+        let mut reader = std::io::BufReader::new(file);
+        let content = super::read_line_range(&mut reader, line, limit)
             .map_err(|error| format!("could not read `{}`: {error}", full.display()))?;
         drop(handles);
         Ok(content)
@@ -408,7 +503,11 @@ mod platform {
         }
     }
 
-    pub(crate) fn read_file_verified(path: &Path) -> Result<String, String> {
+    pub(crate) fn read_file_verified(
+        path: &Path,
+        _line: Option<usize>,
+        _limit: Option<usize>,
+    ) -> Result<String, String> {
         Err(format!(
             "verified host filesystem access is unsupported on this platform (`{}`)",
             path.display()

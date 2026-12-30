@@ -122,6 +122,62 @@ async fn fs_callbacks_read_with_line_limit_and_create_missing_file_inside_root()
 }
 
 #[tokio::test]
+async fn fs_read_with_line_limit_does_not_decode_skipped_tail() {
+    use std::io::Write;
+
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let file = project.join("stream.txt");
+    let mut handle = std::fs::File::create(&file).expect("create stream file");
+    handle.write_all(b"first\n").expect("first line");
+    handle
+        .write_all(&vec![0xff; 256 * 1024])
+        .expect("invalid skipped tail");
+    drop(handle);
+    let args = script_args(&[(
+        "fs/read_text_file",
+        session_params(json!({
+            "path": file.to_string_lossy(),
+            "line": 1,
+            "limit": 1,
+        })),
+    )]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_trigger_stream_read").await;
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(responses[0]["result"]["content"], json!("first"), "{responses:?}");
+}
+
+#[test]
+fn safe_read_line_range_matches_file_slice_semantics() {
+    use super::super::safe_fs::read_file_verified;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("semantics.txt");
+    std::fs::write(&file, "a\nb\nc\n").expect("semantics file");
+    let read = |line, limit| read_file_verified(&file, line, limit).expect("read range");
+    assert_eq!(read(None, None), "a\nb\nc\n");
+    assert_eq!(read(Some(1), Some(1)), "a");
+    assert_eq!(read(Some(2), Some(2)), "b\nc");
+    assert_eq!(read(Some(2), None), "b\nc\n");
+    assert_eq!(read(Some(4), Some(1)), "");
+    assert_eq!(read(Some(1), Some(0)), "");
+
+    let no_trailing = dir.path().join("no-trailing.txt");
+    std::fs::write(&no_trailing, "x\ny").expect("no trailing file");
+    assert_eq!(
+        read_file_verified(&no_trailing, Some(2), Some(1)).expect("second line"),
+        "y"
+    );
+    assert_eq!(
+        read_file_verified(&no_trailing, None, None).expect("whole file"),
+        "x\ny"
+    );
+}
+
+#[tokio::test]
 async fn out_of_root_fs_write_confirms_and_rejection_returns_jsonrpc_error() {
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join("project");
@@ -1203,7 +1259,7 @@ fn safe_open_rejects_parent_swaps_for_read_and_write() {
     std::fs::remove_file(&read_target).expect("remove inside file");
     std::fs::remove_dir(project.join("sub")).expect("remove sub");
     symlink(&outside, project.join("sub")).expect("swap sub to symlink");
-    let error = read_file_verified(&read_target).expect_err("read must refuse a swapped parent");
+    let error = read_file_verified(&read_target, None, None).expect_err("read must refuse a swapped parent");
     assert!(
         error.contains("cannot open directory") || error.contains("could not open"),
         "{error}"
@@ -1281,7 +1337,7 @@ fn windows_safe_open_rejects_parent_and_leaf_reparse_points() {
     if symlink_dir(&outside, project.join("sub")).is_err() {
         return;
     }
-    read_file_verified(&read_target).expect_err("read must reject a reparse parent");
+    read_file_verified(&read_target, None, None).expect_err("read must reject a reparse parent");
 
     let write_target = project.join(".claude").join("settings.json");
     std::fs::remove_dir(project.join(".claude")).expect("remove claude");
