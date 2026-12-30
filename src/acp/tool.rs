@@ -119,10 +119,14 @@ pub(crate) fn apply_tool_update(call: &mut ToolCall, update: &Value) {
         call.output.raw = Some(raw_output.clone());
     }
     let mut items = current_items(call);
+    let location_items = update.get("locations").and_then(Value::as_array);
     if let Some(content) = update.get("content").and_then(Value::as_array) {
         items = decode_content(content);
+    } else if location_items.is_some() && edits_are_location_only(call) {
+        // The FileEdits detail was synthesized from the old locations, not
+        // from tool content; rebuilding from the new locations replaces it.
+        items.clear();
     }
-    let location_items = update.get("locations").and_then(Value::as_array);
     if let Some(locations) = location_items {
         call.locations = decode_locations(locations);
     }
@@ -276,6 +280,14 @@ fn current_items(call: &ToolCall) -> Vec<DecodedItem> {
         items.extend(edits.iter().cloned().map(DecodedItem::Diff));
     }
     items
+}
+
+fn edits_are_location_only(call: &ToolCall) -> bool {
+    matches!(
+        &call.detail,
+        ToolDetail::FileEdits(edits)
+            if !edits.is_empty() && edits.iter().all(|edit| edit.diff.is_none())
+    )
 }
 
 fn build_content(
