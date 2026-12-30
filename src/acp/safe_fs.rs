@@ -142,6 +142,7 @@ mod platform {
         if !meta.is_file() {
             return Err(format!("`{}` is not a regular file", path.display()));
         }
+        super::verify_open_file(anchor, path, &file, false)?;
         if line.is_none() && limit.is_none() {
             let mut content = String::new();
             let mut file = file;
@@ -175,11 +176,52 @@ mod platform {
         if !meta.is_file() {
             return Err(format!("`{}` is not a regular file", path.display()));
         }
+        super::verify_open_file(anchor, path, &file, true)?;
         file.set_len(0)
             .map_err(|error| format!("could not truncate `{}`: {error}", path.display()))?;
         file.write_all(content.as_bytes())
             .map_err(|error| format!("could not write `{}`: {error}", path.display()))?;
         Ok(())
+    }
+
+    fn verify_opened_at_root(
+        root: &OwnedFd,
+        relative: &Path,
+        file: &File,
+        flags: OFlags,
+        path: &Path,
+    ) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+
+        let fd = openat2(root, relative, flags, Mode::empty(), resolve_flags())
+            .map_err(|error| format!("`{}` is no longer inside the root set: {error}", path.display()))?;
+        let reopened = File::from(fd);
+        let opened = file
+            .metadata()
+            .map_err(|error| format!("could not inspect `{}`: {error}", path.display()))?;
+        let current = reopened
+            .metadata()
+            .map_err(|error| format!("could not inspect `{}`: {error}", path.display()))?;
+        if opened.dev() != current.dev() || opened.ino() != current.ino() {
+            return Err(format!("`{}` changed after open", path.display()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_open_file(
+        anchor: &Path,
+        path: &Path,
+        file: &File,
+        writable: bool,
+    ) -> Result<(), String> {
+        let root = open_anchor(anchor)?;
+        let relative = relative_to_anchor(anchor, path)?;
+        let flags = if writable {
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
+        } else {
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
+        };
+        verify_opened_at_root(&root, &relative, file, flags, path)
     }
 
     fn open_anchor(anchor: &Path) -> Result<OwnedFd, String> {
@@ -316,6 +358,7 @@ mod platform {
         if !meta.is_file() {
             return Err(format!("`{}` is not a regular file", path.display()));
         }
+        super::verify_open_file(anchor, path, &file, false)?;
         if line.is_none() && limit.is_none() {
             let mut content = String::new();
             let mut file = file;
@@ -353,11 +396,52 @@ mod platform {
         if !meta.is_file() {
             return Err(format!("`{}` is not a regular file", path.display()));
         }
+        super::verify_open_file(anchor, path, &file, true)?;
         file.set_len(0)
             .map_err(|error| format!("could not truncate `{}`: {error}", path.display()))?;
         file.write_all(content.as_bytes())
             .map_err(|error| format!("could not write `{}`: {error}", path.display()))?;
         Ok(())
+    }
+
+    fn verify_opened_at_root(
+        root: &OwnedFd,
+        relative: &Path,
+        file: &File,
+        flags: OFlags,
+        path: &Path,
+    ) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+
+        let fd = rustix::fs::openat(root, relative, flags, Mode::empty())
+            .map_err(|error| format!("`{}` is no longer inside the root set: {error}", path.display()))?;
+        let reopened = File::from(fd);
+        let opened = file
+            .metadata()
+            .map_err(|error| format!("could not inspect `{}`: {error}", path.display()))?;
+        let current = reopened
+            .metadata()
+            .map_err(|error| format!("could not inspect `{}`: {error}", path.display()))?;
+        if opened.dev() != current.dev() || opened.ino() != current.ino() {
+            return Err(format!("`{}` changed after open", path.display()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_open_file(
+        anchor: &Path,
+        path: &Path,
+        file: &File,
+        writable: bool,
+    ) -> Result<(), String> {
+        let root = open_anchor(anchor)?;
+        let relative = relative_to_anchor(anchor, path)?;
+        let flags = if writable {
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NOFOLLOW_ANY | OFlags::NONBLOCK | OFlags::CLOEXEC
+        } else {
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NOFOLLOW_ANY | OFlags::NONBLOCK | OFlags::CLOEXEC
+        };
+        verify_opened_at_root(&root, &relative, file, flags, path)
     }
 
     fn open_anchor(anchor: &Path) -> Result<OwnedFd, String> {
@@ -709,3 +793,13 @@ mod platform {
 }
 
 pub(crate) use platform::{VerifiedDir, read_file_verified, write_file_verified};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn verify_open_file(
+    anchor: &std::path::Path,
+    path: &std::path::Path,
+    file: &std::fs::File,
+    writable: bool,
+) -> Result<(), String> {
+    platform::verify_open_file(anchor, path, file, writable)
+}

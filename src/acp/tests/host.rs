@@ -1684,6 +1684,34 @@ fn safe_open_rejects_parent_swaps_for_read_and_write() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn safe_open_rejects_file_moved_outside_after_open() {
+    use super::super::safe_fs::verify_open_file;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = std::fs::canonicalize(dir.path())
+        .expect("canonical temp")
+        .join("project");
+    let outside = project.parent().expect("parent").join("outside-moved");
+    let parent = project.join("sub");
+    std::fs::create_dir_all(&parent).expect("project sub");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    let target = parent.join("secret.txt");
+    std::fs::write(&target, "inside").expect("inside file");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&target)
+        .expect("open target");
+    std::fs::rename(&parent, outside.join("sub")).expect("move parent outside root");
+    let error = verify_open_file(&project, &target, &file, true)
+        .expect_err("a file moved outside the root after open must fail closed");
+    assert!(
+        error.contains("no longer inside the root set") || error.contains("changed after open"),
+        "{error}"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn verified_terminal_dir_uses_opened_inode_after_path_swap() {
