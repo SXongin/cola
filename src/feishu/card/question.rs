@@ -774,7 +774,9 @@ fn question_elements_with(
             }
         }
 
-        if let Some(submit) = question_submit_button(questions, done, request_id, session_id, directory) {
+        if let Some(submit) =
+            question_submit_button(questions, done, current, request_id, session_id, directory)
+        {
             form.push(submit);
         }
         form.push(question_reject_button(
@@ -1162,6 +1164,7 @@ fn switch_button_with_label(
 fn question_submit_button(
     questions: &[crate::backend::types::QuestionInfo],
     done: &[bool],
+    current: Option<usize>,
     request_id: &str,
     session_id: &str,
     directory: &str,
@@ -1181,7 +1184,7 @@ fn question_submit_button(
     } else {
         "✅ 提交（跳过剩余）"
     };
-    Some(json!({
+    let mut button = json!({
         "tag": "button",
         "text": { "tag": "plain_text", "content": label },
         "type": "primary",
@@ -1192,7 +1195,21 @@ fn question_submit_button(
             "session_id": session_id,
             "directory": directory,
         },
-    }))
+    });
+    // Only the blank accept control submits: it can be the user's only way to
+    // send an edit to the open typed box (a prefilled default changed, or
+    // cleared), and a non-submit click carries no `form_value` on Feishu.
+    // Routing rides `name` because a real form submit may omit `action.value`;
+    // the skip control stays an ordinary non-submit action.
+    let open_typed = accept_without_required
+        && current.is_some_and(|index| questions.get(index).is_some_and(renders_typed_input));
+    if open_typed {
+        let from = current.unwrap_or(0);
+        button["form_action_type"] = json!("submit");
+        button["name"] = json!(submit_name("submitb", request_id, session_id, from));
+        button["value"]["from_index"] = json!(from);
+    }
+    Some(button)
 }
 
 /// The reject control every question block carries. One builder, so the
@@ -1425,6 +1442,32 @@ pub(crate) fn url_elicitation_host(url: &str) -> String {
     }
 }
 
+/// One agent-controlled line as an inline code span, so a bare URL can never
+/// become a GFM autolink and Markdown syntax stays literal. Empty lines stay
+/// empty to preserve paragraph breaks.
+fn neutralized_lines(text: &str) -> String {
+    text.split('\n')
+        .map(super::sanitize::inline_code_literal)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Bold title/message lines, each line's text neutralized as a code span so
+/// agent-supplied URLs or link syntax cannot become clickable before consent.
+fn neutralized_title(text: &str) -> String {
+    text.split('\n')
+        .map(|line| {
+            let code = super::sanitize::inline_code_literal(line);
+            if code.is_empty() {
+                String::new()
+            } else {
+                format!("**{code}**")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Build the URL-mode ACP elicitation consent card: the agent's message, the
 /// full target host and full URL, and explicit accept / decline / cancel
 /// controls. Rendering is pure — cola never prefetches or opens the URL, and
@@ -1439,14 +1482,9 @@ pub fn build_url_elicitation_card(
     let mut elements = Vec::new();
     if !req.title.is_empty() {
         let title = clip::clip(&req.title).cut(SurfaceBudget::chars(URL_ELICITATION_TEXT_MAX_CHARS));
-        let title = title
-            .split('\n')
-            .map(|line| format!("**{}**", super::sanitize::markdown_literal(line)))
-            .collect::<Vec<_>>()
-            .join("\n");
         elements.push(json!({
             "tag": "markdown",
-            "content": title,
+            "content": neutralized_title(&title),
         }));
     }
     let host =
@@ -1454,13 +1492,12 @@ pub fn build_url_elicitation_card(
     let host_line = if host.is_empty() {
         "**目标主机**：（无法解析）".to_string()
     } else {
-        format!("**目标主机**：{}", super::sanitize::markdown_literal(&host))
+        format!("**目标主机**：{}", super::sanitize::inline_code_literal(&host))
     };
     let display_url = clip::clip(url).cut(SurfaceBudget::chars(URL_ELICITATION_URL_MAX_CHARS));
-    // Literal Markdown escaping keeps the full URL visible while no bracket,
-    // parenthesis, backtick or tag sequence in it can become a clickable link
-    // before the explicit accept.
-    let escaped_url = super::sanitize::markdown_literal(&display_url);
+    // Code spans are opaque to Markdown and GFM bare-URL autolinking, so the
+    // full URL stays visible without becoming clickable before explicit accept.
+    let escaped_url = neutralized_lines(&display_url);
     elements.push(json!({
         "tag": "markdown",
         "content": format!("{host_line}\n\n**完整链接**：\n{escaped_url}"),
@@ -1515,13 +1552,13 @@ pub fn url_elicitation_summary(req: &crate::backend::types::QuestionRequest) -> 
     let title = clip::clip(&req.title).cut(SurfaceBudget::chars(URL_ELICITATION_TEXT_MAX_CHARS));
     let mut text = String::new();
     if !title.is_empty() {
-        text.push_str(&super::sanitize::markdown_literal(&title));
+        text.push_str(&neutralized_lines(&title));
     }
     if let Some(host) = host {
         if !text.is_empty() {
             text.push_str(" · ");
         }
-        text.push_str(&super::sanitize::markdown_literal(&host));
+        text.push_str(&super::sanitize::inline_code_literal(&host));
     }
     if text.is_empty() && req.url.is_some() {
         text.push_str("外部链接请求");
@@ -3104,6 +3141,68 @@ mod tests {
         card.to_string()
     }
 
+    /// Every `markdown` element's content on a card, so assertions can inspect
+    /// what the client actually parses instead of the JSON envelope.
+    fn markdown_contents(card: &serde_json::Value) -> Vec<String> {
+        fn walk(value: &serde_json::Value, out: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if map.get("tag").and_then(|tag| tag.as_str()) == Some("markdown")
+                        && let Some(content) = map.get("content").and_then(|c| c.as_str())
+                    {
+                        out.push(content.to_string());
+                    }
+                    for child in map.values() {
+                        walk(child, out);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for child in items {
+                        walk(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        walk(card, &mut out);
+        out
+    }
+
+    /// Markdown outside inline code spans, where GFM can autolink a bare URL
+    /// or a Markdown link can parse.
+    fn outside_code_spans(markdown: &str) -> String {
+        let mut outside = String::new();
+        let mut rest = markdown;
+        while let Some(start) = rest.find('`') {
+            outside.push_str(&rest[..start]);
+            let ticks = rest[start..].chars().take_while(|c| *c == '`').count();
+            let delimiter = "`".repeat(ticks);
+            let after = &rest[start + ticks..];
+            let Some(end) = after.find(&delimiter) else {
+                return outside;
+            };
+            rest = &after[end + ticks..];
+        }
+        outside.push_str(rest);
+        outside
+    }
+
+    /// No agent-controlled consent text may become a clickable bare URL or
+    /// Markdown link before the accept click: every URL must live inside an
+    /// inline code span.
+    fn assert_no_clickable_markdown(card: &serde_json::Value) {
+        for content in markdown_contents(card) {
+            let outside = outside_code_spans(&content);
+            for needle in ["http://", "https://", "www.", "]("] {
+                assert!(
+                    !outside.contains(needle),
+                    "clickable Markdown `{needle}` outside a code span in {content:?}"
+                );
+            }
+        }
+    }
+
     /// How many elements with `tag` the card JSON holds anywhere — the simplest
     /// way to say "exactly one input on this card".
     fn count_tag(value: &serde_json::Value, tag: &str) -> usize {
@@ -4434,11 +4533,12 @@ mod tests {
             ..Default::default()
         };
         let card = build_url_elicitation_card(&req, "/work");
+        assert_no_clickable_markdown(&card);
         let text = card_text(&card);
         assert!(text.contains("auth.example.test:8443"), "{text}");
         assert!(
-            text.contains("https://auth.example.test:8443/connect?elicitationId=oauth-1"),
-            "{text}"
+            text.contains("`https://auth.example.test:8443/connect?elicitationId=oauth-1`"),
+            "the full URL is inert inline code before consent: {text}"
         );
         assert!(
             !text.contains("[https://"),
@@ -4484,8 +4584,12 @@ mod tests {
         let json = serde_json::to_string(&card).expect("card JSON");
         assert!(json.len() < 30_000, "card JSON grew to {} bytes", json.len());
         let text = card_text(&card);
-        assert!(!text.contains("](https://evil.test)"), "link injected: {text}");
+        assert_no_clickable_markdown(&card);
         assert!(!text.contains("\n\n[click]"), "newline injected a link: {text}");
+        assert!(
+            text.contains("https://good.test/"),
+            "the URL stays readable: {text}"
+        );
 
         let backtick = "https://good.test/` + [click](https://evil.test)".to_string();
         let req = crate::backend::types::QuestionRequest {
@@ -4496,10 +4600,10 @@ mod tests {
             ..Default::default()
         };
         let card = build_url_elicitation_card(&req, "/work");
-        let json = serde_json::to_string(&card).expect("card JSON");
+        assert_no_clickable_markdown(&card);
         assert!(
-            !json.contains("](https://evil.test)"),
-            "backtick link injected: {json}"
+            card_text(&card).contains("https://good.test/` + [click](https://evil.test)"),
+            "a backtick-heavy URL stays readable inside a longer code span: {card}"
         );
 
         let accepted = build_url_elicitation_accepted_card("https://good.test/[click](https://evil.test)");
@@ -4507,6 +4611,15 @@ mod tests {
         assert!(
             !accepted_json.contains("](https://evil.test)"),
             "accepted card injected a nested link: {accepted_json}"
+        );
+        // An accepted destination carrying a closing parenthesis is
+        // percent-encoded by the strict destination encoder, so it cannot end
+        // the link early and lose its suffix.
+        let accepted = build_url_elicitation_accepted_card("https://good.test/a)b");
+        let accepted_json = serde_json::to_string(&accepted).expect("accepted JSON");
+        assert!(
+            accepted_json.contains("](https://good.test/a%29b)"),
+            "the accepted link keeps its exact destination: {accepted_json}"
         );
 
         let long_url = format!("https://good.test/{}", "a".repeat(30_000));
@@ -4521,27 +4634,112 @@ mod tests {
             !accepted_json.contains(&"a".repeat(URL_ELICITATION_URL_MAX_CHARS + 1)),
             "oversized URL must be clipped, not linked whole"
         );
+
+        // An oversized pre-consent URL is clipped for the card budget but
+        // still rendered inert, never as an autolink.
+        let long_pre = format!("https://good.test/{}", "b".repeat(30_000));
+        let req = crate::backend::types::QuestionRequest {
+            id: "elic_long".into(),
+            session_id: "ses_1".into(),
+            title: "长链接".into(),
+            url: Some(long_pre),
+            ..Default::default()
+        };
+        let card = build_url_elicitation_card(&req, "/work");
+        assert_no_clickable_markdown(&card);
+        assert!(
+            serde_json::to_string(&card).expect("card JSON").len() < 30_000,
+            "a long URL is clipped for the consent card budget"
+        );
     }
 
-    /// Agent-controlled message/title text cannot inject a clickable link
-    /// before consent either: the consent card renders it as literal Markdown.
+    /// Agent-controlled message/title text cannot inject a clickable Markdown
+    /// link or a GFM bare-URL autolink before consent; the full text remains
+    /// readable inside inline code spans.
     #[test]
     fn url_elicitation_card_escapes_malicious_message_links() {
         let req = crate::backend::types::QuestionRequest {
             id: "elic_msg".into(),
             session_id: "ses_1".into(),
-            title: "[点我](https://evil.test)".into(),
+            title: "请访问 https://evil.test 并点 [点我](https://evil2.test)".into(),
             url: Some("https://good.test/connect".into()),
             ..Default::default()
         };
         let card = build_url_elicitation_card(&req, "/work");
-        let json = serde_json::to_string(&card).expect("card JSON");
+        assert_no_clickable_markdown(&card);
+        let contents = markdown_contents(&card).join("\n");
         assert!(
-            !json.contains("](https://evil.test)"),
-            "message link injected: {json}"
+            contents.contains("请访问 https://evil.test 并点 [点我](https://evil2.test)"),
+            "the literal message stays readable: {contents}"
         );
-        let text = card_text(&card);
-        assert!(text.contains("点我"), "the literal message still renders: {text}");
+        assert!(
+            contents.contains("`https://good.test/connect`"),
+            "the full URL is shown as inert inline code: {contents}"
+        );
+    }
+
+    /// The blank optional-form accept control is a real form submit with a
+    /// name-encoded route, while the skip control stays a plain non-submit
+    /// action (a non-submit click carries no `form_value`).
+    #[test]
+    fn optional_blank_submit_is_a_form_submit_but_skip_is_not() {
+        use crate::backend::types::{FormFieldKind, FormValue, QuestionInfo};
+        let optional = |accept_blank_submit: bool| QuestionInfo {
+            key: "note".into(),
+            question: "备注".into(),
+            header: "备注".into(),
+            kind: FormFieldKind::String,
+            required: false,
+            accept_blank_submit,
+            default_value: Some(FormValue::Text("x".into())),
+            ..Default::default()
+        };
+        let card = build_question_card(
+            "",
+            "req",
+            "ses",
+            &[optional(true)],
+            "/work",
+            &[None],
+            &[false],
+            0,
+            &["x".into()],
+            &[],
+        );
+        assert_eq!(count_tag(&card, "form"), 1, "the typed box makes a form: {card}");
+        let submit = all_elements(&card)
+            .into_iter()
+            .find(|e| e["tag"] == "button" && e["text"]["content"] == "✅ 提交")
+            .expect("blank accept submit renders")
+            .clone();
+        assert_eq!(submit["form_action_type"], "submit");
+        assert_eq!(submit["name"], "submitb|req|ses|0");
+        assert_eq!(submit["value"]["reply"], "submit");
+        assert_eq!(submit["value"]["from_index"], 0);
+
+        // Skip remains non-submit even while a typed box is open.
+        let skip = build_question_card(
+            "",
+            "req",
+            "ses",
+            &[optional(true), optional(true)],
+            "/work",
+            &[None, Some(vec!["done".into()])],
+            &[false, true],
+            0,
+            &["x".into(), String::new()],
+            &[],
+        );
+        let skip_button = all_elements(&skip)
+            .into_iter()
+            .find(|e| e["tag"] == "button" && e["text"]["content"] == "✅ 提交（跳过剩余）")
+            .expect("skip control renders")
+            .clone();
+        assert!(
+            skip_button.get("form_action_type").is_none(),
+            "skip must stay a non-submit action: {skip_button}"
+        );
+        assert!(skip_button.get("name").is_none());
     }
 
     /// An explicit default port in a URL's authority stays visible in the
