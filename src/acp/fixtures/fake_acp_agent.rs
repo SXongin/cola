@@ -67,6 +67,9 @@ fn main() {
     let mut client_request_counter = 0u64;
     let mut client_request_terminal_id: Option<String> = None;
     let mut client_request_delay_ms = 0u64;
+    let mut die_after_client_responses: Option<u64> = None;
+    let mut die_after_client_responses_delay_ms = 0u64;
+    let mut client_responses_seen = 0u64;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -205,6 +208,13 @@ fn main() {
             "--client-request-delay-ms" => {
                 client_request_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
             }
+            "--die-after-client-responses" => {
+                die_after_client_responses = arguments.next().and_then(|value| value.parse().ok());
+            }
+            "--die-after-client-responses-delay-ms" => {
+                die_after_client_responses_delay_ms =
+                    arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+            }
             _ => {}
         }
     }
@@ -259,6 +269,15 @@ fn main() {
         let method = string_field(line, "method").unwrap_or_default();
         if method.is_empty() {
             record(trace.as_deref(), &format!("client_response {line}"));
+            client_responses_seen += 1;
+            if die_after_client_responses.is_some_and(|limit| client_responses_seen >= limit) {
+                if die_after_client_responses_delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        die_after_client_responses_delay_ms,
+                    ));
+                }
+                std::process::exit(0);
+            }
             if let Some(id) = id_token(line) {
                 let key = id.trim_matches('"').to_string();
                 if let Some(index) = client_request_pending.remove(&key) {

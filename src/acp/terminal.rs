@@ -87,7 +87,7 @@ struct OutputState {
 
 struct TerminalEntry {
     child: Mutex<Option<Child>>,
-    /// Unix process-group id captured at spawn (the child is its own group).
+    /// Process/group id captured at spawn (on Unix the child is its own group).
     group_pid: Option<u32>,
     output: Mutex<OutputState>,
     limit: usize,
@@ -103,25 +103,29 @@ impl TerminalEntry {
             return;
         }
         let mut state = self.output.lock().expect("acp terminal output");
-        if state.truncated {
+        if self.limit == 0 {
+            state.truncated = true;
+            state.bytes.clear();
             return;
         }
-        let room = self.limit.saturating_sub(state.bytes.len());
-        if chunk.len() > room {
-            state.bytes.extend_from_slice(&chunk[..room]);
+        state.bytes.extend_from_slice(chunk);
+        if state.bytes.len() > self.limit {
             state.truncated = true;
-            trim_incomplete_utf8_tail(&mut state.bytes);
-        } else {
-            state.bytes.extend_from_slice(chunk);
+            // ACP truncates from the beginning of the output to stay within
+            // the limit: retain the byte tail, starting at a character boundary.
+            let mut start = state.bytes.len() - self.limit;
+            while start < state.bytes.len() && (state.bytes[start] & 0xC0) == 0x80 {
+                start += 1;
+            }
+            state.bytes.drain(..start);
         }
     }
 
     fn output_snapshot(&self) -> (String, bool) {
         let state = self.output.lock().expect("acp terminal output");
-        (
-            crate::feishu::card::terminal::neutralize_terminal_output(&state.bytes),
-            state.truncated,
-        )
+        let mut bytes = state.bytes.clone();
+        trim_incomplete_utf8_tail(&mut bytes);
+        (neutralize_output(&bytes), state.truncated)
     }
 
     fn exit_status(&self) -> Option<TerminalExit> {
@@ -140,6 +144,8 @@ impl TerminalEntry {
     async fn wait_exit(&self) -> TerminalExit {
         loop {
             let notified = self.exit_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(exit) = self.exit_status() {
                 return exit;
             }
@@ -149,10 +155,9 @@ impl TerminalEntry {
 
     async fn wait_readers(&self) {
         loop {
-            if self.readers_remaining.load(Ordering::SeqCst) == 0 {
-                return;
-            }
             let notified = self.readers_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.readers_remaining.load(Ordering::SeqCst) == 0 {
                 return;
             }
@@ -167,8 +172,19 @@ impl TerminalEntry {
     }
 
     fn kill_now(&self) {
+        let root_exited =
+            self.exit_status().is_some() || self.child.lock().expect("acp terminal child").is_none();
         #[cfg(unix)]
-        signal_group(self.group_pid, rustix::process::Signal::KILL);
+        {
+            let _ = root_exited;
+            signal_group(self.group_pid, rustix::process::Signal::KILL);
+        }
+        #[cfg(windows)]
+        if let Some(pid) = self.group_pid {
+            super::transport::kill_process_tree(pid, root_exited);
+        }
+        #[cfg(not(any(windows, unix)))]
+        let _ = root_exited;
         if let Some(child) = self.child.lock().expect("acp terminal child").as_mut() {
             let _ = child.start_kill();
         }
@@ -338,8 +354,10 @@ impl HostTerminals {
 }
 
 async fn terminate_entry(entry: &Arc<TerminalEntry>) {
+    // Always clean the process tree/group, even when the group leader already
+    // exited, so background descendants do not survive release/shutdown.
+    entry.kill_now();
     if entry.exit_status().is_none() {
-        entry.kill_now();
         let _ = tokio::time::timeout(KILL_REAP_TIMEOUT, entry.wait_exit()).await;
     }
     if entry.exit_status().is_none() {
@@ -402,8 +420,21 @@ async fn reap_terminal(entry: Arc<TerminalEntry>) {
     }
 }
 
-/// Keep a byte prefix at a valid UTF-8 character boundary: if the byte limit
-/// landed inside a multi-byte character, drop that character's partial bytes.
+/// Neutralize terminal control sequences while keeping line breaks; the shared
+/// log sanitizer is line-oriented so each line is stripped separately.
+fn neutralize_output(bytes: &[u8]) -> String {
+    let decoded = crate::feishu::card::terminal::decode_log_bytes(bytes);
+    let mut out = String::with_capacity(decoded.len());
+    for (index, line) in decoded.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        out.push_str(&crate::feishu::card::terminal::strip_ansi_and_control(line));
+    }
+    out
+}
+
+/// Drop a trailing partial multi-byte UTF-8 character from a snapshot window.
 fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
     if bytes.is_empty() {
         return;

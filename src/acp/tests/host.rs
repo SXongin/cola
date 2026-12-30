@@ -12,6 +12,7 @@ use crate::backend::types::{
 use crate::backend::{Backend, ServerLifecycle};
 
 use super::agent::{FakeAcpAgent, config_with_args};
+use super::wait_until;
 
 fn script_args(requests: &[(&str, Value)]) -> Vec<String> {
     let mut args = Vec::new();
@@ -29,24 +30,6 @@ fn session_params(extra: Value) -> Value {
         object.extend(more);
     }
     Value::Object(object)
-}
-
-async fn wait_until<T, F, Fut>(label: &str, mut probe: F) -> T
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Option<T>>,
-{
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(value) = probe().await {
-            return value;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for {label}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }
 
 async fn create_session(client: &AcpClient, directory: &str) -> String {
@@ -99,7 +82,7 @@ async fn fs_callbacks_read_with_line_limit_and_create_missing_file_inside_root()
     std::fs::create_dir_all(&project).expect("project dir");
     let hello = project.join("hello.txt");
     std::fs::write(&hello, "one\ntwo\nthree\nfour\n").expect("seed file");
-    let created = project.join("created.txt");
+    let created = project.join("nested").join("deep").join("created.txt");
     let args = script_args(&[
         (
             "fs/read_text_file",
@@ -371,7 +354,7 @@ async fn agent_permission_request_stays_unwired_and_independent_of_host_confirma
 
 #[cfg(unix)]
 #[tokio::test]
-async fn terminal_create_output_wait_and_control_sequence_neutralization() {
+async fn terminal_create_spawns_without_shell_and_returns_output() {
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join("project");
     std::fs::create_dir_all(&project).expect("project dir");
@@ -383,6 +366,46 @@ async fn terminal_create_output_wait_and_control_sequence_neutralization() {
                 "command": "printf",
                 "args": ["%s", format!("a; touch {}", marker.display())],
                 "cwd": project.to_string_lossy(),
+            })),
+        ),
+        (
+            "terminal/wait_for_exit",
+            session_params(json!({ "terminalId": "{{last.terminalId}}" })),
+        ),
+        (
+            "terminal/output",
+            session_params(json!({ "terminalId": "{{last.terminalId}}" })),
+        ),
+    ]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_trigger_terminal").await;
+    let responses = fake.wait_for_client_responses(3).await;
+
+    assert!(responses[0]["result"]["terminalId"].as_str().is_some());
+    assert_eq!(responses[1]["result"]["exitCode"], json!(0), "{responses:?}");
+    let output = responses[2]["result"]["output"].as_str().unwrap_or_default();
+    assert!(output.contains("a; touch "), "{output:?}");
+    assert!(
+        !marker.exists(),
+        "terminal command must spawn without a shell: {output:?}"
+    );
+    assert!(!responses[2]["result"]["truncated"].as_bool().unwrap_or(true));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_create_applies_env_and_defaults_cwd_to_session_root() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let canonical = std::fs::canonicalize(&project).expect("canonical project");
+    let args = script_args(&[
+        (
+            "terminal/create",
+            session_params(json!({
+                "command": "sh",
+                "args": ["-c", "printf '%s|%s' \"$FOO\" \"$PWD\""],
                 "env": [{ "name": "FOO", "value": "bar" }],
             })),
         ),
@@ -394,6 +417,22 @@ async fn terminal_create_output_wait_and_control_sequence_neutralization() {
             "terminal/output",
             session_params(json!({ "terminalId": "{{last.terminalId}}" })),
         ),
+    ]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_trigger_env").await;
+    let responses = fake.wait_for_client_responses(3).await;
+    let output = responses[2]["result"]["output"].as_str().unwrap_or_default();
+    assert_eq!(output, format!("bar|{}", canonical.display()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_output_neutralizes_control_sequences_and_keeps_newlines() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let args = script_args(&[
         (
             "terminal/create",
             session_params(json!({
@@ -417,33 +456,15 @@ async fn terminal_create_output_wait_and_control_sequence_neutralization() {
     ]);
     let client = AcpClient::new(config_with_args(&fake, &args));
     let session = create_session(&client, &project.to_string_lossy()).await;
-    trigger(&client, &session, "msg_trigger_terminal").await;
-    let responses = fake.wait_for_client_responses(7).await;
-
-    let first_id = responses[0]["result"]["terminalId"]
-        .as_str()
-        .expect("terminal id")
-        .to_string();
-    assert!(!first_id.is_empty());
-    assert_eq!(responses[1]["result"]["exitCode"], json!(0), "{responses:?}");
-    let first_output = responses[2]["result"]["output"].as_str().unwrap_or_default();
-    assert!(first_output.contains("a; touch "), "{first_output:?}");
-    assert!(
-        !marker.exists(),
-        "terminal command must spawn without a shell: {first_output:?}"
-    );
-    assert!(!responses[2]["result"]["truncated"].as_bool().unwrap_or(true));
-
-    let second_output = responses[5]["result"]["output"].as_str().unwrap_or_default();
+    trigger(&client, &session, "msg_trigger_control").await;
+    let responses = fake.wait_for_client_responses(4).await;
+    let output = responses[2]["result"]["output"].as_str().unwrap_or_default();
     assert_eq!(
-        second_output, "red\nline2",
+        output, "red\nline2",
         "control sequences must be neutralized and newlines kept"
     );
-    assert!(!second_output.contains('\u{1b}'));
-
-    assert_eq!(responses[6]["result"], json!({}));
-    let error = &responses[6];
-    assert!(error.get("error").is_none());
+    assert!(!output.contains('\u{1b}'));
+    assert_eq!(responses[3]["result"], json!({}));
 }
 
 #[cfg(unix)]
@@ -475,7 +496,7 @@ async fn terminal_output_byte_limit_truncates_at_character_boundary_and_sets_tru
     let session = create_session(&client, &project.to_string_lossy()).await;
     trigger(&client, &session, "msg_trigger_limit").await;
     let responses = fake.wait_for_client_responses(3).await;
-    assert_eq!(responses[2]["result"]["output"], json!("世"), "{responses:?}");
+    assert_eq!(responses[2]["result"]["output"], json!("abc"), "{responses:?}");
     assert_eq!(responses[2]["result"]["truncated"], json!(true));
 }
 
@@ -622,6 +643,251 @@ async fn terminal_out_of_root_cwd_confirmation_rejects_and_approves() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_wait_for_exit_returns_for_already_exited_child() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let mut args = script_args(&[
+        (
+            "terminal/create",
+            session_params(json!({
+                "command": "sh",
+                "args": ["-c", "exit 7"],
+                "cwd": project.to_string_lossy(),
+            })),
+        ),
+        (
+            "terminal/wait_for_exit",
+            session_params(json!({ "terminalId": "{{last.terminalId}}" })),
+        ),
+    ]);
+    args.push("--client-request-delay-ms".to_string());
+    args.push("120".to_string());
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_trigger_fast_exit").await;
+    let responses = fake.wait_for_client_responses(2).await;
+    assert_eq!(responses[1]["result"]["exitCode"], json!(7), "{responses:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_control_works_after_session_cwd_is_removed() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    let removable = project.join("removable");
+    std::fs::create_dir_all(&removable).expect("removable project dir");
+    let args = script_args(&[
+        (
+            "terminal/create",
+            session_params(json!({
+                "command": "sh",
+                "args": ["-c", format!("rm -rf '{}'; exec sleep 30", removable.display())],
+            })),
+        ),
+        (
+            "terminal/output",
+            session_params(json!({ "terminalId": "{{last.terminalId}}" })),
+        ),
+        (
+            "terminal/kill",
+            session_params(json!({ "terminalId": "{{last.terminalId}}" })),
+        ),
+        (
+            "terminal/wait_for_exit",
+            session_params(json!({ "terminalId": "{{last.terminalId}}" })),
+        ),
+        (
+            "terminal/release",
+            session_params(json!({ "terminalId": "{{last.terminalId}}" })),
+        ),
+    ]);
+    let mut args = args;
+    args.push("--client-request-delay-ms".to_string());
+    args.push("80".to_string());
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &removable.to_string_lossy()).await;
+    trigger(&client, &session, "msg_trigger_removed_cwd").await;
+    let responses = fake.wait_for_client_responses(5).await;
+    assert!(
+        !removable.exists(),
+        "the terminal command removed the session cwd"
+    );
+    for (index, response) in responses.iter().enumerate() {
+        assert!(
+            response.get("error").is_none(),
+            "terminal control response {index} failed after cwd removal: {response}"
+        );
+    }
+    assert_eq!(responses[2]["result"], json!({}));
+    assert_eq!(responses[4]["result"], json!({}));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_release_kills_descendants_after_leader_exits() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let pid_file = fake.dir().join("background.pid");
+    let args = script_args(&[
+        (
+            "terminal/create",
+            session_params(json!({
+                "command": "sh",
+                "args": ["-c", format!("sleep 30 & echo $! > '{}'; exit 0", pid_file.display())],
+                "cwd": project.to_string_lossy(),
+            })),
+        ),
+        (
+            "terminal/wait_for_exit",
+            session_params(json!({ "terminalId": "{{last.terminalId}}" })),
+        ),
+        (
+            "terminal/release",
+            session_params(json!({ "terminalId": "{{last.terminalId}}" })),
+        ),
+    ]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_trigger_group_cleanup").await;
+    let responses = fake.wait_for_client_responses(3).await;
+    assert_eq!(responses[1]["result"]["exitCode"], json!(0), "{responses:?}");
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("background pid file")
+        .trim()
+        .parse()
+        .expect("background pid");
+    assert_eq!(responses[2]["result"], json!({}));
+    super::wait_pid_gone(pid).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_agent_process_death_reaps_running_child() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let pid_file = fake.dir().join("agent-death.pid");
+    let mut args = script_args(&[(
+        "terminal/create",
+        session_params(json!({
+            "command": "sh",
+            "args": ["-c", format!("echo $$ > '{}'; exec sleep 30", pid_file.display())],
+            "cwd": project.to_string_lossy(),
+        })),
+    )]);
+    args.push("--die-after-client-responses".to_string());
+    args.push("1".to_string());
+    args.push("--die-after-client-responses-delay-ms".to_string());
+    args.push("150".to_string());
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_trigger_agent_death").await;
+    fake.wait_for_client_responses(1).await;
+    wait_until("terminal child pid file", || async {
+        std::fs::read_to_string(&pid_file)
+            .ok()
+            .map(|text| text.trim().to_string())
+    })
+    .await;
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("pid file")
+        .trim()
+        .parse()
+        .expect("child pid");
+    super::wait_pid_gone(pid).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confirmed_path_changed_by_symlink_swap_fails_closed() {
+    use std::os::unix::fs::symlink;
+
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    let outside = fake.dir().join("outside");
+    std::fs::create_dir_all(&project).expect("project dir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    let first = outside.join("first.txt");
+    let second = outside.join("second.txt");
+    std::fs::write(&first, "first").expect("first");
+    std::fs::write(&second, "second").expect("second");
+    let link = project.join("swap-link");
+    symlink(&first, &link).expect("first symlink");
+    let args = script_args(&[(
+        "fs/write_text_file",
+        session_params(json!({
+            "path": link.to_string_lossy(),
+            "content": "changed",
+        })),
+    )]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_trigger_swap").await;
+    let pending = wait_pending(&client, None, 1).await;
+    std::fs::remove_file(&link).expect("remove first symlink");
+    symlink(&second, &link).expect("second symlink");
+    client
+        .reply_permission(&session, &pending[0].request_id, "once", None)
+        .await
+        .expect("approve confirmation");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert!(
+        responses[0].get("error").is_some(),
+        "a path changed after confirmation must fail closed: {responses:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&first).expect("first unchanged"), "first");
+    assert_eq!(
+        std::fs::read_to_string(&second).expect("second unchanged"),
+        "second"
+    );
+}
+
+#[tokio::test]
+async fn reply_permission_requires_an_offered_option_and_the_owning_session() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    let outside = fake.dir().join("outside");
+    std::fs::create_dir_all(&project).expect("project dir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    let path = outside.join("file.txt");
+    let args = script_args(&[(
+        "fs/write_text_file",
+        session_params(json!({
+            "path": path.to_string_lossy(),
+            "content": "content",
+        })),
+    )]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_trigger_reply").await;
+    let pending = wait_pending(&client, None, 1).await;
+    let request_id = pending[0].request_id.clone();
+
+    let empty_session = client
+        .reply_permission("", &request_id, "once", None)
+        .await
+        .expect_err("an empty session id must not answer a session-owned confirmation");
+    assert!(empty_session.is_not_found(), "{empty_session}");
+    let alias = client
+        .reply_permission(&session, &request_id, "always", None)
+        .await
+        .expect_err("unoffered option alias must not answer");
+    assert!(alias.to_string().contains("unknown permission reply"), "{alias}");
+    assert_eq!(client.list_permissions(None).await.expect("list").len(), 1);
+
+    client
+        .reply_permission(&session, &request_id, "reject", None)
+        .await
+        .expect("offered reject option answers");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert!(responses[0].get("error").is_some(), "{responses:?}");
+    assert!(client.list_permissions(None).await.expect("list").is_empty());
+}
+
 #[test]
 fn root_set_rules_pin_component_symlink_and_execution_controlling_paths() {
     use super::super::paths::RootSet;
@@ -633,7 +899,7 @@ fn root_set_rules_pin_component_symlink_and_execution_controlling_paths() {
     std::fs::create_dir_all(&sibling).expect("sibling");
     std::fs::write(project.join("inside.txt"), "in").expect("inside file");
     std::fs::write(sibling.join("outside.txt"), "out").expect("sibling file");
-    let roots = RootSet::new(&project.to_string_lossy(), &[]).expect("root set");
+    let roots = RootSet::new(&project.to_string_lossy()).expect("root set");
 
     let inside = roots.resolve("inside.txt").expect("inside resolve");
     assert!(inside.in_root, "{inside:?}");

@@ -1822,7 +1822,7 @@ fn normalize_stored_directories(entries: &mut [SessionEntry], pending: &mut [Pen
 /// doubled separators). A spelling-only difference must not report a move —
 /// that would rewrite the store, log a move and stamp 「会话已迁移」 on the
 /// card every pass for a Session that never moved (#433).
-fn same_directory(a: &str, b: &str) -> bool {
+pub(crate) fn same_directory(a: &str, b: &str) -> bool {
     a == b || std::path::Path::new(a) == std::path::Path::new(b)
 }
 
