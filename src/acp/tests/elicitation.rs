@@ -364,6 +364,94 @@ async fn primitive_enums_validate_integer_number_and_boolean_answers() {
 }
 
 #[tokio::test]
+async fn primitive_one_of_constraints_validate_answers_and_defaults() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "oneOf 校验",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "amount": {
+                    "type": "number",
+                    "title": "金额",
+                    "oneOf": [{ "const": 1 }, { "const": 2.5 }]
+                },
+                "count": {
+                    "type": "integer",
+                    "title": "数量",
+                    "oneOf": [{ "const": 1 }, { "enum": [2, 3] }]
+                },
+                "enabled": {
+                    "type": "boolean",
+                    "title": "开关",
+                    "oneOf": [{ "const": true }]
+                },
+                "choice": {
+                    "type": "string",
+                    "title": "选择",
+                    "oneOf": [{ "const": "a", "title": "A" }, { "enum": ["b", "c"] }]
+                }
+            }
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project_text).await;
+    trigger(&client, &session, "msg_primitive_one_of").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    let request_id = &pending[0].id;
+    let directory = Some(project_text.as_str());
+    let valid = |amount: f64, count: i64, enabled: bool, choice: &str| {
+        vec![
+            answer("amount", FormValue::Number(amount)),
+            answer("count", FormValue::Integer(count)),
+            answer("enabled", FormValue::Bool(enabled)),
+            answer("choice", FormValue::Text(choice.to_string())),
+        ]
+    };
+    for (label, answers) in [
+        ("number oneOf", valid(3.0, 1, true, "a")),
+        ("integer oneOf", valid(1.0, 4, true, "a")),
+        ("boolean oneOf", valid(1.0, 1, false, "a")),
+        ("string oneOf", valid(1.0, 1, true, "d")),
+    ] {
+        let error = client
+            .reply_question(&session, request_id, &answers, directory)
+            .await
+            .expect_err("answer outside the oneOf union is refused");
+        assert!(error.to_string().contains("allowed values"), "{label}: {error}");
+    }
+    assert_eq!(
+        client.list_questions(None).await.expect("list").len(),
+        1,
+        "invalid oneOf answers leave the elicitation pending"
+    );
+    client
+        .reply_question(&session, request_id, &valid(2.5, 3, true, "c"), directory)
+        .await
+        .expect("valid oneOf answers accepted");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({
+            "action": "accept",
+            "content": {
+                "amount": 2.5,
+                "count": 3,
+                "enabled": true,
+                "choice": "c"
+            }
+        }),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
 async fn form_elicitation_decline_and_cancel_reply_matching_actions() {
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join("project");
@@ -1281,6 +1369,209 @@ async fn elicitation_complete_race_before_create_registration_clears_pending() {
     );
 }
 
+/// Hold create registration back while a same-burst `elicitation/complete`
+/// runs: the completion tombstones the arrived id, so the delayed handler
+/// answers `cancel` and leaves no pending surface. A genuinely unknown
+/// completion before any create arrival remains a no-op.
+#[tokio::test]
+async fn elicitation_complete_before_delayed_create_registration_leaves_no_pending() {
+    use super::super::host::{AcpHost, request_handler};
+    use super::super::session::AcpSessionStore;
+    use super::super::transport::ResponseDelivery;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = Arc::new(AcpSessionStore::new());
+    let session_id = store
+        .insert(
+            "wire".into(),
+            dir.path().to_string_lossy().into_owned(),
+            20,
+            1_000,
+        )
+        .expect("insert session");
+    let host = Arc::new(AcpHost::with_nonce(Arc::clone(&store), 20, "test-nonce"));
+    let handler = request_handler(Arc::clone(&host));
+    let params = json!({
+        "sessionId": "wire",
+        "mode": "url",
+        "elicitationId": "race-early",
+        "url": "https://auth.example.test/connect",
+        "message": "竞态"
+    });
+    let arrival = (handler.arrival)("elicitation/create", &params);
+    // Registration has not run yet; completion sees the arrived URL id and
+    // tombstones it rather than silently ignoring it as unknown.
+    host.handle_notification("elicitation/complete", &json!({ "elicitationId": "race-early" }));
+    let (delivery, ack) = ResponseDelivery::channel();
+    let _ = ack.send(Ok(()));
+    let result = (handler.handle)(
+        json!("acp-race-early"),
+        "elicitation/create".to_string(),
+        params,
+        arrival,
+        delivery,
+    )
+    .await
+    .expect("delayed create completes");
+    assert_eq!(result, json!({ "action": "cancel" }));
+    assert!(
+        host.list_questions(None).is_empty(),
+        "the completed-early create must not leave a pending card"
+    );
+
+    // A completion with no matching arrival is ignored and does not poison a
+    // later create that happens to use the same id.
+    host.handle_notification("elicitation/complete", &json!({ "elicitationId": "future-id" }));
+    let later_params = json!({
+        "sessionId": "wire",
+        "mode": "url",
+        "elicitationId": "future-id",
+        "url": "https://auth.example.test/future",
+        "message": "later"
+    });
+    let later_arrival = (handler.arrival)("elicitation/create", &later_params);
+    let (later_delivery, later_ack) = ResponseDelivery::channel();
+    let _ = later_ack.send(Ok(()));
+    let later = (handler.handle)(
+        json!("acp-future"),
+        "elicitation/create".to_string(),
+        later_params,
+        later_arrival,
+        later_delivery,
+    );
+    tokio::pin!(later);
+    tokio::select! {
+        result = &mut later => panic!("later create resolved before an answer: {result:?}"),
+        _ = wait_until("later URL elicitation pending", || async {
+            (host.list_questions(None).len() == 1).then_some(())
+        }) => {}
+    }
+    host.cancel_session_elicitations(&session_id)
+        .await
+        .expect("cancel later URL elicitation");
+    let result = later.await.expect("cancelled later create result");
+    assert_eq!(result, json!({ "action": "cancel" }));
+}
+
+/// A handler that registers after session cancel/close/timeout drained the
+/// pending elicitations still answers `cancel` from its arrival stamp and
+/// leaves nothing pending; a fresh arrival after the window registers.
+#[tokio::test]
+async fn cancel_before_elicitation_handler_registration_answers_cancel() {
+    use super::super::host::{AcpHost, request_handler};
+    use super::super::session::AcpSessionStore;
+    use super::super::transport::ResponseDelivery;
+
+    for (case, detach) in [
+        ("session cancel", false),
+        ("session close", true),
+        ("timeout", false),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(AcpSessionStore::new());
+        let session_id = store
+            .insert(
+                "wire".into(),
+                dir.path().to_string_lossy().into_owned(),
+                20,
+                1_000,
+            )
+            .expect("insert session");
+        let host = Arc::new(AcpHost::with_nonce(Arc::clone(&store), 20, "test-nonce"));
+        let handler = request_handler(Arc::clone(&host));
+        let params = json!({
+            "sessionId": "wire",
+            "mode": "form",
+            "message": "取消竞态",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "ok": { "type": "boolean", "title": "确认" } }
+            }
+        });
+        let arrival = (handler.arrival)("elicitation/create", &params);
+        let window = host.begin_cancellation_window_guard(&session_id);
+        host.cancel_session_elicitations(&session_id)
+            .await
+            .expect("cancel session elicitations");
+        if detach {
+            store.mark_detached(&session_id, 20);
+        }
+        host.finish_cancellation_window(&session_id)
+            .await
+            .expect("finish cancellation window");
+        drop(window);
+        let (delivery, ack) = ResponseDelivery::channel();
+        let _ = ack.send(Ok(()));
+        let result = (handler.handle)(
+            json!("acp-late"),
+            "elicitation/create".to_string(),
+            params,
+            arrival,
+            delivery,
+        )
+        .await
+        .expect("late elicitation handler answers cancel");
+        assert_eq!(result, json!({ "action": "cancel" }), "{case}");
+        assert!(
+            host.list_questions(None).is_empty(),
+            "{case}: late handler leaves no pending elicitation"
+        );
+    }
+
+    // Fresh request after the sealed window registers normally.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = Arc::new(AcpSessionStore::new());
+    let session_id = store
+        .insert(
+            "wire".into(),
+            dir.path().to_string_lossy().into_owned(),
+            20,
+            1_000,
+        )
+        .expect("insert session");
+    let host = Arc::new(AcpHost::with_nonce(Arc::clone(&store), 20, "test-nonce"));
+    let handler = request_handler(Arc::clone(&host));
+    let params = json!({
+        "sessionId": "wire",
+        "mode": "form",
+        "message": "fresh",
+        "requestedSchema": {
+            "type": "object",
+            "properties": { "ok": { "type": "boolean", "title": "确认" } }
+        }
+    });
+    let window = host.begin_cancellation_window_guard(&session_id);
+    host.cancel_session_elicitations(&session_id)
+        .await
+        .expect("cancel empty session elicitations");
+    host.finish_cancellation_window(&session_id)
+        .await
+        .expect("close cancellation window");
+    drop(window);
+    let arrival = (handler.arrival)("elicitation/create", &params);
+    let (delivery, ack) = ResponseDelivery::channel();
+    let _ = ack.send(Ok(()));
+    let fresh = (handler.handle)(
+        json!("acp-fresh"),
+        "elicitation/create".to_string(),
+        params,
+        arrival,
+        delivery,
+    );
+    tokio::pin!(fresh);
+    tokio::select! {
+        result = &mut fresh => panic!("fresh elicitation resolved before an answer: {result:?}"),
+        _ = wait_until("fresh elicitation pending", || async {
+            (host.list_questions(None).len() == 1).then_some(())
+        }) => {}
+    }
+    host.cancel_session_elicitations(&session_id)
+        .await
+        .expect("cancel fresh elicitation");
+    let result = fresh.await.expect("fresh cancellation result");
+    assert_eq!(result, json!({ "action": "cancel" }));
+}
+
 #[tokio::test]
 async fn malformed_elicitation_requests_refused_with_invalid_params() {
     let fake = FakeAcpAgent::new();
@@ -1323,6 +1614,72 @@ async fn malformed_elicitation_requests_refused_with_invalid_params() {
                 "type": "object",
                 "properties": {
                     "count": { "type": "integer", "enum": [1, 2], "default": 3 }
+                }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "bad number oneOf default",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "amount": { "type": "number", "oneOf": [{ "const": 1 }, { "const": 2 }], "default": 3 }
+                }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "bad integer oneOf default",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "count": { "type": "integer", "oneOf": [{ "const": 1 }, { "const": 2 }], "default": 3 }
+                }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "bad boolean oneOf default",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": { "type": "boolean", "oneOf": [{ "const": true }], "default": false }
+                }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "bad string oneOf default",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "choice": { "type": "string", "oneOf": [{ "const": "a" }], "default": "b" }
+                }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "empty oneOf",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "amount": { "type": "number", "oneOf": [] }
+                }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "unsupported oneOf constraint",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "amount": { "type": "number", "oneOf": [{ "const": 1, "minimum": 2 }] }
                 }
             }
         }),

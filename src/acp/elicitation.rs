@@ -296,7 +296,7 @@ fn parse_number_field(
 ) -> Result<(FieldConstraint, Vec<QuestionOption>, bool, Option<FormValue>), String> {
     let minimum = optional_f64(raw, "minimum")?;
     let maximum = optional_f64(raw, "maximum")?;
-    let values = parse_number_enum(raw)?;
+    let values = parse_number_values(raw)?;
     let default_value = match raw.get("default") {
         None | Some(Value::Null) => None,
         Some(value) => Some(FormValue::Number(
@@ -312,7 +312,7 @@ fn parse_number_field(
     }) && let Some(values) = &values
         && !values.contains(&number)
     {
-        return Err("number default is not one of the enum values".to_string());
+        return Err("number default is not one of the allowed values".to_string());
     }
     Ok((
         FieldConstraint::Number {
@@ -331,7 +331,7 @@ fn parse_integer_field(
 ) -> Result<(FieldConstraint, Vec<QuestionOption>, bool, Option<FormValue>), String> {
     let minimum = optional_i64(raw, "minimum")?;
     let maximum = optional_i64(raw, "maximum")?;
-    let values = parse_integer_enum(raw)?;
+    let values = parse_integer_values(raw)?;
     let default_value = match raw.get("default") {
         None | Some(Value::Null) => None,
         Some(value) => Some(FormValue::Integer(
@@ -346,7 +346,7 @@ fn parse_integer_field(
     }) && let Some(values) = &values
         && !values.contains(&integer)
     {
-        return Err("integer default is not one of the enum values".to_string());
+        return Err("integer default is not one of the allowed values".to_string());
     }
     Ok((
         FieldConstraint::Integer {
@@ -363,7 +363,7 @@ fn parse_integer_field(
 fn parse_boolean_field(
     raw: &Map<String, Value>,
 ) -> Result<(FieldConstraint, Vec<QuestionOption>, bool, Option<FormValue>), String> {
-    let values = parse_boolean_enum(raw)?;
+    let values = parse_boolean_values(raw)?;
     let default_value = match raw.get("default") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(value)) => Some(FormValue::Bool(*value)),
@@ -375,7 +375,7 @@ fn parse_boolean_field(
     }) && let Some(values) = &values
         && !values.contains(&flag)
     {
-        return Err("boolean default is not one of the enum values".to_string());
+        return Err("boolean default is not one of the allowed values".to_string());
     }
     Ok((
         FieldConstraint::Boolean { values },
@@ -414,7 +414,7 @@ fn parse_string_field(
             if let Some(values) = &values
                 && !values.contains(value)
             {
-                return Err("string default is not one of the enum values".to_string());
+                return Err("string default is not one of the allowed values".to_string());
             }
             Some(FormValue::Text(value.clone()))
         }
@@ -476,62 +476,145 @@ fn parse_multiselect_field(
 }
 
 fn parse_enum_options(raw: &Map<String, Value>) -> Result<Vec<QuestionOption>, String> {
-    if let Some(one_of) = raw.get("oneOf") {
-        let entries = one_of
-            .as_array()
-            .ok_or_else(|| "`oneOf` must be an array".to_string())?;
-        let mut options = Vec::with_capacity(entries.len());
+    if let Some(entries) = one_of_entries(raw, "string")? {
+        let mut options = Vec::new();
         for entry in entries {
-            let entry = entry
-                .as_object()
-                .ok_or_else(|| "`oneOf` entries must be objects".to_string())?;
-            let value = entry
-                .get("const")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "`oneOf` entry requires a string `const`".to_string())?;
-            let label = entry
-                .get("title")
-                .and_then(Value::as_str)
-                .filter(|title| !title.is_empty())
-                .unwrap_or(value);
-            let description = entry
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            options.push(QuestionOption {
-                value: value.to_string(),
-                label: label.to_string(),
-                description: description.to_string(),
-            });
+            let title = one_of_meta(entry, "title")?.filter(|title| !title.is_empty());
+            let description = one_of_meta(entry, "description")?;
+            if let Some(const_value) = entry.get("const") {
+                let value = parse_string_scalar(const_value)?;
+                if let Some(enumerated) = entry.get("enum") {
+                    let allowed = parse_string_array(enumerated)?;
+                    if !allowed.contains(&value) {
+                        return Err("`oneOf` entry `const` is not in its `enum`".to_string());
+                    }
+                }
+                let label = title.clone().unwrap_or_else(|| value.clone());
+                options.push(QuestionOption {
+                    value,
+                    label,
+                    description: description.unwrap_or_default(),
+                });
+            } else if let Some(enumerated) = entry.get("enum") {
+                let values = parse_string_array(enumerated)?;
+                let single = values.len() == 1;
+                for value in values {
+                    options.push(QuestionOption {
+                        value: value.clone(),
+                        label: if single {
+                            title.clone().unwrap_or(value)
+                        } else {
+                            value
+                        },
+                        description: description.clone().unwrap_or_default(),
+                    });
+                }
+            }
+        }
+        if options.is_empty() {
+            return Err("string `oneOf` must list at least one option".to_string());
         }
         return Ok(options);
     }
     if let Some(enumerated) = raw.get("enum") {
-        let entries = enumerated
-            .as_array()
-            .ok_or_else(|| "`enum` must be an array".to_string())?;
-        return entries
-            .iter()
-            .map(|entry| {
-                let value = entry
-                    .as_str()
-                    .ok_or_else(|| "string `enum` entries must be strings".to_string())?;
-                Ok(QuestionOption {
-                    value: value.to_string(),
-                    label: value.to_string(),
-                    description: String::new(),
-                })
+        let values = parse_string_array(enumerated)?;
+        return Ok(values
+            .into_iter()
+            .map(|value| QuestionOption {
+                value: value.clone(),
+                label: value,
+                description: String::new(),
             })
-            .collect();
+            .collect());
     }
     Ok(Vec::new())
 }
 
-fn parse_number_enum(raw: &Map<String, Value>) -> Result<Option<Vec<f64>>, String> {
-    let Some(enumerated) = raw.get("enum") else {
+fn one_of_entries<'a>(
+    raw: &'a Map<String, Value>,
+    type_name: &str,
+) -> Result<Option<Vec<&'a Map<String, Value>>>, String> {
+    let Some(one_of) = raw.get("oneOf") else {
         return Ok(None);
     };
-    let entries = enumerated
+    if raw.get("enum").is_some() {
+        return Err(format!(
+            "{type_name} schema cannot declare both `enum` and `oneOf`"
+        ));
+    }
+    let entries = one_of
+        .as_array()
+        .ok_or_else(|| "`oneOf` must be an array".to_string())?;
+    if entries.is_empty() {
+        return Err(format!("{type_name} `oneOf` must list at least one option"));
+    }
+    let mut parsed = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let object = entry
+            .as_object()
+            .ok_or_else(|| "`oneOf` entries must be objects".to_string())?;
+        if !object.contains_key("const") && !object.contains_key("enum") {
+            return Err("`oneOf` entry requires `const` or `enum`".to_string());
+        }
+        for key in object.keys() {
+            match key.as_str() {
+                "const" | "enum" | "title" | "description" => {}
+                "type" => {
+                    let entry_type = object
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "`oneOf` entry `type` must be a string".to_string())?;
+                    if entry_type != type_name && !(type_name == "number" && entry_type == "integer") {
+                        return Err(format!(
+                            "`oneOf` entry type `{entry_type}` does not match `{type_name}`"
+                        ));
+                    }
+                }
+                other => return Err(format!("unsupported `oneOf` entry key `{other}`")),
+            }
+        }
+        parsed.push(object);
+    }
+    Ok(Some(parsed))
+}
+
+fn one_of_meta(entry: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match entry.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(format!("`oneOf` entry `{key}` must be a string")),
+    }
+}
+
+fn parse_string_scalar(value: &Value) -> Result<String, String> {
+    value
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "string `enum` entries must be strings".to_string())
+}
+
+fn parse_string_array(value: &Value) -> Result<Vec<String>, String> {
+    let entries = value
+        .as_array()
+        .ok_or_else(|| "`enum` must be an array".to_string())?;
+    if entries.is_empty() {
+        return Err("string `enum` must list at least one value".to_string());
+    }
+    entries
+        .iter()
+        .map(parse_string_scalar)
+        .collect::<Result<Vec<_>, _>>()
+}
+
+fn parse_number_scalar(value: &Value) -> Result<f64, String> {
+    value
+        .as_f64()
+        .filter(|number| number.is_finite())
+        .ok_or_else(|| "number values must be finite numbers".to_string())
+}
+
+fn parse_number_array(value: &Value) -> Result<Vec<f64>, String> {
+    let entries = value
         .as_array()
         .ok_or_else(|| "`enum` must be an array".to_string())?;
     if entries.is_empty() {
@@ -539,21 +622,18 @@ fn parse_number_enum(raw: &Map<String, Value>) -> Result<Option<Vec<f64>>, Strin
     }
     entries
         .iter()
-        .map(|entry| {
-            entry
-                .as_f64()
-                .filter(|number| number.is_finite())
-                .ok_or_else(|| "number `enum` entries must be finite numbers".to_string())
-        })
+        .map(parse_number_scalar)
         .collect::<Result<Vec<_>, _>>()
-        .map(Some)
 }
 
-fn parse_integer_enum(raw: &Map<String, Value>) -> Result<Option<Vec<i64>>, String> {
-    let Some(enumerated) = raw.get("enum") else {
-        return Ok(None);
-    };
-    let entries = enumerated
+fn parse_integer_scalar(value: &Value) -> Result<i64, String> {
+    value
+        .as_i64()
+        .ok_or_else(|| "integer values must be integers".to_string())
+}
+
+fn parse_integer_array(value: &Value) -> Result<Vec<i64>, String> {
+    let entries = value
         .as_array()
         .ok_or_else(|| "`enum` must be an array".to_string())?;
     if entries.is_empty() {
@@ -561,20 +641,18 @@ fn parse_integer_enum(raw: &Map<String, Value>) -> Result<Option<Vec<i64>>, Stri
     }
     entries
         .iter()
-        .map(|entry| {
-            entry
-                .as_i64()
-                .ok_or_else(|| "integer `enum` entries must be integers".to_string())
-        })
+        .map(parse_integer_scalar)
         .collect::<Result<Vec<_>, _>>()
-        .map(Some)
 }
 
-fn parse_boolean_enum(raw: &Map<String, Value>) -> Result<Option<Vec<bool>>, String> {
-    let Some(enumerated) = raw.get("enum") else {
-        return Ok(None);
-    };
-    let entries = enumerated
+fn parse_boolean_scalar(value: &Value) -> Result<bool, String> {
+    value
+        .as_bool()
+        .ok_or_else(|| "boolean values must be booleans".to_string())
+}
+
+fn parse_boolean_array(value: &Value) -> Result<Vec<bool>, String> {
+    let entries = value
         .as_array()
         .ok_or_else(|| "`enum` must be an array".to_string())?;
     if entries.is_empty() {
@@ -582,13 +660,92 @@ fn parse_boolean_enum(raw: &Map<String, Value>) -> Result<Option<Vec<bool>>, Str
     }
     entries
         .iter()
-        .map(|entry| {
-            entry
-                .as_bool()
-                .ok_or_else(|| "boolean `enum` entries must be booleans".to_string())
-        })
+        .map(parse_boolean_scalar)
         .collect::<Result<Vec<_>, _>>()
-        .map(Some)
+}
+
+fn parse_number_values(raw: &Map<String, Value>) -> Result<Option<Vec<f64>>, String> {
+    let Some(entries) = one_of_entries(raw, "number")? else {
+        let Some(enumerated) = raw.get("enum") else {
+            return Ok(None);
+        };
+        return parse_number_array(enumerated).map(Some);
+    };
+    let mut values = Vec::new();
+    for entry in entries {
+        if let Some(const_value) = entry.get("const") {
+            let value = parse_number_scalar(const_value)?;
+            if let Some(enumerated) = entry.get("enum") {
+                let allowed = parse_number_array(enumerated)?;
+                if !allowed.contains(&value) {
+                    return Err("`oneOf` entry `const` is not in its `enum`".to_string());
+                }
+            }
+            values.push(value);
+        } else if let Some(enumerated) = entry.get("enum") {
+            values.extend(parse_number_array(enumerated)?);
+        }
+    }
+    if values.is_empty() {
+        return Err("number `oneOf` must list at least one allowed value".to_string());
+    }
+    Ok(Some(values))
+}
+
+fn parse_integer_values(raw: &Map<String, Value>) -> Result<Option<Vec<i64>>, String> {
+    let Some(entries) = one_of_entries(raw, "integer")? else {
+        let Some(enumerated) = raw.get("enum") else {
+            return Ok(None);
+        };
+        return parse_integer_array(enumerated).map(Some);
+    };
+    let mut values = Vec::new();
+    for entry in entries {
+        if let Some(const_value) = entry.get("const") {
+            let value = parse_integer_scalar(const_value)?;
+            if let Some(enumerated) = entry.get("enum") {
+                let allowed = parse_integer_array(enumerated)?;
+                if !allowed.contains(&value) {
+                    return Err("`oneOf` entry `const` is not in its `enum`".to_string());
+                }
+            }
+            values.push(value);
+        } else if let Some(enumerated) = entry.get("enum") {
+            values.extend(parse_integer_array(enumerated)?);
+        }
+    }
+    if values.is_empty() {
+        return Err("integer `oneOf` must list at least one allowed value".to_string());
+    }
+    Ok(Some(values))
+}
+
+fn parse_boolean_values(raw: &Map<String, Value>) -> Result<Option<Vec<bool>>, String> {
+    let Some(entries) = one_of_entries(raw, "boolean")? else {
+        let Some(enumerated) = raw.get("enum") else {
+            return Ok(None);
+        };
+        return parse_boolean_array(enumerated).map(Some);
+    };
+    let mut values = Vec::new();
+    for entry in entries {
+        if let Some(const_value) = entry.get("const") {
+            let value = parse_boolean_scalar(const_value)?;
+            if let Some(enumerated) = entry.get("enum") {
+                let allowed = parse_boolean_array(enumerated)?;
+                if !allowed.contains(&value) {
+                    return Err("`oneOf` entry `const` is not in its `enum`".to_string());
+                }
+            }
+            values.push(value);
+        } else if let Some(enumerated) = entry.get("enum") {
+            values.extend(parse_boolean_array(enumerated)?);
+        }
+    }
+    if values.is_empty() {
+        return Err("boolean `oneOf` must list at least one allowed value".to_string());
+    }
+    Ok(Some(values))
 }
 
 fn optional_f64(object: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
