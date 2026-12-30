@@ -1854,7 +1854,11 @@ impl Backend for AcpClient {
     }
 
     async fn model_context_window(&self, _provider: &str, _model: &str) -> BridgeResult<Option<i64>> {
-        Ok(self.sessions.any_context_window())
+        // ACP has no model identity yet, so a Session's usage_update.size
+        // cannot be attributed to the requested (provider, model). The Bridge
+        // reads the Session's own reported window from its transcript usage
+        // snapshot instead; never leak another Session's window here.
+        Ok(None)
     }
 
     fn configured_default_model(&self) -> Option<ModelInfo> {

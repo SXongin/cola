@@ -467,6 +467,14 @@ fn hash_slice_content(
                     usage.total.hash(hasher);
                     usage.cache_read.hash(hasher);
                     usage.cache_write.hash(hasher);
+                    usage.context_window.hash(hasher);
+                    match &usage.cost {
+                        Some(cost) => {
+                            cost.amount.to_bits().hash(hasher);
+                            cost.currency.hash(hasher);
+                        }
+                        None => 0u8.hash(hasher),
+                    }
                 }
                 None => 0u8.hash(hasher),
             }
@@ -2292,14 +2300,16 @@ impl StreamAccumulator {
     /// Record one transcript message's usage snapshot for the footer: the
     /// context tokens, a client-reported context window and the optional cost.
     /// Existing clients carry neither of the last two, so their footer bytes
-    /// stay unchanged; an in-flight zero-token step does not wipe the last
-    /// completed step's context figure.
+    /// stay unchanged; a synthetic all-zero in-flight step does not wipe the
+    /// last completed figure, while an explicit snapshot with a reported window
+    /// or cost replaces the numerator even when its used count is zero.
     pub(super) fn observe_usage(&mut self, tokens: &crate::backend::TokenUsage) {
         if self.capabilities().usage == crate::backend::UsageMode::None {
             return;
         }
         let used = tokens.context_used();
-        if used > 0 {
+        let reported = tokens.context_window.is_some() || tokens.cost.is_some();
+        if used > 0 || reported {
             self.set_context_tokens(used);
         }
         self.reported_context_window = tokens.context_window.filter(|window| *window > 0);
@@ -6587,6 +6597,28 @@ mod tests {
         acc.push_compaction_at(Some(1_000), source(), &with_usage);
         let after_usage = acc.slice_fingerprint(0, acc.timeline_len());
         assert_ne!(after, after_usage, "the row's usage changes the fingerprint too");
+
+        let with_cost = crate::backend::Compaction {
+            usage: Some(crate::backend::TokenUsage {
+                input: 1,
+                output: 2,
+                total: 3,
+                cache_read: 4,
+                cache_write: 5,
+                context_window: Some(100_000),
+                cost: Some(crate::backend::TokenCost {
+                    amount: 0.5,
+                    currency: "USD".into(),
+                }),
+            }),
+            ..compaction("xyz")
+        };
+        acc.push_compaction_at(Some(1_000), source(), &with_cost);
+        let after_cost = acc.slice_fingerprint(0, acc.timeline_len());
+        assert_ne!(
+            after_usage, after_cost,
+            "the usage cost and window changes the fingerprint too"
+        );
     }
 
     /// A settled tool panel's File Delivery resolves asynchronously (ADR-0076);
@@ -6697,33 +6729,102 @@ mod tests {
     }
 
     /// ADR-0106: a cost is part of the usage axis, and an absent cost leaves
-    /// the footer byte-identical to the pre-cost rendering.
+    /// the footer byte-identical to the pre-change expected rendering.
     #[test]
     fn card_footer_omits_cost_when_absent_and_keeps_the_old_footer_bytes() {
-        let mut legacy = StreamAccumulator::new("test");
-        legacy.card_state = CardState::Done;
-        legacy.directory = Some("/root/workspace/dev/cola".into());
-        legacy.provider_id = Some("opencode-go".into());
-        legacy.model_id = Some("deepseek-v4-flash".into());
-        legacy.context_tokens = 84_200;
-        legacy.context_window = Some(200_000);
-        legacy.context_window_key = Some(("opencode-go".into(), "deepseek-v4-flash".into()));
-        legacy.push_text("结果");
-
-        let mut observed = legacy.clone();
-        observed.observe_usage(&crate::backend::TokenUsage {
+        let mut acc = StreamAccumulator::new("test");
+        acc.card_state = CardState::Done;
+        acc.directory = Some("/root/workspace/dev/cola".into());
+        acc.provider_id = Some("opencode-go".into());
+        acc.model_id = Some("deepseek-v4-flash".into());
+        acc.context_window_key = Some(("opencode-go".into(), "deepseek-v4-flash".into()));
+        acc.observe_usage(&crate::backend::TokenUsage {
             total: 84_200,
             context_window: Some(200_000),
             cost: None,
             ..Default::default()
         });
-        let text = observed.build_card().to_string();
-        assert!(!text.contains("💰"), "no cost segment when absent: {text}");
-        assert_eq!(
-            observed.build_card(),
-            legacy.build_card(),
-            "an absent cost must not change the footer bytes"
+        acc.push_text("结果");
+
+        let text = acc.build_card().to_string();
+        assert!(
+            text.contains(
+                "📁 /root/workspace/dev/cola · 🤖 opencode-go/deepseek-v4-flash · 📊 上下文 84k/200k (42%)"
+            ),
+            "the absent-cost footer must keep its exact pre-change bytes: {text}"
         );
+        assert!(!text.contains("💰"), "no cost segment when absent: {text}");
+    }
+
+    /// A reported usage snapshot whose used count is zero replaces the stale
+    /// numerator from the previous snapshot instead of pairing the old
+    /// numerator with the new window/cost.
+    #[test]
+    fn observe_usage_with_reported_zero_clears_the_stale_numerator() {
+        let mut acc = StreamAccumulator::new("test");
+        acc.card_state = CardState::Done;
+        acc.observe_usage(&crate::backend::TokenUsage {
+            total: 50_000,
+            context_window: Some(100_000),
+            cost: Some(crate::backend::TokenCost {
+                amount: 1.0,
+                currency: "USD".into(),
+            }),
+            ..Default::default()
+        });
+        assert!(acc.build_card().to_string().contains("50k/100k (50%)"));
+
+        acc.observe_usage(&crate::backend::TokenUsage {
+            total: 0,
+            context_window: Some(200_000),
+            cost: Some(crate::backend::TokenCost {
+                amount: 2.0,
+                currency: "USD".into(),
+            }),
+            ..Default::default()
+        });
+        let text = acc.build_card().to_string();
+        assert_eq!(acc.context_tokens, 0, "the zero snapshot replaces the numerator");
+        assert!(!text.contains("50k"), "stale numerator leaked: {text}");
+        assert!(
+            !text.contains("📊"),
+            "zero usage renders no context segment: {text}"
+        );
+        assert!(text.contains("💰 2 USD"), "the new cost snapshot renders: {text}");
+    }
+
+    /// Observe_usage clears a prior cost when the next snapshot omits it.
+    #[test]
+    fn observe_usage_clears_cost_when_the_next_snapshot_omits_it() {
+        let mut acc = StreamAccumulator::new("test");
+        acc.card_state = CardState::Done;
+        acc.observe_usage(&crate::backend::TokenUsage {
+            total: 10_000,
+            cost: Some(crate::backend::TokenCost {
+                amount: 1.0,
+                currency: "USD".into(),
+            }),
+            ..Default::default()
+        });
+        assert!(acc.build_card().to_string().contains("💰 1 USD"));
+        acc.observe_usage(&crate::backend::TokenUsage {
+            total: 12_000,
+            context_window: Some(100_000),
+            ..Default::default()
+        });
+        let text = acc.build_card().to_string();
+        assert!(
+            !text.contains("💰"),
+            "an absent cost must clear the old one: {text}"
+        );
+    }
+
+    #[test]
+    fn format_cost_amount_pins_the_sub_micro_fallback() {
+        assert_eq!(format_cost_amount(0.0), "0");
+        assert_eq!(format_cost_amount(0.0123), "0.0123");
+        assert_eq!(format_cost_amount(12.5), "12.5");
+        assert_eq!(format_cost_amount(0.0000001), "0.0000001");
     }
 
     /// A non-USD unit is rendered verbatim, never normalized to a guessed

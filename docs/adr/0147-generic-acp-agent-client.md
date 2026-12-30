@@ -30,6 +30,12 @@
 > data, never proof of identity. `release_session` and `/switch forget` never
 > close or delete, and `fork` stays unwired.
 
+> **Amended (2026-12-31, #1595)**: usage tokens and cost land — the neutral
+> `TokenUsage` gains an optional `cost { amount, currency }` and reported
+> `context_window`, ACP `usage_update` maps `used`/`size`/`cost` into the
+> Session's own usage snapshot (never a foreign Session's or the model-keyed
+> window read), and the Turn Footer renders the reported cost unit.
+
 ## Context
 
 ADR-0090 decision 4 put ACP aside as a later, cola-owned mode for breadth:
@@ -381,21 +387,22 @@ Permission card and Backend permission seams:
   `/autoaccept` staying limited to ordinary allow-once requests, and the
   neutral permission context.
 
-
 ## Update (2026-12-31, ticket #1595): Usage tokens and cost footer landed
 
 ACP `usage_update` now feeds the neutral Token Usage and Turn Footer surfaces:
 
 - The neutral `TokenUsage` gains an optional `cost { amount, currency }` and an
-  optional reported `context_window` (`usage_update.size`), both skipped when
-  absent so existing OpenCode and Codex serialization and footers stay
-  byte-identical.
+  optional reported `context_window` (`usage_update.size`), keeping existing
+  OpenCode and Codex wire decoding and footers byte-identical when absent.
 - The adapter decodes `usage_update.used` into context tokens, `size` into the
-  context window (also served through `Backend::model_context_window`), and
-  `cost.amount`/`cost.currency` into the footer cost segment. A malformed
-  `usage_update` is ignored; a malformed or missing cost omits only the cost.
-  Every valid `usage_update` replaces the Session's snapshot rather than summing
-  it, and a child Session's usage never sums into an ancestor's.
+  Session's own reported context window, and `cost.amount`/`cost.currency` into
+  the footer cost segment. `Backend::model_context_window` stays `None` because
+  ACP has no model identity to bind a window to; the footer reads the per-Session
+  snapshot instead. A malformed `usage_update` is ignored; a malformed or
+  missing cost omits only the cost. Every valid `usage_update` replaces the
+  Session's snapshot (including an explicit `used: 0`) rather than summing it,
+  and a child Session's usage never sums into an ancestor's. An idle Session
+  `usage_update` does not invent an assistant message.
 - `AgentCapabilities.usage` is `UsageMode::Cumulative`. The Turn Footer renders
   cost as `💰 <amount> <currency>` with the agent's reported currency or unit
   only when present, and keeps the existing footer bytes when absent.

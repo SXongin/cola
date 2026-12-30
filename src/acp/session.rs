@@ -1256,21 +1256,6 @@ impl AcpSessionStore {
         Some(transcript)
     }
 
-    /// The context window of the most recently updated Session that reported
-    /// one with its usage snapshot (ACP `usage_update.size`).
-    pub(crate) fn any_context_window(&self) -> Option<i64> {
-        let state = self.state.lock().expect("acp sessions");
-        state
-            .sessions
-            .values()
-            .filter_map(|session| {
-                let window = session.usage.as_ref().and_then(|usage| usage.context_window)?;
-                Some((session.updated_ms, window))
-            })
-            .max_by_key(|(updated_ms, _)| *updated_ms)
-            .map(|(_, window)| window)
-    }
-
     pub(crate) fn status(&self, session_id: &str) -> Option<SessionStatus> {
         let state = self.state.lock().expect("acp sessions");
         state.sessions.get(session_id).map(|session| session.status)
@@ -1479,7 +1464,7 @@ impl AcpSession {
                 completed: None,
             }),
             model: None,
-            tokens: None,
+            tokens: self.usage.clone(),
             error: None,
             parts: Vec::new(),
         });
@@ -1726,21 +1711,22 @@ impl AcpSession {
             tracing::debug!("ignoring malformed ACP usage_update");
             return;
         };
-        let index = if let Some(index) = self.active_assistant
+        self.usage = Some(usage.clone());
+        let target = if let Some(index) = self.active_assistant
             && index < self.messages.len()
             && index + 1 == self.messages.len()
         {
-            index
+            Some(index)
         } else if self.active_turn.is_some() {
-            self.ensure_assistant()
+            Some(self.ensure_assistant())
         } else {
             self.messages
                 .iter()
                 .rposition(|message| message.role == MessageRole::Assistant)
-                .unwrap_or_else(|| self.ensure_assistant())
         };
-        self.usage = Some(usage.clone());
-        self.messages[index].tokens = Some(usage);
+        if let Some(index) = target {
+            self.messages[index].tokens = Some(usage);
+        }
         self.touch_updated();
     }
 

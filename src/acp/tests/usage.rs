@@ -1,12 +1,12 @@
 //! ACP `usage_update` wire, Backend conformance and session-state tests
 //! (ADR-0147 decision 6, ticket #1595): context tokens, reported window and
 //! optional cost, with malformed/missing-cost tolerance and no cross-session
-//! summation.
+//! leakage or summation.
 
 use serde_json::{Value, json};
 
 use crate::acp::client::AcpClient;
-use crate::acp::session::AcpSessionStore;
+use crate::acp::session::{AcpSessionStore, StopReason};
 use crate::backend::types::{CreateSessionInput, Location, SessionStatus};
 use crate::backend::{
     AttachOutcome, Backend, MessageRole, SessionTranscript, TokenCost, TokenUsage, UsageMode,
@@ -97,18 +97,37 @@ async fn run_updates(updates: &[Value]) -> (FakeAcpAgent, AcpClient, String, Ses
     (fake, client, session_id, transcript)
 }
 
+fn ready_session(store: &AcpSessionStore, wire: &str, now_ms: i64) -> String {
+    let id = store
+        .insert(wire.to_string(), "/work".to_string(), 1, now_ms)
+        .expect("insert session");
+    let message_id = format!("msg_{wire}");
+    let (turn, _cancel_rx) = store
+        .begin_prompt(&id, 1, &message_id, "hi")
+        .expect("begin prompt");
+    store.complete_prompt(&id, 1, turn, StopReason::EndTurn);
+    id
+}
+
+fn apply_store_update(store: &AcpSessionStore, wire: &str, update: Value) {
+    store.apply_update(1, &json!({ "sessionId": wire, "update": update }));
+}
+
+fn store_tokens(store: &AcpSessionStore, session_id: &str) -> Option<TokenUsage> {
+    let transcript = store.transcript_with_terminal(session_id, &|_| None)?;
+    assistant_tokens(&transcript).cloned()
+}
+
 #[tokio::test]
-async fn usage_update_maps_used_size_and_cost_and_declares_cumulative_usage() {
+async fn usage_update_maps_used_size_and_cost() {
     let updates = [usage_update(
         42_000,
         200_000,
         Some(json!({ "amount": 0.0123, "currency": "USD" })),
     )];
-    let (fake, client, _, transcript) = run_updates(&updates).await;
+    let (fake, _, _, transcript) = run_updates(&updates).await;
 
-    assert_eq!(client.capabilities().usage, UsageMode::Cumulative);
     assert_eq!(fake.starts().len(), 1, "one shared agent process");
-
     let tokens = assistant_tokens(&transcript).expect("assistant carries the usage snapshot");
     assert_eq!(tokens.context_used(), 42_000);
     assert_eq!(tokens.total, 42_000);
@@ -120,13 +139,20 @@ async fn usage_update_maps_used_size_and_cost_and_declares_cumulative_usage() {
             currency: "USD".to_string(),
         })
     );
+}
+
+#[tokio::test]
+async fn model_context_window_never_reports_an_unresolved_session_window() {
+    let updates = [usage_update(42_000, 200_000, None)];
+    let (_, client, _, _) = run_updates(&updates).await;
+
     assert_eq!(
         client
             .model_context_window("acp", "acp")
             .await
             .expect("context window read"),
-        Some(200_000),
-        "the reported usage_update.size feeds the context-window read"
+        None,
+        "ACP has no model identity; a Session's size must not leak through the model-keyed read"
     );
 }
 
@@ -142,12 +168,31 @@ async fn usage_update_without_cost_maps_context_usage_only() {
 }
 
 #[tokio::test]
+async fn usage_update_with_non_usd_cost_keeps_the_reported_unit() {
+    let updates = [usage_update(
+        300,
+        20_000,
+        Some(json!({ "amount": 12.5, "currency": "credits" })),
+    )];
+    let (_, _, _, transcript) = run_updates(&updates).await;
+
+    let tokens = assistant_tokens(&transcript).expect("usage lands");
+    assert_eq!(
+        tokens.cost,
+        Some(TokenCost {
+            amount: 12.5,
+            currency: "credits".to_string(),
+        })
+    );
+}
+
+#[tokio::test]
 async fn every_usage_update_replaces_context_and_cost() {
     let updates = [
         usage_update(100, 1_000, Some(json!({ "amount": 0.5, "currency": "USD" }))),
         usage_update(250, 2_000, Some(json!({ "amount": 0.75, "currency": "USD" }))),
     ];
-    let (_, client, _, transcript) = run_updates(&updates).await;
+    let (_, _, _, transcript) = run_updates(&updates).await;
 
     let tokens = assistant_tokens(&transcript).expect("assistant carries the latest snapshot");
     assert_eq!(
@@ -164,12 +209,25 @@ async fn every_usage_update_replaces_context_and_cost() {
         }),
         "cost is the latest snapshot, never the sum"
     );
+}
+
+#[tokio::test]
+async fn usage_update_with_zero_used_replaces_a_positive_snapshot() {
+    let updates = [
+        usage_update(50_000, 100_000, Some(json!({ "amount": 1.0, "currency": "USD" }))),
+        usage_update(0, 200_000, Some(json!({ "amount": 2.0, "currency": "USD" }))),
+    ];
+    let (_, _, _, transcript) = run_updates(&updates).await;
+
+    let tokens = assistant_tokens(&transcript).expect("latest zero snapshot lands");
+    assert_eq!(tokens.context_used(), 0, "zero replaces the stale numerator");
+    assert_eq!(tokens.context_window, Some(200_000));
     assert_eq!(
-        client
-            .model_context_window("acp", "acp")
-            .await
-            .expect("context window read"),
-        Some(2_000)
+        tokens.cost,
+        Some(TokenCost {
+            amount: 2.0,
+            currency: "USD".to_string(),
+        })
     );
 }
 
@@ -188,31 +246,17 @@ async fn usage_update_with_malformed_cost_keeps_usage_and_omits_cost() {
     assert_eq!(tokens.cost, None, "a malformed cost is omitted");
 }
 
-fn store_tokens(store: &AcpSessionStore, session_id: &str) -> Option<TokenUsage> {
-    let transcript = store.transcript_with_terminal(session_id, &|_| None)?;
-    assistant_tokens(&transcript).cloned()
-}
-
 #[test]
-fn store_usage_update_tolerates_malformed_usage_and_cost_variants() {
+fn malformed_cost_variants_are_omitted_without_dropping_usage() {
     let store = AcpSessionStore::new();
-    let id = store
-        .insert("wire".to_string(), "/work".to_string(), 1, 1)
-        .expect("insert session");
-    let apply = |update: Value| {
-        store.apply_update(1, &json!({ "sessionId": "wire", "update": update }));
-    };
-
-    apply(usage_update(
-        10,
-        100,
-        Some(json!({ "amount": 1.25, "currency": "USD" })),
-    ));
-    let initial = store_tokens(&store, &id).expect("initial usage");
-    assert_eq!(initial.context_used(), 10);
-    assert_eq!(initial.context_window, Some(100));
+    let id = ready_session(&store, "wire", 1);
+    apply_store_update(
+        &store,
+        "wire",
+        usage_update(10, 100, Some(json!({ "amount": 1.25, "currency": "USD" }))),
+    );
     assert_eq!(
-        initial.cost,
+        store_tokens(&store, &id).expect("initial usage").cost,
         Some(TokenCost {
             amount: 1.25,
             currency: "USD".to_string(),
@@ -233,24 +277,23 @@ fn store_usage_update_tolerates_malformed_usage_and_cost_variants() {
     ];
     for (index, cost) in malformed_costs.into_iter().enumerate() {
         let used = 20 + index as i64;
-        apply(usage_update(used, 1_000, Some(cost)));
+        apply_store_update(&store, "wire", usage_update(used, 1_000, Some(cost)));
         let tokens = store_tokens(&store, &id).expect("usage still updates");
         assert_eq!(tokens.context_used(), used, "usage applies with malformed cost");
         assert_eq!(tokens.context_window, Some(1_000));
         assert_eq!(tokens.cost, None, "malformed cost is omitted");
     }
+}
 
-    let non_usd = TokenCost {
-        amount: 12.5,
-        currency: "credits".to_string(),
-    };
-    apply(usage_update(
-        300,
-        2_000,
-        Some(json!({ "amount": non_usd.amount, "currency": non_usd.currency })),
-    ));
-    let tokens = store_tokens(&store, &id).expect("non-USD usage");
-    assert_eq!(tokens.cost, Some(non_usd));
+#[test]
+fn malformed_usage_variants_are_ignored_without_replacing_previous_usage() {
+    let store = AcpSessionStore::new();
+    let id = ready_session(&store, "wire", 1);
+    apply_store_update(
+        &store,
+        "wire",
+        usage_update(300, 2_000, Some(json!({ "amount": 12.5, "currency": "credits" }))),
+    );
 
     for malformed in [
         json!({ "sessionUpdate": "usage_update", "used": 400 }),
@@ -261,7 +304,7 @@ fn store_usage_update_tolerates_malformed_usage_and_cost_variants() {
         json!({ "sessionUpdate": "usage_update", "used": 400, "size": 5_000.5 }),
         json!({ "sessionUpdate": "usage_update", "used": 400.5, "size": 5_000 }),
     ] {
-        apply(malformed);
+        apply_store_update(&store, "wire", malformed);
         let tokens = store_tokens(&store, &id).expect("previous usage is kept");
         assert_eq!(
             tokens.context_used(),
@@ -280,29 +323,52 @@ fn store_usage_update_tolerates_malformed_usage_and_cost_variants() {
 }
 
 #[test]
+fn sessions_keep_their_own_reported_context_window() {
+    let store = AcpSessionStore::new();
+    let first = ready_session(&store, "first-wire", 1);
+    let second = ready_session(&store, "second-wire", 2);
+    apply_store_update(&store, "first-wire", usage_update(100, 100_000, None));
+    apply_store_update(&store, "second-wire", usage_update(200, 200_000, None));
+
+    assert_eq!(
+        store_tokens(&store, &first).unwrap().context_window,
+        Some(100_000)
+    );
+    assert_eq!(
+        store_tokens(&store, &second).unwrap().context_window,
+        Some(200_000)
+    );
+
+    apply_store_update(&store, "second-wire", usage_update(250, 300_000, None));
+    assert_eq!(
+        store_tokens(&store, &first).unwrap().context_window,
+        Some(100_000),
+        "a later Session update never leaks into another Session"
+    );
+    assert_eq!(
+        store_tokens(&store, &second).unwrap().context_window,
+        Some(300_000)
+    );
+}
+
+#[test]
 fn child_session_usage_never_sums_into_the_ancestor_session() {
     let store = AcpSessionStore::new();
-    let parent = store
-        .insert("parent-wire".to_string(), "/work".to_string(), 1, 1)
-        .expect("parent");
-    let child = store
-        .insert("child-wire".to_string(), "/work".to_string(), 1, 2)
-        .expect("child");
-    let apply = |wire: &str, update: Value| {
-        store.apply_update(1, &json!({ "sessionId": wire, "update": update }));
-    };
-
-    apply(
+    let parent = ready_session(&store, "parent-wire", 1);
+    let child = ready_session(&store, "child-wire", 2);
+    apply_store_update(
+        &store,
         "parent-wire",
         usage_update(100, 1_000, Some(json!({ "amount": 1.0, "currency": "USD" }))),
     );
-    apply(
+    apply_store_update(
+        &store,
         "child-wire",
         usage_update(300, 2_000, Some(json!({ "amount": 2.5, "currency": "USD" }))),
     );
+
     let parent_tokens = store_tokens(&store, &parent).expect("parent usage");
     assert_eq!(parent_tokens.context_used(), 100);
-    assert_eq!(parent_tokens.context_window, Some(1_000));
     assert_eq!(
         parent_tokens.cost,
         Some(TokenCost {
@@ -321,12 +387,31 @@ fn child_session_usage_never_sums_into_the_ancestor_session() {
         })
     );
 
-    apply(
+    apply_store_update(
+        &store,
         "child-wire",
         usage_update(350, 2_000, Some(json!({ "amount": 3.0, "currency": "USD" }))),
     );
     assert_eq!(store_tokens(&store, &parent).unwrap().cost.unwrap().amount, 1.0);
     assert_eq!(store_tokens(&store, &child).unwrap().cost.unwrap().amount, 3.0);
+}
+
+#[test]
+fn idle_usage_update_creates_no_phantom_assistant_message() {
+    let store = AcpSessionStore::new();
+    let id = store
+        .insert("wire".to_string(), "/work".to_string(), 1, 1)
+        .expect("insert session");
+    apply_store_update(&store, "wire", usage_update(50, 1_000, None));
+
+    let transcript = store
+        .transcript_with_terminal(&id, &|_| None)
+        .expect("transcript");
+    assert!(
+        transcript.messages.is_empty(),
+        "an idle Session usage_update must not invent an assistant message: {:?}",
+        transcript.messages
+    );
 }
 
 #[tokio::test]
