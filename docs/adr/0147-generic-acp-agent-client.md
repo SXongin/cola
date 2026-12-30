@@ -338,10 +338,14 @@ The staged client-capability declaration now also advertises `plan` and
   unknown id is ignored) and clears the surface when it was the visible plan.
 - `compaction_update` and `compaction_summary_chunk` create and patch one neutral
   `Compaction` per `compactionId` (first-seen position, summary chunks,
-  replacement/clear patch semantics, failure error), rendered by the existing
-  Compaction card row.
+  replacement/clear patch semantics, failure error, open-union unknown statuses
+  preserved as `CompactionStatus::Other` with a generic card state), rendered by
+  the existing Compaction card row. Malformed or statusless updates are ignored
+  rather than creating a phantom row.
 - `AgentCapabilities` declares `plan = TurnPlan` and `compaction = true` while
   keeping diffs, MCP, background runs, usage, questions and modes absent until
   their own slices; a surface still renders only when its facts arrive, so an
   agent that sends no plan or compaction produces no plan or compaction
-  surface.
+  surface. Manual `/compact` availability is a separate client fact
+  (`Backend::compact_supported`), false on ACP, so `/compact` keeps its
+  unavailable reply while agents' compaction notifications render.

@@ -15,7 +15,7 @@
 //! They are typed here and empty on a generation that records none (V1), so no
 //! flow re-derives them from message kinds or timestamps.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use super::file_content::FileContent;
@@ -1954,13 +1954,39 @@ pub struct Compaction {
 
 /// How a compaction ended. A payload that reports no `status` (V1's shape,
 /// which has no such field) is [completed](CompactionStatus::Completed).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// ACP's status union is open, so an unseen status keeps its raw spelling
+/// instead of being mapped onto a lifecycle it did not report.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CompactionStatus {
     /// Still summarizing. No summary is readable yet.
     Running,
     Completed,
     Failed,
+    /// A status this build does not model, kept verbatim.
+    Other(String),
+}
+
+impl Serialize for CompactionStatus {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Other(status) => status,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for CompactionStatus {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "running" => Self::Running,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            _ => Self::Other(raw),
+        })
+    }
 }
 
 /// Why a compaction ran: on its own because the window filled

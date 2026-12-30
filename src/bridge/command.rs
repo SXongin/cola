@@ -2318,7 +2318,7 @@ pub(crate) async fn handle_command(
             crate::bridge::background::run(handles, &thread_key, message_id).await?;
         }
         Command::Compact => {
-            if !handles.flow.backend.capabilities().compaction {
+            if !handles.flow.backend.compact_supported() {
                 handles
                     .flow
                     .platform

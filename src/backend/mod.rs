@@ -1264,6 +1264,14 @@ pub trait Backend: ServerLifecycle + Send + Sync {
 
     async fn interrupt(&self, session_id: &str) -> Result<()>;
 
+    /// Whether `/compact` can call [`Self::compact`]. Defaults to the
+    /// compaction rendering capability; a client that only renders the agent's
+    /// compaction notifications overrides this false so `/compact` reports
+    /// unavailable instead of failing at the call.
+    fn compact_supported(&self) -> bool {
+        self.capabilities().compaction
+    }
+
     /// Compact a session's context. V1 takes no request body and answers 204;
     /// V2 takes an empty payload and answers `{data}` — the strategy owns the
     /// generation's shape.

@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::acp::client::AcpClient;
+use crate::acp::session::AcpSessionStore;
 use crate::backend::types::{CreateSessionInput, Location, SessionStatus};
 use crate::backend::{
     Backend, CompactionReason, CompactionStatus, ContentBlock, FileAction, MessageRole, Part,
@@ -470,7 +471,7 @@ async fn classic_plan_entries_map_to_the_turn_todo_list() {
 }
 
 #[tokio::test]
-async fn plan_update_and_plan_removed_replace_and_remove_identified_plans() {
+async fn plan_update_replaces_the_plan_with_the_same_id() {
     let updates = vec![
         json!({
             "sessionUpdate": "plan_update",
@@ -488,10 +489,6 @@ async fn plan_update_and_plan_removed_replace_and_remove_identified_plans() {
                 "entries": [{ "content": "Replacement step", "priority": "high", "status": "in_progress" }],
             },
         }),
-        json!({
-            "sessionUpdate": "plan_removed",
-            "planId": "unknown-plan",
-        }),
     ];
     let (_fake, transcript) = run_updates(&updates).await;
     let anchor = transcript.anchor_of_user("msg_anchor").expect("anchor");
@@ -499,25 +496,106 @@ async fn plan_update_and_plan_removed_replace_and_remove_identified_plans() {
     assert_eq!(todo.steps.len(), 1);
     assert_eq!(todo.steps[0].text, "Replacement step");
     assert_eq!(todo.steps[0].status, crate::backend::TodoStatus::InProgress);
+}
 
-    let removed_updates = vec![
+#[tokio::test]
+async fn plan_removed_of_a_non_visible_plan_keeps_the_visible_plan() {
+    let updates = vec![
         json!({
             "sessionUpdate": "plan_update",
             "plan": {
                 "type": "items",
                 "planId": "plan-1",
-                "entries": [{ "content": "Gone step", "priority": "high", "status": "pending" }],
+                "entries": [{ "content": "First plan", "priority": "high", "status": "pending" }],
+            },
+        }),
+        json!({
+            "sessionUpdate": "plan_update",
+            "plan": {
+                "type": "items",
+                "planId": "plan-2",
+                "entries": [{ "content": "Visible plan", "priority": "high", "status": "pending" }],
             },
         }),
         json!({ "sessionUpdate": "plan_removed", "planId": "plan-1" }),
     ];
-    let (_fake, removed) = run_updates(&removed_updates).await;
-    let anchor = removed.anchor_of_user("msg_anchor").expect("anchor");
-    let todo = removed
+    let (_fake, transcript) = run_updates(&updates).await;
+    let anchor = transcript.anchor_of_user("msg_anchor").expect("anchor");
+    let todo = transcript.turn_for_user(&anchor).todo.expect("todo list");
+    assert_eq!(todo.steps.len(), 1);
+    assert_eq!(todo.steps[0].text, "Visible plan");
+}
+
+#[tokio::test]
+async fn plan_removed_of_the_visible_plan_clears_the_surface() {
+    let updates = vec![
+        json!({
+            "sessionUpdate": "plan_update",
+            "plan": {
+                "type": "items",
+                "planId": "plan-1",
+                "entries": [{ "content": "Older plan", "priority": "high", "status": "pending" }],
+            },
+        }),
+        json!({
+            "sessionUpdate": "plan_update",
+            "plan": {
+                "type": "items",
+                "planId": "plan-2",
+                "entries": [{ "content": "Visible plan", "priority": "high", "status": "pending" }],
+            },
+        }),
+        json!({ "sessionUpdate": "plan_removed", "planId": "plan-2" }),
+    ];
+    let (_fake, transcript) = run_updates(&updates).await;
+    let anchor = transcript.anchor_of_user("msg_anchor").expect("anchor");
+    let todo = transcript
         .turn_for_user(&anchor)
         .todo
         .expect("empty todo clears the surface");
-    assert!(todo.steps.is_empty(), "plan_removed empties the plan surface");
+    assert!(
+        todo.steps.is_empty(),
+        "removing the visible plan clears the surface instead of restoring an older plan"
+    );
+}
+
+#[tokio::test]
+async fn plan_removed_of_an_unknown_plan_is_ignored() {
+    let updates = vec![
+        json!({
+            "sessionUpdate": "plan_update",
+            "plan": {
+                "type": "items",
+                "planId": "plan-1",
+                "entries": [{ "content": "Kept step", "priority": "high", "status": "pending" }],
+            },
+        }),
+        json!({ "sessionUpdate": "plan_removed", "planId": "unknown-plan" }),
+    ];
+    let (_fake, transcript) = run_updates(&updates).await;
+    let anchor = transcript.anchor_of_user("msg_anchor").expect("anchor");
+    let todo = transcript.turn_for_user(&anchor).todo.expect("todo list");
+    assert_eq!(todo.steps[0].text, "Kept step");
+}
+
+#[tokio::test]
+async fn markdown_plan_update_maps_checklist_steps() {
+    let updates = vec![json!({
+        "sessionUpdate": "plan_update",
+        "plan": {
+            "type": "markdown",
+            "planId": "plan-md",
+            "content": "## Steps\n- [ ] Inspect parser\n- [x] Patch decoder",
+        },
+    })];
+    let (_fake, transcript) = run_updates(&updates).await;
+    let anchor = transcript.anchor_of_user("msg_anchor").expect("anchor");
+    let todo = transcript.turn_for_user(&anchor).todo.expect("todo list");
+    assert_eq!(todo.steps.len(), 2);
+    assert_eq!(todo.steps[0].text, "Inspect parser");
+    assert_eq!(todo.steps[0].status, crate::backend::TodoStatus::Pending);
+    assert_eq!(todo.steps[1].text, "Patch decoder");
+    assert_eq!(todo.steps[1].status, crate::backend::TodoStatus::Completed);
 }
 
 #[tokio::test]
@@ -597,6 +675,260 @@ async fn compaction_updates_and_summary_chunks_patch_the_neutral_entry() {
     assert_eq!(compactions[2].error.as_deref(), Some("context overflow"));
     assert_eq!(compactions[3].status, CompactionStatus::Completed);
     assert_eq!(compactions[3].summary, "kept summary");
+}
+
+#[tokio::test]
+async fn opaque_tool_title_update_refreshes_identity_without_name() {
+    let updates = vec![
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_title",
+            "title": "Join children",
+            "kind": "other",
+            "status": "in_progress",
+        }),
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_title",
+            "title": "Join failed",
+        }),
+    ];
+    let (_fake, transcript) = run_updates(&updates).await;
+    let call = tool_call(&transcript, "call_title");
+    assert_eq!(call.title.as_deref(), Some("Join failed"));
+    assert_eq!(call.identity.name, "Join failed");
+    assert_eq!(call.status, ToolStatus::Running);
+    let card = CardBuilder::new()
+        .with_state(CardState::Streaming)
+        .with_tool(ToolPanel::new(call.clone()))
+        .build();
+    let text = crate::bridge::test_support::card_text(&card);
+    assert!(text.contains("Join failed"), "{text}");
+    assert!(!text.contains("Join children"), "{text}");
+}
+
+#[tokio::test]
+async fn mixed_diff_and_text_content_renders_both() {
+    let updates = vec![json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_mixed",
+        "title": "Edit with note",
+        "kind": "edit",
+        "status": "completed",
+        "content": [
+            {
+                "type": "diff",
+                "path": "/work/a.rs",
+                "oldText": "old",
+                "newText": "new",
+            },
+            { "type": "content", "content": { "type": "text", "text": "after note" } },
+        ],
+    })];
+    let (_fake, transcript) = run_updates(&updates).await;
+    let call = tool_call(&transcript, "call_mixed");
+    assert_eq!(call.detail, ToolDetail::Opaque);
+    let texts: Vec<&str> = call
+        .output
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.contains(&"after note"), "{texts:?}");
+    let diff = texts
+        .iter()
+        .find(|text| text.contains("@@"))
+        .copied()
+        .expect("diff text");
+    assert!(diff.contains("--- /work/a.rs"), "{diff}");
+    assert!(diff.contains("+++ /work/a.rs"), "{diff}");
+    assert!(diff.contains("-old"), "{diff}");
+    assert!(diff.contains("+new"), "{diff}");
+}
+
+#[tokio::test]
+async fn malformed_compaction_updates_create_no_entry() {
+    let updates = vec![
+        json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "cmp-noop",
+        }),
+        json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "cmp-number",
+            "status": 42,
+        }),
+        json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "cmp-empty",
+            "status": "",
+        }),
+    ];
+    let (_fake, transcript) = run_updates(&updates).await;
+    let count = transcript
+        .messages
+        .iter()
+        .filter(|message| message.role == MessageRole::Other("compaction".into()))
+        .count();
+    assert_eq!(count, 0, "malformed updates must not create a phantom compaction");
+}
+
+#[tokio::test]
+async fn unknown_and_cancelled_compaction_statuses_are_preserved_without_error() {
+    let updates = vec![
+        json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "cmp-cancelled",
+            "status": "cancelled",
+        }),
+        json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "cmp-future",
+            "status": "_future_status",
+        }),
+    ];
+    let (_fake, transcript) = run_updates(&updates).await;
+    let compactions: Vec<_> = transcript
+        .messages
+        .iter()
+        .filter(|message| message.role == MessageRole::Other("compaction".into()))
+        .filter_map(|message| match message.parts.first() {
+            Some(Part::Compaction(fact)) => Some(fact.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(compactions.len(), 2);
+    assert_eq!(compactions[0].status, CompactionStatus::Other("cancelled".into()));
+    assert_eq!(compactions[0].error, None, "no invented cancelled error");
+    assert_eq!(
+        compactions[1].status,
+        CompactionStatus::Other("_future_status".into())
+    );
+    assert_eq!(compactions[1].error, None);
+}
+
+fn started_store() -> (AcpSessionStore, String) {
+    let store = AcpSessionStore::new();
+    let id = store
+        .insert("wire".into(), "/work".into(), 1, 1_000)
+        .expect("insert session");
+    store
+        .begin_prompt(&id, 1, "msg_anchor", "do the work")
+        .expect("begin prompt");
+    (store, id)
+}
+
+fn updated_ms(store: &AcpSessionStore, id: &str) -> i64 {
+    store
+        .session_info(id)
+        .and_then(|info| info.time)
+        .map(|time| time.updated)
+        .expect("session time")
+}
+
+fn apply_store_update(store: &AcpSessionStore, update: Value) {
+    store.apply_update(1, &json!({ "sessionId": "wire", "update": update }));
+}
+
+#[test]
+fn tool_updates_advance_session_updated_time() {
+    let (store, id) = started_store();
+    let before = updated_ms(&store, &id);
+    apply_store_update(
+        &store,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_time",
+            "title": "Timed tool",
+            "kind": "other",
+            "status": "in_progress",
+        }),
+    );
+    let created = updated_ms(&store, &id);
+    assert!(created > before, "tool_call advances updated time");
+    apply_store_update(
+        &store,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_time",
+            "status": "completed",
+        }),
+    );
+    assert!(
+        updated_ms(&store, &id) > created,
+        "tool_call_update advances updated time"
+    );
+}
+
+#[test]
+fn plan_updates_advance_session_updated_time() {
+    let (store, id) = started_store();
+    let before = updated_ms(&store, &id);
+    apply_store_update(
+        &store,
+        json!({
+            "sessionUpdate": "plan_update",
+            "plan": {
+                "type": "items",
+                "planId": "plan-time",
+                "entries": [{ "content": "Step", "priority": "high", "status": "pending" }],
+            },
+        }),
+    );
+    let applied = updated_ms(&store, &id);
+    assert!(applied > before, "plan_update advances updated time");
+    apply_store_update(
+        &store,
+        json!({ "sessionUpdate": "plan_removed", "planId": "plan-time" }),
+    );
+    assert!(
+        updated_ms(&store, &id) > applied,
+        "plan_removed advances updated time"
+    );
+}
+
+#[test]
+fn compaction_updates_advance_session_updated_time() {
+    let (store, id) = started_store();
+    let before = updated_ms(&store, &id);
+    apply_store_update(
+        &store,
+        json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "cmp-time",
+            "status": "in_progress",
+        }),
+    );
+    let created = updated_ms(&store, &id);
+    assert!(created > before, "compaction_update advances updated time");
+    apply_store_update(
+        &store,
+        json!({
+            "sessionUpdate": "compaction_summary_chunk",
+            "compactionId": "cmp-time",
+            "content": { "type": "text", "text": "chunk" },
+        }),
+    );
+    let chunked = updated_ms(&store, &id);
+    assert!(
+        chunked > created,
+        "compaction_summary_chunk advances updated time"
+    );
+    apply_store_update(
+        &store,
+        json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "cmp-time",
+            "status": "completed",
+        }),
+    );
+    assert!(
+        updated_ms(&store, &id) > chunked,
+        "a compaction patch advances updated time"
+    );
 }
 
 #[test]

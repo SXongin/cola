@@ -5748,7 +5748,7 @@ mod tests {
         DeliveredCompaction {
             message_id: MessageId::new(message),
             part_index: index,
-            status: fact.status,
+            status: fact.status.clone(),
             digest: revision_digest(fact),
         }
     }

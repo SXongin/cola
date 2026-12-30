@@ -11,6 +11,8 @@ use crate::backend::{TodoList, TodoStatus, TodoStep};
 #[derive(Debug, Default)]
 pub(crate) struct PlanBook {
     plans: Vec<NamedPlan>,
+    /// The plan id currently shown on the surface; `None` is no visible plan.
+    visible: Option<Option<String>>,
 }
 
 #[derive(Debug)]
@@ -56,26 +58,42 @@ impl PlanBook {
         true
     }
 
-    /// Remove an identified plan. An unknown id is ignored (ACP requires that).
+    /// Remove an identified plan. An unknown id is ignored (ACP requires that);
+    /// removing the visible plan clears the surface instead of falling back to
+    /// an older plan.
     pub(crate) fn remove(&mut self, update: &Value) -> bool {
         let Some(id) = update.get("planId").and_then(Value::as_str) else {
             return false;
         };
-        let before = self.plans.len();
-        self.plans.retain(|plan| plan.id.as_deref() != Some(id));
-        self.plans.len() != before
+        let Some(index) = self.plans.iter().position(|plan| plan.id.as_deref() == Some(id)) else {
+            return false;
+        };
+        self.plans.remove(index);
+        if self
+            .visible
+            .as_ref()
+            .is_some_and(|key| key.as_deref() == Some(id))
+        {
+            self.visible = None;
+        }
+        true
     }
 
     /// The whole checklist the card-tail plan surface should render now.
     pub(crate) fn visible(&self) -> Option<TodoList> {
-        self.plans.last().map(|plan| plan.todo.clone())
+        let key = self.visible.as_ref()?;
+        self.plans
+            .iter()
+            .find(|plan| &plan.id == key)
+            .map(|plan| plan.todo.clone())
     }
 
     fn replace(&mut self, id: Option<String>, todo: TodoList) {
         if let Some(index) = self.plans.iter().position(|plan| plan.id == id) {
             self.plans.remove(index);
         }
-        self.plans.push(NamedPlan { id, todo });
+        self.plans.push(NamedPlan { id: id.clone(), todo });
+        self.visible = Some(id);
     }
 }
 

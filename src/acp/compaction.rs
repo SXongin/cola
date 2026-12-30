@@ -20,39 +20,49 @@ pub(crate) fn in_progress_compaction() -> Compaction {
     }
 }
 
-/// Apply one `compaction_update` payload to its fact. Returns `false` when the
-/// payload carries no usable status and no summary/error patch.
-pub(crate) fn apply_compaction_update(fact: &mut Compaction, update: &Value) -> bool {
-    let mut changed = false;
-    let raw_status = update.get("status").and_then(Value::as_str);
-    if let Some(raw_status) = raw_status {
-        let (status, default_error) = decode_status(raw_status);
-        fact.status = status;
-        if let Some(error) = default_error
-            && fact.error.is_none()
-        {
-            fact.error = Some(error);
-        }
-        changed = true;
+/// One validated `compaction_update` patch, decoded before a row is created so
+/// a no-op or malformed payload cannot leave a phantom Running entry behind.
+pub(crate) struct CompactionUpdate {
+    status: CompactionStatus,
+    summary: Option<Option<String>>,
+    error: Option<Option<String>>,
+}
+
+/// Decode one `compaction_update`; `None` when it carries no valid status
+/// (ACP requires one) or an empty status string.
+pub(crate) fn decode_compaction_update(update: &Value) -> Option<CompactionUpdate> {
+    let raw_status = update
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|status| !status.is_empty())?;
+    let status = decode_status(raw_status);
+    let summary = match update.get("summary") {
+        Some(Value::Null) => Some(None),
+        Some(Value::Array(_)) => Some(Some(content_blocks_text(update.get("summary")?))),
+        _ => None,
+    };
+    let error = match update.get("error") {
+        Some(Value::Null) => Some(None),
+        Some(Value::String(text)) => Some(Some(text.clone())),
+        _ => None,
+    };
+    Some(CompactionUpdate {
+        status,
+        summary,
+        error,
+    })
+}
+
+/// Apply one validated patch: status always replaces; summary/error patch with
+/// omission-unchanged, null-clear and value-replace semantics.
+pub(crate) fn apply_compaction_update(fact: &mut Compaction, update: &CompactionUpdate) {
+    fact.status = update.status.clone();
+    if let Some(summary) = &update.summary {
+        fact.summary = summary.clone().unwrap_or_default();
     }
-    if let Some(summary) = update.get("summary") {
-        if summary.is_null() {
-            fact.summary.clear();
-            changed = true;
-        } else if summary.is_array() {
-            fact.summary = content_blocks_text(summary);
-            changed = true;
-        }
+    if let Some(error) = &update.error {
+        fact.error = error.clone();
     }
-    if let Some(error) = update.get("error") {
-        fact.error = match error {
-            Value::Null => None,
-            Value::String(text) => Some(text.clone()),
-            _ => fact.error.clone(),
-        };
-        changed = true;
-    }
-    changed
 }
 
 /// The text one `compaction_summary_chunk` carries, when its content block is
@@ -70,16 +80,12 @@ pub(crate) fn append_summary_chunk(fact: &mut Compaction, update: &Value) -> boo
     true
 }
 
-fn decode_status(status: &str) -> (CompactionStatus, Option<String>) {
+fn decode_status(status: &str) -> CompactionStatus {
     match status {
-        "in_progress" => (CompactionStatus::Running, None),
-        "completed" => (CompactionStatus::Completed, None),
-        "failed" => (CompactionStatus::Failed, None),
-        "cancelled" => (CompactionStatus::Failed, Some("cancelled".to_string())),
-        other => (
-            CompactionStatus::Failed,
-            Some(format!("compaction status `{other}`")),
-        ),
+        "in_progress" => CompactionStatus::Running,
+        "completed" => CompactionStatus::Completed,
+        "failed" => CompactionStatus::Failed,
+        other => CompactionStatus::Other(other.to_string()),
     }
 }
 
