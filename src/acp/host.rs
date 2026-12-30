@@ -56,6 +56,15 @@ enum StartedElicitation {
     Waiting(oneshot::Receiver<ElicitationAnswer>),
 }
 
+enum ElicitationRoute {
+    Cancelled,
+    Resolved {
+        scope: RequestScope,
+        session_id: Option<String>,
+        wire_session_id: Option<String>,
+    },
+}
+
 struct PendingElicitation {
     request: QuestionRequest,
     form: Option<FormSchema>,
@@ -71,6 +80,11 @@ struct Elicitations {
     /// `elicitation/complete`. Completing an unknown or already-completed id
     /// is a no-op.
     outstanding_urls: HashSet<String>,
+    /// URL elicitation ids whose `elicitation/create` frame arrival was stamped
+    /// before the handler registered. A same-burst `elicitation/complete` marks
+    /// one completed early so a delayed registration cannot leave a stale card.
+    arrived_urls: HashSet<String>,
+    completed_early: HashSet<String>,
     closed: bool,
 }
 
@@ -82,13 +96,15 @@ struct PendingPermission {
     delivery: ResponseDelivery,
 }
 
-/// One open cancellation window for a Session. New permission requests that
-/// arrive while it is open are answered `cancelled` immediately and their
-/// response deliveries are tracked here so the cancellation caller can await
-/// them before sending `session/cancel` or `session/close`.
+/// One open cancellation window for a Session. New permission and elicitation
+/// requests that arrive while it is open are answered cancelled/cancel
+/// immediately and their response deliveries are tracked here so the
+/// cancellation caller can await them before sending `session/cancel` or
+/// `session/close`.
 #[derive(Default)]
 struct CancellingSession {
     deliveries: Vec<(String, ResponseDelivery)>,
+    elicitation_deliveries: Vec<(String, ResponseDelivery)>,
 }
 
 pub(crate) struct CancellationWindowGuard {
@@ -116,6 +132,19 @@ struct Confirmations {
     /// `cancelled` instead of failing session resolution.
     wire_cancel_epochs: HashMap<String, u64>,
     cancelling: HashMap<String, CancellingSession>,
+}
+
+/// The URL-mode `elicitationId` carried by an `elicitation/create` frame, used
+/// to reserve the arrival synchronously before the handler is spawned.
+fn url_elicitation_id(params: &Value) -> Option<String> {
+    if params.get("mode").and_then(Value::as_str) != Some("url") {
+        return None;
+    }
+    params
+        .get("elicitationId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
 }
 
 /// A random namespace for one ACP Agent Client connection. Cola persists
@@ -221,6 +250,51 @@ impl AcpHost {
         }
     }
 
+    fn take_early_completed_url(&self, params: &Value) -> bool {
+        let Some(id) = url_elicitation_id(params) else {
+            return false;
+        };
+        let mut state = self.elicitations.lock().expect("acp elicitations");
+        state.arrived_urls.remove(&id);
+        state.completed_early.remove(&id)
+    }
+
+    fn route_elicitation(
+        &self,
+        scope: ElicitationScope,
+        arrival: &RequestArrival,
+    ) -> Result<ElicitationRoute, RpcError> {
+        match scope {
+            ElicitationScope::Session(wire_id) => {
+                if self.wire_cancelled_since(&wire_id, arrival.epoch) {
+                    return Ok(ElicitationRoute::Cancelled);
+                }
+                match self.sessions.neutral_for_wire(self.generation, &wire_id) {
+                    Some((neutral, _cwd)) => Ok(ElicitationRoute::Resolved {
+                        scope: RequestScope::Session,
+                        session_id: Some(neutral),
+                        wire_session_id: Some(wire_id),
+                    }),
+                    None => Err(RpcError::invalid_params(format!(
+                        "unknown ACP session `{wire_id}`"
+                    ))),
+                }
+            }
+            ElicitationScope::Request(request_id) => {
+                let neutral = arrival.origin_session.clone().or_else(|| {
+                    request_id
+                        .as_deref()
+                        .and_then(|id| self.request_origins.lookup(id))
+                });
+                Ok(ElicitationRoute::Resolved {
+                    scope: RequestScope::Request,
+                    session_id: neutral,
+                    wire_session_id: None,
+                })
+            }
+        }
+    }
+
     fn start_elicitation(
         &self,
         params: &Value,
@@ -230,29 +304,23 @@ impl AcpHost {
         if self.elicitations.lock().expect("acp elicitations").closed {
             return StartedElicitation::Immediate(Err(RpcError::failed("ACP host is shutting down")));
         }
+        if self.take_early_completed_url(params) {
+            return StartedElicitation::Immediate(Ok(json!({ "action": "cancel" })));
+        }
         let parsed = match elicitation::decode(params) {
             Ok(parsed) => parsed,
             Err(error) => return StartedElicitation::Immediate(Err(error)),
         };
-        let (scope, session_id) = match parsed.scope {
-            ElicitationScope::Session(wire_id) => {
-                match self.sessions.neutral_for_wire(self.generation, &wire_id) {
-                    Some((neutral, _cwd)) => (RequestScope::Session, Some(neutral)),
-                    None => {
-                        return StartedElicitation::Immediate(Err(RpcError::invalid_params(format!(
-                            "unknown ACP session `{wire_id}`"
-                        ))));
-                    }
-                }
+        let (scope, session_id, wire_session_id) = match self.route_elicitation(parsed.scope, arrival) {
+            Ok(ElicitationRoute::Cancelled) => {
+                return StartedElicitation::Immediate(Ok(json!({ "action": "cancel" })));
             }
-            ElicitationScope::Request(request_id) => {
-                let neutral = arrival.origin_session.clone().or_else(|| {
-                    request_id
-                        .as_deref()
-                        .and_then(|id| self.request_origins.lookup(id))
-                });
-                (RequestScope::Request, neutral)
-            }
+            Ok(ElicitationRoute::Resolved {
+                scope,
+                session_id,
+                wire_session_id,
+            }) => (scope, session_id, wire_session_id),
+            Err(error) => return StartedElicitation::Immediate(Err(error)),
         };
         let (questions, form, url, elicitation_id, uncollectable) = match parsed.mode {
             ElicitationKind::Form(schema) => {
@@ -268,7 +336,7 @@ impl AcpHost {
         let request_id = format!("acp-elicitation-{}-{}-{sequence}", self.nonce, self.generation);
         let request = QuestionRequest {
             id: request_id.clone(),
-            session_id: session_id.unwrap_or_default(),
+            session_id: session_id.clone().unwrap_or_default(),
             title: parsed.message,
             questions,
             uncollectable,
@@ -279,28 +347,54 @@ impl AcpHost {
             supports_cancel: true,
         };
         let (reply, answer) = oneshot::channel();
+        let mut cancel_without_registering = false;
+        let mut delivery = Some(delivery);
         {
-            let mut state = self.elicitations.lock().expect("acp elicitations");
-            if state.closed {
-                return StartedElicitation::Immediate(Err(RpcError::failed("ACP host is shutting down")));
+            let mut confirmations = self.confirmations.lock().expect("acp host confirmations");
+            if let Some(session_id) = &session_id {
+                if let Some(cancelling) = confirmations.cancelling.get_mut(session_id) {
+                    cancelling.elicitation_deliveries.push((
+                        request_id.clone(),
+                        delivery.take().expect("elicitation delivery available"),
+                    ));
+                    cancel_without_registering = true;
+                } else {
+                    let neutral_epoch = confirmations.cancel_epochs.get(session_id).copied().unwrap_or(0);
+                    let wire_epoch = wire_session_id
+                        .as_deref()
+                        .and_then(|wire_id| confirmations.wire_cancel_epochs.get(wire_id).copied())
+                        .unwrap_or(0);
+                    if neutral_epoch.max(wire_epoch) > arrival.epoch {
+                        cancel_without_registering = true;
+                    }
+                }
             }
-            if let Some(id) = &elicitation_id
-                && !state.outstanding_urls.insert(id.clone())
-            {
-                return StartedElicitation::Immediate(Err(RpcError::invalid_params(format!(
-                    "elicitationId `{id}` is already outstanding"
-                ))));
+            if !cancel_without_registering {
+                let mut state = self.elicitations.lock().expect("acp elicitations");
+                if state.closed {
+                    return StartedElicitation::Immediate(Err(RpcError::failed("ACP host is shutting down")));
+                }
+                if let Some(id) = &elicitation_id
+                    && !state.outstanding_urls.insert(id.clone())
+                {
+                    return StartedElicitation::Immediate(Err(RpcError::invalid_params(format!(
+                        "elicitationId `{id}` is already outstanding"
+                    ))));
+                }
+                state.pending.insert(
+                    request_id,
+                    PendingElicitation {
+                        request,
+                        form,
+                        elicitation_id,
+                        responder: reply,
+                        delivery: delivery.take().expect("elicitation delivery available"),
+                    },
+                );
             }
-            state.pending.insert(
-                request_id,
-                PendingElicitation {
-                    request,
-                    form,
-                    elicitation_id,
-                    responder: reply,
-                    delivery,
-                },
-            );
+        }
+        if cancel_without_registering {
+            return StartedElicitation::Immediate(Ok(json!({ "action": "cancel" })));
         }
         StartedElicitation::Waiting(answer)
     }
@@ -445,6 +539,31 @@ impl AcpHost {
     /// cancel/close/timeout), replying with ACP's `cancel` action. Returns the
     /// number of requests cancelled.
     pub(crate) async fn cancel_session_elicitations(&self, session_id: &str) -> Result<usize, BridgeError> {
+        let owns_window = !self
+            .confirmations
+            .lock()
+            .expect("acp host confirmations")
+            .cancelling
+            .contains_key(session_id);
+        if owns_window {
+            self.begin_cancellation_window(session_id);
+        }
+        let drained = self.drain_cancelled_elicitations(session_id).await;
+        if !owns_window {
+            return drained;
+        }
+        let finished = self.finish_cancellation_window(session_id).await;
+        match (drained, finished) {
+            (Err(error), _) => Err(error),
+            (Ok(count), Err(error)) => {
+                let _ = count;
+                Err(error)
+            }
+            (Ok(count), Ok(_)) => Ok(count),
+        }
+    }
+
+    async fn drain_cancelled_elicitations(&self, session_id: &str) -> Result<usize, BridgeError> {
         let drained: Vec<(String, PendingElicitation)> = {
             let mut state = self.elicitations.lock().expect("acp elicitations");
             let ids: Vec<String> = state
@@ -495,15 +614,19 @@ impl AcpHost {
         };
         let cancel = {
             let mut state = self.elicitations.lock().expect("acp elicitations");
-            if !state.outstanding_urls.remove(elicitation_id) {
-                return;
+            if state.outstanding_urls.remove(elicitation_id) {
+                let key = state
+                    .pending
+                    .iter()
+                    .find(|(_, pending)| pending.elicitation_id.as_deref() == Some(elicitation_id))
+                    .map(|(key, _)| key.clone());
+                key.and_then(|key| state.pending.remove(&key))
+            } else {
+                if state.arrived_urls.contains(elicitation_id) {
+                    state.completed_early.insert(elicitation_id.to_string());
+                }
+                None
             }
-            let key = state
-                .pending
-                .iter()
-                .find(|(_, pending)| pending.elicitation_id.as_deref() == Some(elicitation_id))
-                .map(|(key, _)| key.clone());
-            key.and_then(|key| state.pending.remove(&key))
         };
         if let Some(pending) = cancel {
             let _ = pending.responder.send(ElicitationAnswer::Cancel);
@@ -532,6 +655,13 @@ impl AcpHost {
     /// a lookup between the arrival stamp and the cancellation epoch.
     pub(crate) fn request_arrival_epoch(&self, method: &str, params: &Value) -> RequestArrival {
         if method == "elicitation/create" {
+            if let Some(elicitation_id) = url_elicitation_id(params) {
+                self.elicitations
+                    .lock()
+                    .expect("acp elicitations")
+                    .arrived_urls
+                    .insert(elicitation_id);
+            }
             let request_id = match params.get("requestId") {
                 Some(Value::String(id)) => Some(id.clone()),
                 Some(Value::Number(id)) => Some(id.to_string()),
@@ -790,34 +920,41 @@ impl AcpHost {
         loop {
             let tracked = {
                 let mut state = self.confirmations.lock().expect("acp host confirmations");
-                let empty = state
-                    .cancelling
-                    .get(session_id)
-                    .is_some_and(|entry| entry.deliveries.is_empty());
+                let empty = state.cancelling.get(session_id).is_some_and(|entry| {
+                    entry.deliveries.is_empty() && entry.elicitation_deliveries.is_empty()
+                });
                 if empty {
                     self.seal_cancellation_window(&mut state, session_id);
                     None
                 } else {
-                    state
-                        .cancelling
-                        .get_mut(session_id)
-                        .map(|entry| std::mem::take(&mut entry.deliveries))
+                    state.cancelling.get_mut(session_id).map(|entry| {
+                        (
+                            std::mem::take(&mut entry.deliveries),
+                            std::mem::take(&mut entry.elicitation_deliveries),
+                        )
+                    })
                 }
             };
-            let Some(tracked) = tracked else {
+            let Some((permissions, elicitations)) = tracked else {
                 return match first_error {
                     Some(error) => Err(error),
                     None => Ok(total),
                 };
             };
-            total += tracked.len();
-            let results = futures_util::future::join_all(
-                tracked.into_iter().map(|(request_id, delivery)| async move {
+            total += permissions.len() + elicitations.len();
+            let permission_results = futures_util::future::join_all(
+                permissions.into_iter().map(|(request_id, delivery)| async move {
                     await_permission_delivery(&request_id, delivery).await
                 }),
-            )
-            .await;
-            for result in results {
+            );
+            let elicitation_results = futures_util::future::join_all(
+                elicitations.into_iter().map(|(request_id, delivery)| async move {
+                    await_elicitation_delivery(&request_id, delivery).await
+                }),
+            );
+            let (permission_results, elicitation_results) =
+                futures_util::future::join(permission_results, elicitation_results).await;
+            for result in permission_results.into_iter().chain(elicitation_results) {
                 if let Err(error) = result {
                     first_error.get_or_insert(error);
                 }
@@ -899,6 +1036,8 @@ impl AcpHost {
             state.closed = true;
             state.pending.clear();
             state.outstanding_urls.clear();
+            state.arrived_urls.clear();
+            state.completed_early.clear();
         }
         self.terminals.shutdown_all().await;
     }
