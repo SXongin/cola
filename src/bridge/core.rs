@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+use crate::bridge::card_handles::CardHandles;
 use crate::bridge::session::{SessionSettings, SessionStore};
 use crate::config::{SessionEntry, ThreadKey};
 use crate::feishu;
@@ -71,6 +72,9 @@ pub struct SharedCore {
     /// working-directory `cola.toml`, or the home fallback), threaded from the
     /// composition root so command and card surfaces never guess it.
     pub config_path: std::path::PathBuf,
+    /// The configured Access List path, for the Host open_id fallback target
+    /// of session-less request-scoped elicitations.
+    pub access_file: std::path::PathBuf,
     /// The active Agent Client id this process booted with (ADR-0090 §5).
     pub active_client_id: String,
     /// The active Agent Client kind this process booted with.
@@ -428,8 +432,7 @@ impl SharedCore {
         feishu: Arc<dyn feishu::Platform>,
         services: crate::bridge::services::BridgeServices,
     ) -> anyhow::Result<Self> {
-        // ADR-0090 decision 5 / ADR-0091: the active client's id is durable
-        // state, recorded beside every Session-keyed record.
+        // ADR-0090 decision 5 / ADR-0091: the active client's id is durable state.
         let active = cfg.active_client()?;
         let client_id = active.id.as_str();
         // ADR-0067: every card write goes through the delivery decorator, so a
@@ -468,9 +471,7 @@ impl SharedCore {
         Ok(Self {
             sessions: Arc::new(Mutex::new(session_store)),
             cards: crate::bridge::handles::card_map::CardMap::new(),
-            card_handles: Arc::new(Mutex::new(
-                crate::bridge::card_handles::CardHandles::with_surfaces(Arc::clone(&surfaces)),
-            )),
+            card_handles: Arc::new(Mutex::new(CardHandles::with_surfaces(Arc::clone(&surfaces)))),
             chains: Arc::clone(&chains),
             tasks,
             permission,
@@ -567,6 +568,7 @@ impl SharedCore {
             )),
             layout,
             config_path,
+            access_file: cfg.bridge.access_file.clone(),
             services,
             active_client_id: active.id.clone(),
             active_client_kind: active.kind,
@@ -588,6 +590,7 @@ impl SharedCore {
             config: self.turn_config(),
             runtime_reconcile: Arc::clone(&self.runtime_reconcile),
             layout: self.layout.clone(),
+            access_file: self.access_file.clone(),
             session_gates: self.session_gates.clone(),
             platform_context: Arc::clone(&self.platform_context),
         }
@@ -605,6 +608,7 @@ impl SharedCore {
             platform: Arc::clone(&self.feishu),
             runtime_reconcile: Arc::clone(&self.runtime_reconcile),
             layout: self.layout.clone(),
+            access_file: self.access_file.clone(),
             platform_context: Arc::clone(&self.platform_context),
         }
     }

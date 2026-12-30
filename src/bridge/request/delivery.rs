@@ -3,6 +3,8 @@
 //! ([`resolve_blocks`]), the callback-ack settling, and the neutral receipt
 //! vocabulary shared by every request kind.
 
+use std::sync::Arc;
+
 use crate::bridge::handler::CardActionResult;
 use crate::bridge::handles::{CardsHandle, RequestsHandle};
 use crate::bridge::pollers::result_card;
@@ -11,6 +13,13 @@ use crate::feishu::card::budget::SurfaceBudget;
 use crate::feishu::card::clip;
 
 use super::flow::RequestFlow;
+use super::kind::{InteractionKind, PendingRequest, RequestKind};
+
+/// The budget for one standalone card send (`reply_card`/`send_card`). A card
+/// callback runs on a deadline, and the sweep must not hang on a stalled Feishu
+/// call either: a timeout is a retry next sweep, exactly like a send error. It
+/// matches the companion lane's own send budget.
+pub(super) const STANDALONE_SEND_TIMEOUT_MS: u64 = 10_000;
 
 /// Prefix of the receipt left when a click discovers the request was already
 /// resolved by another client (a 404 reply): neutral — never claims cola
@@ -80,6 +89,86 @@ pub(super) fn denied_receipt(target: &str) -> String {
 /// is distinct from a decline.
 pub(super) fn cancelled_receipt(target: &str) -> String {
     receipt_line("🚫 已取消", target)
+}
+
+/// Send one standalone request card, bounded by [`STANDALONE_SEND_TIMEOUT_MS`].
+/// Returns the message id, or `None` on a failed or timed-out send.
+pub(super) async fn send_standalone_card(
+    platform: &Arc<dyn crate::feishu::Platform>,
+    kind_label: &str,
+    session_id: &str,
+    target: Option<crate::bridge::pollers::CardTarget>,
+    card: &serde_json::Value,
+) -> Option<String> {
+    use crate::bridge::pollers::CardTarget;
+    let what = format!("{kind_label} card send on {session_id}");
+    let sent = match target {
+        Some(CardTarget::ReplyTo(msg_id)) => {
+            crate::bridge::bounded_call(
+                &what,
+                STANDALONE_SEND_TIMEOUT_MS,
+                platform.reply_card(&msg_id, card),
+            )
+            .await
+        }
+        Some(target @ (CardTarget::Chat(_) | CardTarget::OpenId(_))) => {
+            let (receive_id_type, receive_id) = target.send_card_params().expect("chat/open_id target");
+            crate::bridge::bounded_call(
+                &what,
+                STANDALONE_SEND_TIMEOUT_MS,
+                platform.send_card(receive_id_type, receive_id, card),
+            )
+            .await
+        }
+        None => {
+            tracing::warn!("No reply target or chat for {kind_label} on session {session_id}");
+            return None;
+        }
+    };
+    match sent {
+        Some(Ok(mid)) => Some(mid),
+        Some(Err(e)) => {
+            tracing::warn!("{kind_label} card send failed on session {session_id}: {e}");
+            None
+        }
+        None => None,
+    }
+}
+
+/// The listing scopes for one sweep: mapped session directories, or one
+/// empty unscoped lane when no Session is mapped yet so a session-less
+/// request-scoped elicitation can still reach the Host main conversation.
+pub(super) fn list_scopes(directories: &[String]) -> (Vec<String>, bool) {
+    if directories.is_empty() {
+        (vec![String::new()], true)
+    } else {
+        (directories.to_vec(), false)
+    }
+}
+
+/// List one scope's pending requests. The unscoped lane exists only for
+/// request-scoped questions (session-less ACP elicitations) when no directory
+/// is mapped; other kinds have no unscoped pending surface.
+pub(super) async fn list_pending_requests(
+    kind: &dyn RequestKind,
+    handles: &crate::bridge::handles::FlowHandles,
+    dir: &str,
+    unscoped: bool,
+) -> crate::error::Result<Vec<PendingRequest>> {
+    if !unscoped {
+        let backend = handles.backend.clone().for_directory(dir);
+        return kind.list(&backend).await;
+    }
+    if kind.interaction_kind() != InteractionKind::Question {
+        return Ok(Vec::new());
+    }
+    let mode = handles.backend.capabilities().questions;
+    if mode.is_absent() {
+        return Ok(Vec::new());
+    }
+    let mut questions = handles.backend.list_questions(None).await?;
+    questions.retain(|question| question.is_request() && mode.accepts(question));
+    Ok(questions.into_iter().map(PendingRequest::Question).collect())
 }
 
 /// The error-result block, shared by every kind: a red "处理失败" card (kept in

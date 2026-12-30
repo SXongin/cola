@@ -15,7 +15,8 @@ use crate::backend::types::{
 use crate::backend::{Backend, ServerLifecycle};
 use crate::bridge::handler::App;
 use crate::bridge::test_support::{
-    HostCardAction, PlatformCall, RecordingPlatform, card_buttons, card_text, seed_entry, test_config,
+    HostCardAction, PlatformCall, RecordingPlatform, TEST_HOST, card_buttons, card_text, seed_entry,
+    test_config,
 };
 use crate::config::{SessionEntry, ThreadKey};
 use crate::state::StateLayout;
@@ -1230,6 +1231,59 @@ async fn request_scoped_elicitation_routes_to_initiating_chat_via_request_id() {
 }
 
 #[tokio::test]
+async fn request_scoped_elicitation_with_no_mapped_sessions_reaches_host_main_dm() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "method": "elicitation/create",
+        "params": {
+            "requestId": 424_242,
+            "mode": "form",
+            "message": "未映射主机确认",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "ok": { "type": "boolean", "title": "确认" } }
+            }
+        }
+    });
+    let args = vec!["--client-request".to_string(), request.to_string()];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    // Zero mapped Sessions: the Host main conversation must still receive the
+    // session-less request-scoped card through the Host open_id fallback.
+    let (app, platform) = bridge_app(&fake, Arc::clone(&client), &[]).await;
+    trigger(&client, &session, "msg_unmapped_request").await;
+    let pending = wait_questions(&client, None, 1).await;
+    assert_eq!(pending[0].scope, RequestScope::Request);
+    assert!(pending[0].session_id.is_empty());
+    sweep_questions(&app).await;
+    assert_eq!(
+        all_card_targets(&platform).await,
+        vec![TEST_HOST.to_string()],
+        "zero mapped Sessions still delivers exactly one card to the Host main conversation"
+    );
+    let cards = sent_cards_to(&platform, TEST_HOST).await;
+    assert_eq!(cards.len(), 1);
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("host-main request-scoped form record")
+        .message_id
+        .clone();
+    app.host_action_on_message(button_with_reply(&cards[0], "cancel"), &message_id)
+        .await
+        .expect("cancel from host main card");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(responses[0]["result"], json!({ "action": "cancel" }));
+    assert!(client.list_questions(None).await.expect("list").is_empty());
+}
+
+#[tokio::test]
 async fn request_scoped_elicitation_without_known_initiator_routes_to_host_main_chat() {
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join("project");
@@ -2233,6 +2287,88 @@ async fn optional_only_form_submit_accepts_a_typed_value_for_an_empty_optional_f
     assert_eq!(
         responses[0]["result"],
         json!({ "action": "accept", "content": { "note": "typed answer" } }),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
+async fn optional_only_form_submit_rejects_an_invalid_integer_edit_and_keeps_pending() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "可选整数",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "count": { "type": "integer", "title": "数量", "default": 2 }
+            }
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[("chat_own", &session, &project_text)],
+    )
+    .await;
+    trigger(&client, &session, "msg_optional_integer_invalid").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_own").await;
+    let card = &cards[0];
+    assert!(
+        crate::bridge::test_support::card_tags(card, crate::bridge::test_support::ElementTag::Input)
+            .iter()
+            .any(|input| input["default_value"] == json!("2")),
+        "the integer input is prefilled with the default: {card}"
+    );
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("standalone form record")
+        .message_id
+        .clone();
+    let invalid = form_submit_callback(card, json!({ "custom_0": "1.5" }));
+    let result = app
+        .host_action_on_message(invalid, &message_id)
+        .await
+        .expect("invalid submit returns a validation toast");
+    assert!(
+        result
+            .toast
+            .as_deref()
+            .is_some_and(|toast| toast.contains("整数")),
+        "the user sees a clear integer validation error: {:?}",
+        result.toast
+    );
+    assert!(
+        fake.client_responses().is_empty(),
+        "invalid integer edit must not send ACP accept with the default"
+    );
+    assert_eq!(
+        client.list_questions(None).await.expect("list").len(),
+        1,
+        "the pending elicitation remains editable after the rejected edit"
+    );
+
+    // A corrected edit still submits through the same card callback shape.
+    let valid = form_submit_callback(card, json!({ "custom_0": "7" }));
+    app.host_action_on_message(valid, &message_id)
+        .await
+        .expect("valid corrected edit submits");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "accept", "content": { "count": 7 } }),
         "{responses:?}"
     );
 }

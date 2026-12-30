@@ -14,8 +14,9 @@ use tracing::Instrument;
 use crate::bridge::handler::CardActionResult;
 use crate::bridge::handles::{CardsHandle, FlowHandles, RequestsHandle, SessionsHandle};
 use crate::bridge::pollers::{
-    CardTarget, LocationTarget, inline_host_session, mark_stale_cards, resolve_card_target,
-    resolve_inline_host, resolve_location_form_target, resolve_question_target, run_is_over,
+    CardTarget, LocationTarget, QuestionTargetRequest, inline_host_session, mark_stale_cards,
+    resolve_card_target, resolve_inline_host, resolve_location_form_target, resolve_question_target,
+    run_is_over,
 };
 use crate::bridge::question::{QuestionState, stale_question_card};
 use crate::bridge::surfaces::{CompanionDelivery, StandaloneSurface, Surfaces};
@@ -26,7 +27,8 @@ use super::companion::{
     ensure_permission_companion, patterns_target_digest,
 };
 use super::delivery::{
-    Origin, Residue, already_handled_result, denied_receipt, handled_elsewhere_receipt, resolve_blocks,
+    Origin, Residue, STANDALONE_SEND_TIMEOUT_MS, already_handled_result, denied_receipt,
+    handled_elsewhere_receipt, list_pending_requests, list_scopes, resolve_blocks, send_standalone_card,
     vanished_receipt,
 };
 use super::kind::{
@@ -395,11 +397,13 @@ async fn post_refusal_card(
                 None => tracing::warn!("permission notice reply timed out"),
             }
         }
-        Some(CardTarget::Chat(chat_id)) => {
+        Some(target @ (CardTarget::Chat(_) | CardTarget::OpenId(_))) => {
+            let (receive_id_type, receive_id) =
+                target.send_card_params().expect("chat/open_id notice target");
             match crate::bridge::bounded_call(
                 &format!("permission {} notice send", p.request_id),
                 STANDALONE_SEND_TIMEOUT_MS,
-                handles.platform.send_card("chat_id", &chat_id, &card),
+                handles.platform.send_card(receive_id_type, receive_id, &card),
             )
             .await
             {
@@ -460,12 +464,6 @@ const DEFER_WITHDRAWAL_TIMEOUT_MS: u64 = 1_500;
 /// that card meanwhile, and the short bound keeps the dismissal write, this
 /// PATCH and the pin release inside the click's 2 s ack budget.
 const DEFER_OTHER_CARD_TIMEOUT_MS: u64 = 800;
-
-/// The budget for one standalone card send (`reply_card`/`send_card`). A card
-/// callback runs on a deadline, and the sweep must not hang on a stalled
-/// Feishu call either: a timeout is a retry next sweep, exactly like a send
-/// error. It matches the companion lane's own send budget.
-const STANDALONE_SEND_TIMEOUT_MS: u64 = 10_000;
 
 /// The total time one sweep's withdrawal-retry phase may spend. Kept below the
 /// per-PATCH budget and near one poll interval: the phase runs before the
@@ -1541,6 +1539,22 @@ impl RequestFlow {
         (warning, protected)
     }
 
+    /// Record one failed directory list: a missing directory is structural and
+    /// skipped until it returns; an empty unscoped lane is transient.
+    async fn record_list_failure(&self, dir: &str, what: &str, error: crate::error::BridgeError) {
+        if dir.is_empty() || std::path::Path::new(dir).exists() {
+            self.list_failures.lock().await.failed(dir, what, "", error);
+        } else {
+            self.dead_dirs.lock().await.insert(dir.to_string());
+            self.list_failures.lock().await.failed(
+                dir,
+                what,
+                "",
+                format!("{error}; the directory is gone — skipping it until it returns. Clean the stale references with `/dir clean`"),
+            );
+        }
+    }
+
     /// One poll iteration: list pending requests per known session directory,
     /// surface the unseen ones, then reconcile everything that left the list
     /// (stale standalone cards, inline sections, and the remembered question
@@ -1559,6 +1573,9 @@ impl RequestFlow {
         // `?directory=` or they only see the server cwd instance. Check every
         // known session directory.
         let directories = { handles.sessions.store.lock().await.directories() };
+        // A request-scoped elicitation with no mapped Session still needs one
+        // unscoped list so it can reach the Host main conversation.
+        let (list_dirs, unscoped_list) = list_scopes(&directories);
         let mut pending: std::collections::HashSet<String> = std::collections::HashSet::new();
         // (request id, session id) pairs for the liveness record (ADR-0054);
         // auto-resolved requests are filtered out when the record is written.
@@ -1577,8 +1594,7 @@ impl RequestFlow {
         // flow so a later late click can classify a missing state entry.
         let mut listed_now: std::collections::HashSet<String> = std::collections::HashSet::new();
         let what = format!("poll {}", self.kind.label());
-        for dir in &directories {
-            let backend = handles.backend.clone().for_directory(dir);
+        for dir in &list_dirs {
             // #421: a directory whose last list failed while the path was
             // already gone from disk can never list again — the server boots
             // the directory's instance on every request and `realPath` fails
@@ -1604,7 +1620,7 @@ impl RequestFlow {
             let listed = match crate::bridge::bounded_call(
                 &format!("poll {} ({}) list", self.kind.label(), dir),
                 self.list_timeout_ms.load(std::sync::atomic::Ordering::Relaxed),
-                self.kind.list(&backend),
+                list_pending_requests(self.kind.as_ref(), handles, dir, unscoped_list),
             )
             .await
             {
@@ -1682,23 +1698,7 @@ impl RequestFlow {
                 }
                 Err(e) => {
                     failed_dirs.insert(dir.clone());
-                    if std::path::Path::new(dir).exists() {
-                        // Transient (or unknown): retry next tick, WARN once
-                        // per distinct cause and DEBUG the identical repeats
-                        // (ADR-0048).
-                        self.list_failures.lock().await.failed(dir, &what, "", e);
-                    } else {
-                        // Structural: the path is gone, so no retry can
-                        // succeed (#421). Stop calling until it returns; the
-                        // WARN names the state change.
-                        self.dead_dirs.lock().await.insert(dir.clone());
-                        self.list_failures.lock().await.failed(
-                            dir,
-                            &what,
-                            "",
-                            format!("{e}; the directory is gone — skipping it until it returns. Clean the stale references with `/dir clean`"),
-                        );
-                    }
+                    self.record_list_failure(dir, &what, e).await;
                 }
             }
         }
@@ -1932,7 +1932,7 @@ impl RequestFlow {
         // resolved later. (Scoped so the lock never overlaps question_state.)
         {
             let mut known = self.listed_dirs.lock().await;
-            known.retain(|dir| directories.contains(dir));
+            known.retain(|dir| directories.contains(dir) || dir.is_empty());
             known.extend(listed_now);
         }
         // #421: a dead directory whose mapping was removed from the store (it
@@ -2331,6 +2331,7 @@ impl RequestFlow {
         // last-resort decline — so the request stays pending and unmarked for
         // the next sweep.
         let walk_timeout_ms = self.list_timeout_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let host_open_id = handles.host_open_id();
         let resolved_target = crate::bridge::bounded_call_quiet(walk_timeout_ms, async {
             Ok::<_, crate::error::BridgeError>(
                 resolve_question_target(
@@ -2338,9 +2339,12 @@ impl RequestFlow {
                     &handles.cards,
                     &handles.backend,
                     &handles.platform,
-                    req.session_id(),
-                    req.is_request(),
-                    dir,
+                    QuestionTargetRequest {
+                        session_id: req.session_id(),
+                        request_scoped: req.is_request(),
+                        directory: dir,
+                        host_open_id: host_open_id.as_deref(),
+                    },
                 )
                 .await,
             )
@@ -2886,9 +2890,6 @@ impl RequestFlow {
     }
 
     /// Send one standalone request card, bounded by [`STANDALONE_SEND_TIMEOUT_MS`].
-    /// Returns the message id, or `None` on a failed or timed-out send. No
-    /// Session lock is held here: the caller commits the surface record under
-    /// the owning Session's write lock, so a slow Feishu call never pins it.
     async fn send_standalone_card(
         &self,
         handles: &FlowHandles,
@@ -2896,45 +2897,14 @@ impl RequestFlow {
         target: Option<CardTarget>,
         card: &serde_json::Value,
     ) -> Option<String> {
-        let what = format!("{} card send on {}", self.kind.label(), req.session_id());
-        let sent = match target {
-            Some(CardTarget::ReplyTo(msg_id)) => {
-                crate::bridge::bounded_call(
-                    &what,
-                    STANDALONE_SEND_TIMEOUT_MS,
-                    handles.platform.reply_card(&msg_id, card),
-                )
-                .await
-            }
-            Some(CardTarget::Chat(chat_id)) => {
-                crate::bridge::bounded_call(
-                    &what,
-                    STANDALONE_SEND_TIMEOUT_MS,
-                    handles.platform.send_card("chat_id", &chat_id, card),
-                )
-                .await
-            }
-            None => {
-                tracing::warn!(
-                    "No reply target or chat for {} on session {}",
-                    self.kind.label(),
-                    req.session_id()
-                );
-                return None;
-            }
-        };
-        match sent {
-            Some(Ok(mid)) => Some(mid),
-            Some(Err(e)) => {
-                tracing::warn!(
-                    "{} card send failed on session {}: {e}",
-                    self.kind.label(),
-                    req.session_id()
-                );
-                None
-            }
-            None => None,
-        }
+        send_standalone_card(
+            &handles.platform,
+            self.kind.label(),
+            req.session_id(),
+            target,
+            card,
+        )
+        .await
     }
 
     /// The persisted companion of one standalone card, shared by the push and

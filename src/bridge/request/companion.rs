@@ -207,6 +207,105 @@ fn mark_uncertain(
 /// Deliver an over-budget permission's full content as one companion message,
 /// before any interactive surface exists (ADR-0083 §5's ladder, ADR-0102).
 ///
+async fn send_rich_companion(
+    handles: &FlowHandles,
+    surfaces: &Surfaces,
+    p: &crate::backend::types::PermissionRequest,
+    target: &CardTarget,
+    body: &str,
+    digest: u64,
+) -> Option<CompanionOutcome> {
+    let PermissionView { icon, label, .. } = permission_request_view(p);
+    // A TARGET overflow is raw text, so it gets the action header and a fenced
+    // block. A BODY overflow is already the renderer's markdown (action,
+    // metadata, footer); send it as-is — fencing it would show the markdown
+    // literally and prepending the action would repeat it.
+    let action_header = format!("{icon} **{label}**\n\n");
+    let rich = companion_rich_body(body, permission_overflow(p), &action_header);
+    if let Some(md) = rich {
+        let content = crate::feishu::card::viewer::rich_post_content(&md);
+        // A chat target has no message to reply under, so the same post is sent
+        // into the chat itself (`send_message`); only a `ReplyTo` uses the
+        // reply API.
+        let sent = match &target {
+            CardTarget::ReplyTo(message_id) => crate::bridge::bounded_call(
+                &format!("permission {} companion post", p.request_id),
+                COMPANION_SEND_TIMEOUT_MS,
+                handles.platform.reply_message(message_id, "post", &content),
+            )
+            .await
+            .map(|result| result.map(|(sent_id, _)| sent_id)),
+            target @ (CardTarget::Chat(_) | CardTarget::OpenId(_)) => {
+                let (receive_id_type, receive_id) = target
+                    .send_message_params()
+                    .expect("chat/open_id companion target");
+                crate::bridge::bounded_call(
+                    &format!("permission {} companion post", p.request_id),
+                    COMPANION_SEND_TIMEOUT_MS,
+                    handles
+                        .platform
+                        .send_message(receive_id_type, receive_id, "post", &content),
+                )
+                .await
+            }
+        };
+        match sent {
+            Some(Ok(sent_id)) if !sent_id.is_empty() => {
+                let delivery = CompanionDelivery {
+                    message_id: sent_id,
+                    lane: CompanionLane::RichText,
+                    target_digest: digest,
+                };
+                surfaces.set_companion(&p.request_id, delivery.clone());
+                tracing::info!(
+                    "permission {} companion delivered as a Rich Text Message ({})",
+                    p.request_id,
+                    delivery.message_id
+                );
+                return Some(CompanionOutcome::Delivered);
+            }
+            Some(Ok(_)) => {
+                // A success without a message id lands in the marker half: the
+                // two definitions of "delivered" must agree.
+                tracing::warn!(
+                    "permission {} companion Rich Text Message returned no message id; \
+                     recording an uncertain marker",
+                    p.request_id
+                );
+                return Some(mark_uncertain(surfaces, p, CompanionLane::RichText, digest));
+            }
+            Some(Err(error)) if error.is_definite_non_delivery() => {
+                tracing::warn!(
+                    "permission {} companion Rich Text Message definitely failed: {error}; \
+                     trying the File Message lane",
+                    p.request_id
+                );
+            }
+            Some(Err(error)) => {
+                // The post may have landed after Feishu accepted it. Falling to
+                // the File lane could duplicate the whole content. Record only a
+                // no-duplicate marker; the caller surfaces the fallback card
+                // with the unknown-outcome copy because this is not a delivery
+                // proof.
+                tracing::warn!(
+                    "permission {} companion Rich Text Message outcome unknown: {error}; \
+                     not retrying",
+                    p.request_id
+                );
+                return Some(mark_uncertain(surfaces, p, CompanionLane::RichText, digest));
+            }
+            None => {
+                tracing::warn!(
+                    "permission {} companion Rich Text Message timed out; not retrying",
+                    p.request_id
+                );
+                return Some(mark_uncertain(surfaces, p, CompanionLane::RichText, digest));
+            }
+        }
+    }
+    None
+}
+
 /// A matching record already written for this request is trusted and never
 /// re-sent; a record whose digest no longer matches is discarded and replaced.
 /// The Rich Text Message is tried first via the existing
@@ -277,92 +376,9 @@ pub(crate) async fn ensure_permission_companion(
     };
 
     let body = companion_text(p);
-    let PermissionView { icon, label, .. } = permission_request_view(p);
-    // A TARGET overflow is raw text, so it gets the action header and a fenced
-    // block. A BODY overflow is already the renderer's markdown (action,
-    // metadata, footer); send it as-is — fencing it would show the markdown
-    // literally and prepending the action would repeat it.
-    let action_header = format!("{icon} **{label}**\n\n");
-    let rich = companion_rich_body(&body, permission_overflow(p), &action_header);
-    if let Some(md) = rich {
-        let content = crate::feishu::card::viewer::rich_post_content(&md);
-        // A chat target has no message to reply under, so the same post is sent
-        // into the chat itself (`send_message`); only a `ReplyTo` uses the
-        // reply API.
-        let sent = match &target {
-            CardTarget::ReplyTo(message_id) => crate::bridge::bounded_call(
-                &format!("permission {} companion post", p.request_id),
-                COMPANION_SEND_TIMEOUT_MS,
-                handles.platform.reply_message(message_id, "post", &content),
-            )
-            .await
-            .map(|result| result.map(|(sent_id, _)| sent_id)),
-            CardTarget::Chat(chat_id) => {
-                crate::bridge::bounded_call(
-                    &format!("permission {} companion post", p.request_id),
-                    COMPANION_SEND_TIMEOUT_MS,
-                    handles
-                        .platform
-                        .send_message("chat_id", chat_id, "post", &content),
-                )
-                .await
-            }
-        };
-        match sent {
-            Some(Ok(sent_id)) if !sent_id.is_empty() => {
-                let delivery = CompanionDelivery {
-                    message_id: sent_id,
-                    lane: CompanionLane::RichText,
-                    target_digest: digest,
-                };
-                surfaces.set_companion(&p.request_id, delivery.clone());
-                tracing::info!(
-                    "permission {} companion delivered as a Rich Text Message ({})",
-                    p.request_id,
-                    delivery.message_id
-                );
-                return CompanionOutcome::Delivered;
-            }
-            Some(Ok(_)) => {
-                // A success without a message id lands in the marker half: the
-                // two definitions of "delivered" must agree.
-                tracing::warn!(
-                    "permission {} companion Rich Text Message returned no message id; \
-                     recording an uncertain marker",
-                    p.request_id
-                );
-                return mark_uncertain(surfaces, p, CompanionLane::RichText, digest);
-            }
-            Some(Err(error)) if error.is_definite_non_delivery() => {
-                tracing::warn!(
-                    "permission {} companion Rich Text Message definitely failed: {error}; \
-                     trying the File Message lane",
-                    p.request_id
-                );
-            }
-            Some(Err(error)) => {
-                // The post may have landed after Feishu accepted it. Falling to
-                // the File lane could duplicate the whole content. Record only a
-                // no-duplicate marker; the caller surfaces the fallback card
-                // with the unknown-outcome copy because this is not a delivery
-                // proof.
-                tracing::warn!(
-                    "permission {} companion Rich Text Message outcome unknown: {error}; \
-                     not retrying",
-                    p.request_id
-                );
-                return mark_uncertain(surfaces, p, CompanionLane::RichText, digest);
-            }
-            None => {
-                tracing::warn!(
-                    "permission {} companion Rich Text Message timed out; not retrying",
-                    p.request_id
-                );
-                return mark_uncertain(surfaces, p, CompanionLane::RichText, digest);
-            }
-        }
+    if let Some(outcome) = send_rich_companion(handles, surfaces, p, &target, &body, digest).await {
+        return outcome;
     }
-
     // File Message lane: the bytes are the full content, under a name that
     // names the request, with a following caption naming it too (Feishu's
     // `file` payload carries only `file_key`, so a caption cannot ride it).
@@ -392,6 +408,7 @@ pub(crate) async fn ensure_permission_companion(
     let file_target = match &target {
         CardTarget::ReplyTo(message_id) => crate::bridge::viewer::MessageTarget::ReplyTo(message_id),
         CardTarget::Chat(chat_id) => crate::bridge::viewer::MessageTarget::Chat(chat_id),
+        CardTarget::OpenId(open_id) => crate::bridge::viewer::MessageTarget::OpenId(open_id),
     };
     let (delivery, sent_id) = crate::bridge::viewer::send_file_message_with_outcome(
         &handles.platform,
