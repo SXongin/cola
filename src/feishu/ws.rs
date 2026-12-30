@@ -769,6 +769,19 @@ fn decode_question_name(parts: &[&str]) -> Option<serde_json::Value> {
             }
             Some(val)
         }
+        ["submitb", req, ses, from, rest @ ..] if rest.len() <= 1 => {
+            let mut val = serde_json::json!({
+                "action": "question",
+                "reply": "submit",
+                "request_id": req,
+                "session_id": ses,
+                "from_index": from.parse::<u64>().ok()?,
+            });
+            if let Some(dir) = rest.first() {
+                val["directory"] = serde_json::Value::String((*dir).to_string());
+            }
+            Some(val)
+        }
         _ => None,
     }
 }
@@ -1657,6 +1670,35 @@ mod tests {
         assert_eq!(value["reply"], "submit");
         assert_eq!(value["form_value"]["custom_0"], "改过的值");
         assert_eq!(value["answer"], "改过的值");
+    }
+
+    /// A real blank-submit form callback may omit `action.value` and deliver
+    /// only the button `name` plus `form_value`; the name rebuilds the routing
+    /// (`reply: submit`, the open box index) and the empty value survives for
+    /// the handler to treat as a cleared prefilled default.
+    #[test]
+    fn a_blank_submit_without_value_rebuilds_routing_from_name() {
+        let payload = r#"{
+            "schema": "2.0",
+            "event": {
+                "action": {
+                    "tag": "button",
+                    "name": "submitb|que_1|ses_1|0",
+                    "form_value": { "custom_0": "" }
+                }
+            }
+        }"#;
+        let value = extract_card_action_value(payload.as_bytes()).expect("value extracted");
+        assert_eq!(value["action"], "question");
+        assert_eq!(value["reply"], "submit");
+        assert_eq!(value["request_id"], "que_1");
+        assert_eq!(value["session_id"], "ses_1");
+        assert_eq!(value["from_index"], 0);
+        assert_eq!(value["form_value"]["custom_0"], "");
+        assert!(
+            value.get("answer").is_none(),
+            "empty value is not an answer: {value}"
+        );
     }
 
     /// A switch between questions is a form SUBMIT, so it may carry no

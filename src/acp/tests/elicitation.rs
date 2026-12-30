@@ -608,6 +608,37 @@ fn button_with_reply(card: &Value, reply: &str) -> Value {
         .clone()
 }
 
+/// The REAL Feishu callback shape for a form submit: a submit button may send
+/// no `action.value` at all (the measured client), so routing rides the
+/// button's `name` and the form's typed inputs ride `form_value`. Build that
+/// payload from the rendered card and run it through the production extractor.
+fn form_submit_callback(card: &Value, form_value: Value) -> Value {
+    let button = card_buttons(card)
+        .into_iter()
+        .find(|button| button["value"]["reply"] == json!("submit"))
+        .unwrap_or_else(|| panic!("submit button missing: {card}"));
+    assert_eq!(
+        button["form_action_type"],
+        json!("submit"),
+        "the blank submit must be a real form submit to carry form_value: {button}"
+    );
+    let name = button["name"]
+        .as_str()
+        .unwrap_or_else(|| panic!("submit button has no routing name: {button}"));
+    let payload = json!({
+        "schema": "2.0",
+        "event": {
+            "action": {
+                "tag": "button",
+                "name": name,
+                "form_value": form_value,
+            }
+        }
+    });
+    crate::feishu::ws::extract_card_action_value(payload.to_string().as_bytes())
+        .expect("the name-routed form submit decodes")
+}
+
 #[tokio::test]
 async fn session_scoped_form_card_routes_to_owning_chat_and_accepts_edited_answer() {
     let fake = FakeAcpAgent::new();
@@ -1480,9 +1511,7 @@ async fn optional_only_form_submit_absorbs_a_prefilled_input_edit() {
             .any(|input| input["default_value"] == json!("x")),
         "the typed input is prefilled with the default: {card}"
     );
-    let mut submit = button_with_reply(card, "submit");
-    submit["answer"] = json!("y");
-    submit["form_value"] = json!({ "custom_0": "y" });
+    let submit = form_submit_callback(card, json!({ "custom_0": "y" }));
     let message_id = app
         .question
         .sent_cards
@@ -1504,7 +1533,7 @@ async fn optional_only_form_submit_absorbs_a_prefilled_input_edit() {
 }
 
 #[tokio::test]
-async fn optional_only_form_submit_absorbs_an_empty_optional_input_edit() {
+async fn optional_only_form_submit_accepts_a_typed_value_for_an_empty_optional_field() {
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join("project");
     std::fs::create_dir_all(&project).expect("project dir");
@@ -1533,8 +1562,7 @@ async fn optional_only_form_submit_absorbs_an_empty_optional_input_edit() {
     let pending = wait_questions(&client, Some(&project_text), 1).await;
     sweep_questions(&app).await;
     let cards = sent_cards_to(&platform, "chat_own").await;
-    let mut submit = button_with_reply(&cards[0], "submit");
-    submit["form_value"] = json!({ "custom_0": "typed answer" });
+    let submit = form_submit_callback(&cards[0], json!({ "custom_0": "typed answer" }));
     let message_id = app
         .question
         .sent_cards
@@ -1552,6 +1580,58 @@ async fn optional_only_form_submit_absorbs_an_empty_optional_input_edit() {
         responses[0]["result"],
         json!({ "action": "accept", "content": { "note": "typed answer" } }),
         "{responses:?}"
+    );
+}
+
+#[tokio::test]
+async fn optional_only_form_submit_sends_a_cleared_prefilled_default_as_empty() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "清空默认",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "note": { "type": "string", "title": "备注", "default": "x" }
+            }
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[("chat_own", &session, &project_text)],
+    )
+    .await;
+    trigger(&client, &session, "msg_optional_cleared").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_own").await;
+    // The measured client sends the cleared input as an explicit empty string.
+    let submit = form_submit_callback(&cards[0], json!({ "custom_0": "" }));
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("standalone form record")
+        .message_id
+        .clone();
+    app.host_action_on_message(submit, &message_id)
+        .await
+        .expect("submit cleared prefilled default");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "accept", "content": { "note": "" } }),
+        "clearing a prefilled default must not resurrect it: {responses:?}"
     );
 }
 

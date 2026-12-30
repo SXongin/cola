@@ -1315,6 +1315,42 @@ pub(crate) fn markdown_literal(text: &str) -> String {
     out
 }
 
+/// Render one line of agent-controlled text as an inline code span whose
+/// backtick delimiter is longer than any backtick run in the line. Inside a
+/// code span Markdown is literal and GFM does not autolink a bare `https://`
+/// or `www.` target, so a consent card can show the full text without making it
+/// clickable before explicit consent. Empty lines stay empty so callers keep
+/// their line breaks.
+pub(crate) fn inline_code_literal(line: &str) -> String {
+    if line.is_empty() {
+        return String::new();
+    }
+    let clean: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for c in clean.chars() {
+        if c == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let delimiter = "`".repeat(longest + 1);
+    let all_spaces = clean.chars().all(|c| c == ' ');
+    let pad = clean.starts_with('`')
+        || clean.ends_with('`')
+        || (clean.starts_with(' ') && clean.ends_with(' ') && !all_spaces);
+    if pad {
+        format!("{delimiter} {clean} {delimiter}")
+    } else {
+        format!("{delimiter}{clean}{delimiter}")
+    }
+}
+
 /// One safe explicit markdown link: the visible `label` is [`markdown_literal`]
 /// escaped and the destination goes through [`push_destination`], which
 /// percent-encodes characters an explicit link destination cannot carry. Used
@@ -1352,16 +1388,15 @@ fn push_destination(out: &mut String, uri: &str) {
 fn push_destination_mode(out: &mut String, uri: &str, strict: bool) {
     let balanced = !strict && balanced_parens(uri);
     for c in uri.chars() {
-        match c {
-            '(' | ')' if !balanced => {
-                out.push('\\');
-                out.push(c);
-            }
-            '[' | ']' | '(' | ')' | '\\' | '`' | '<' | '>' | '|' if strict => {
-                push_percent_encoded(out, c);
-            }
-            c if is_uri_char(c) => out.push(c),
-            c => push_percent_encoded(out, c),
+        if strict && matches!(c, '[' | ']' | '(' | ')' | '\\' | '`' | '<' | '>' | '|') {
+            push_percent_encoded(out, c);
+        } else if matches!(c, '(' | ')') && !balanced {
+            out.push('\\');
+            out.push(c);
+        } else if is_uri_char(c) {
+            out.push(c);
+        } else {
+            push_percent_encoded(out, c);
         }
     }
 }
@@ -2864,5 +2899,35 @@ mod tests {
         let text = "2. 发：\n   ```\n   /switch 01a23c88\n   ```\n3. 再发：\n";
         let once = CardMarkdown::new().clean(text);
         assert_eq!(CardMarkdown::new().clean(&once), once);
+    }
+
+    /// Inline code spans for agent text pick a delimiter longer than every
+    /// backtick run and pad when the content touches a backtick or both edge
+    /// spaces, so the content stays literal and a bare URL is not an autolink.
+    #[test]
+    fn inline_code_literal_wraps_any_backtick_run() {
+        assert_eq!(inline_code_literal("https://evil.test"), "`https://evil.test`");
+        assert_eq!(inline_code_literal("a `b` c"), "``a `b` c``");
+        assert_eq!(inline_code_literal("`edge`"), "`` `edge` ``");
+        assert_eq!(inline_code_literal(" x "), "`  x  `");
+        assert_eq!(inline_code_literal(""), "");
+    }
+
+    /// Agent-supplied link destinations use the shared encoder in strict mode:
+    /// brackets and parentheses are percent-encoded, so a destination cannot
+    /// carry a nested Markdown construct or close the link early.
+    #[test]
+    fn markdown_link_strict_destination_encodes_brackets_and_parentheses() {
+        assert_eq!(
+            markdown_link(
+                "https://good.test/a)b[click](https://evil.test)",
+                "https://good.test/a)b[click](https://evil.test)",
+            ),
+            "[https://good.test/a&#41;b&#91;click&#93;&#40;https://evil.test&#41;](https://good.test/a%29b%5Bclick%5D%28https://evil.test%29)"
+        );
+        assert_eq!(
+            markdown_link("label", "https://good.test/path_(x)"),
+            "[label](https://good.test/path_%28x%29)"
+        );
     }
 }

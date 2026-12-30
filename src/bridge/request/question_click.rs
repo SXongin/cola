@@ -702,53 +702,62 @@ pub(super) async fn submit_question_click(
     Some(finish_question_submission(flow, handles, click, &snapshot, &answers).await)
 }
 
-/// 「稍后」: withdraw the card WITHOUT declining (ADR-0103). The form
-/// stays pending; only the explicit 「取消」 reject settles it. No
-/// timer ever auto-declines. The dismissal is persisted, so a later
-/// sweep or a restart does not push the card again until a reopen
-/// clears it.
 /// A bottom-submit click can carry typed text for the open question's input.
 /// Absorb it into the snapshot before replying, so a blank submit never
 /// silently discards an edit (or a cleared prefilled default) and falls back to
 /// the schema default.
 async fn absorb_submit_edits(flow: &RequestFlow, click: &QuestionClick<'_>) {
     let inputs = draft_inputs(click.value);
-    let mut applied = false;
-    if !inputs.is_empty() {
-        flow.with_question_state(click.req_id, |state| {
-            for (index, text) in inputs {
-                if state
-                    .request()
-                    .questions
-                    .get(index)
-                    .is_some_and(crate::feishu::card::question::renders_typed_input)
-                {
-                    state.record_answer(index, text);
-                    applied = true;
-                }
-            }
-        })
-        .await;
-    }
-    if applied {
-        return;
-    }
-    if let Some(answer) = click.value.get("answer").and_then(|v| v.as_str()) {
-        flow.with_question_state(click.req_id, |state| {
-            if let Some(index) = state.open()
-                && state
-                    .request()
-                    .questions
-                    .get(index)
-                    .is_some_and(crate::feishu::card::question::renders_typed_input)
+    let from = click
+        .value
+        .get("from_index")
+        .and_then(|v| v.as_u64())
+        .map(|index| index as usize);
+    let carries_form = click.value.get("form_value").is_some();
+    let answer = click.value.get("answer").and_then(|v| v.as_str());
+    flow.with_question_state(click.req_id, |state| {
+        let mut applied = false;
+        for (index, text) in inputs {
+            if state
+                .request()
+                .questions
+                .get(index)
+                .is_some_and(crate::feishu::card::question::renders_typed_input)
             {
-                state.record_answer(index, answer);
+                state.record_answer(index, text);
+                applied = true;
             }
-        })
-        .await;
-    }
+        }
+        if applied {
+            return;
+        }
+        let open = from.or_else(|| state.open());
+        let Some(index) = open.filter(|index| {
+            state
+                .request()
+                .questions
+                .get(*index)
+                .is_some_and(crate::feishu::card::question::renders_typed_input)
+        }) else {
+            return;
+        };
+        if carries_form {
+            // The form payload omitted the open box: the user cleared it (a
+            // prefilled default included), so answer empty rather than letting
+            // the schema default silently return.
+            state.record_answer(index, "");
+        } else if let Some(answer) = answer {
+            state.record_answer(index, answer);
+        }
+    })
+    .await;
 }
 
+/// 「稍后」: withdraw the card WITHOUT declining (ADR-0103). The form
+/// stays pending; only the explicit 「取消」 reject settles it. No
+/// timer ever auto-declines. The dismissal is persisted, so a later
+/// sweep or a restart does not push the card again until a reopen
+/// clears it.
 pub(super) async fn defer_question_click(
     flow: &RequestFlow,
     handles: &FlowHandles,
