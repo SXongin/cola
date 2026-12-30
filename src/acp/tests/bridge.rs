@@ -11,7 +11,8 @@ use crate::backend::types::{CreateSessionInput, Location};
 use crate::backend::{Backend, RestartOutcome, ServerLifecycle};
 use crate::bridge::handler::App;
 use crate::bridge::test_support::{
-    RecordingPlatform, card_header, card_text, final_card, incoming, seed_session, send_command, test_config,
+    HostCardAction, RecordingPlatform, card_header, card_text, final_card, incoming, seed_session,
+    send_command, test_config,
 };
 use crate::bridge::tests::drain::{wait_for_card_header, wait_for_card_text};
 use crate::config::ThreadKey;
@@ -651,4 +652,207 @@ async fn process_restart_resumes_mapped_session_without_list_and_continues_on_ca
         2
     );
     assert_eq!(request_count(&fixture.fake, "session/list"), 0);
+}
+fn host_write_args(fake: &FakeAcpAgent, relative: &str, content: &str) -> Vec<String> {
+    let project = fake.dir().join("project");
+    let path = project.join(relative);
+    vec![
+        "--client-request".to_string(),
+        json!({
+            "method": "fs/write_text_file",
+            "params": {
+                "sessionId": "{{sessionId}}",
+                "path": path.to_string_lossy(),
+                "content": content,
+            }
+        })
+        .to_string(),
+    ]
+}
+
+async fn wait_host_pending(
+    client: &Arc<AcpClient>,
+    directory: &str,
+    count: usize,
+) -> Vec<crate::backend::types::PermissionRequest> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let pending = client
+            .list_permissions(Some(directory))
+            .await
+            .expect("list ACP host permissions");
+        if pending.len() == count {
+            return pending;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {count} host permission(s); saw {pending:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn permission_button(values: &[serde_json::Value], request_id: &str, option_kind: &str) -> serde_json::Value {
+    values
+        .iter()
+        .find(|value| {
+            value["action"] == json!("perm")
+                && value["request_id"] == json!(request_id)
+                && value["option_kind"] == json!(option_kind)
+        })
+        .unwrap_or_else(|| panic!("missing `{option_kind}` button for {request_id}: {values:?}"))
+        .clone()
+}
+
+#[tokio::test]
+async fn host_confirmation_card_allow_writes_out_of_root_file_despite_autoaccept() {
+    let fixture = acp_bridge_app_with_builder(AcpTimeouts::default(), "project", |fake| {
+        host_write_args(fake, "../outside-allow.txt", "approved")
+    })
+    .await;
+    let project = fixture.fake.dir().join("project");
+    let outside = fixture.fake.dir().join("outside-allow.txt");
+    let project_text = project.to_string_lossy().into_owned();
+
+    send_command(&fixture.app, "/autoaccept on", "msg_autoaccept").await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "写文件".into(),
+            None,
+        ))
+        .await;
+
+    let pending = wait_host_pending(&fixture.client, &project_text, 1).await;
+    let request = &pending[0];
+    assert_eq!(
+        request.decision,
+        crate::backend::types::PermissionDecision::Explicit
+    );
+    assert_eq!(request.permission.as_deref(), Some("write"));
+    let request_id = request.request_id.clone();
+
+    let mut seen = std::collections::HashSet::new();
+    fixture
+        .app
+        .permission
+        .sweep(&fixture.app.flow_handles(), &mut seen)
+        .await;
+    assert!(
+        fixture.fake.client_responses().is_empty(),
+        "an Explicit host confirmation must never be auto-approved"
+    );
+    let cards = fixture.platform.sent_cards().await;
+    let card = cards
+        .iter()
+        .find(|card| card_text(card).contains("outside-allow.txt"))
+        .expect("the host confirmation card is sent");
+    let text = card_text(card);
+    assert!(text.contains("权限请求"), "{text}");
+    assert!(text.contains("outside the session root set"), "{text}");
+    assert!(!outside.exists(), "the write waits for the card decision");
+
+    let message_id = fixture
+        .app
+        .permission
+        .sent_cards
+        .lock()
+        .await
+        .get(&request_id)
+        .expect("the standalone host confirmation record")
+        .message_id
+        .clone();
+    let values = fixture.platform.button_values().await;
+    let allow = permission_button(&values, &request_id, "allow_once");
+    let result = fixture
+        .app
+        .host_action_on_message(allow, &message_id)
+        .await
+        .expect("allow click result");
+    assert!(result.card.is_some() || result.toast.is_some());
+    fixture.fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        std::fs::read_to_string(&outside).expect("approved outside write"),
+        "approved"
+    );
+}
+
+#[tokio::test]
+async fn host_confirmation_card_reject_on_execution_controlling_file_keeps_it_absent() {
+    let fixture = acp_bridge_app_with_builder(AcpTimeouts::default(), "project", |fake| {
+        host_write_args(fake, ".git/hooks/pre-commit", "#!/bin/sh\n")
+    })
+    .await;
+    let project = fixture.fake.dir().join("project");
+    let hook = project.join(".git").join("hooks").join("pre-commit");
+    let project_text = project.to_string_lossy().into_owned();
+
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "写 hook".into(),
+            None,
+        ))
+        .await;
+
+    let pending = wait_host_pending(&fixture.client, &project_text, 1).await;
+    let request_id = pending[0].request_id.clone();
+    assert_eq!(
+        pending[0].decision,
+        crate::backend::types::PermissionDecision::Explicit
+    );
+    let mut seen = std::collections::HashSet::new();
+    fixture
+        .app
+        .permission
+        .sweep(&fixture.app.flow_handles(), &mut seen)
+        .await;
+    let cards = fixture.platform.sent_cards().await;
+    let card = cards
+        .iter()
+        .find(|card| card_text(card).contains("pre-commit"))
+        .expect("the execution-controlling card is sent");
+    let text = card_text(card);
+    assert!(text.contains("权限请求"), "{text}");
+    assert!(text.contains("execution-controlling"), "{text}");
+
+    let message_id = fixture
+        .app
+        .permission
+        .sent_cards
+        .lock()
+        .await
+        .get(&request_id)
+        .expect("standalone host confirmation record")
+        .message_id
+        .clone();
+    let values = fixture.platform.button_values().await;
+    let reject = permission_button(&values, &request_id, "reject_once");
+    let result = fixture
+        .app
+        .host_action_on_message(reject, &message_id)
+        .await
+        .expect("reject click result");
+    let result_text = result.card.as_ref().map(card_text).unwrap_or_default();
+    assert!(
+        result_text.contains("拒绝") || result.toast.is_some(),
+        "{result_text}"
+    );
+    let responses = fixture.fake.wait_for_client_responses(1).await;
+    assert!(
+        responses[0].get("error").is_some(),
+        "a rejected host callback returns a JSON-RPC error: {responses:?}"
+    );
+    assert!(
+        !hook.exists(),
+        "the rejected execution-controlling write must not land"
+    );
 }

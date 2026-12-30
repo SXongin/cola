@@ -1,0 +1,432 @@
+//! ACP host terminals (ADR-0147 decision 4, ticket #1592): child processes
+//! spawned without a shell, bounded output, and kill/release lifecycle.
+
+use std::collections::HashMap;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
+
+/// Output retained when the agent does not set `outputByteLimit`.
+const DEFAULT_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
+/// How long a killed child gets to be reaped before the caller stops waiting.
+const KILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded wait for the output pipe readers to see EOF after exit.
+const READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(400);
+const REAP_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TerminalExit {
+    pub(crate) exit_code: Option<u32>,
+    pub(crate) signal: Option<String>,
+}
+
+impl TerminalExit {
+    fn from_status(status: std::process::ExitStatus) -> Self {
+        if let Some(code) = status.code() {
+            return Self {
+                exit_code: u32::try_from(code).ok(),
+                signal: None,
+            };
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if let Some(signal) = status.signal() {
+                return Self {
+                    exit_code: None,
+                    signal: Some(signal_name(signal)),
+                };
+            }
+        }
+        Self {
+            exit_code: None,
+            signal: None,
+        }
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "exitCode": self.exit_code,
+            "signal": self.signal,
+        })
+    }
+}
+
+#[cfg(unix)]
+fn signal_name(signal: i32) -> String {
+    match signal {
+        1 => "SIGHUP".to_string(),
+        2 => "SIGINT".to_string(),
+        3 => "SIGQUIT".to_string(),
+        6 => "SIGABRT".to_string(),
+        9 => "SIGKILL".to_string(),
+        13 => "SIGPIPE".to_string(),
+        14 => "SIGALRM".to_string(),
+        15 => "SIGTERM".to_string(),
+        other => format!("SIG{other}"),
+    }
+}
+
+pub(crate) struct TerminalCreate {
+    pub(crate) command: String,
+    pub(crate) args: Vec<String>,
+    pub(crate) env: Vec<(String, String)>,
+    pub(crate) cwd: std::path::PathBuf,
+    pub(crate) output_byte_limit: Option<u64>,
+}
+
+struct OutputState {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+struct TerminalEntry {
+    child: Mutex<Option<Child>>,
+    /// Unix process-group id captured at spawn (the child is its own group).
+    group_pid: Option<u32>,
+    output: Mutex<OutputState>,
+    limit: usize,
+    exit: Mutex<Option<TerminalExit>>,
+    exit_notify: tokio::sync::Notify,
+    readers_remaining: AtomicUsize,
+    readers_notify: tokio::sync::Notify,
+}
+
+impl TerminalEntry {
+    fn append_output(&self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut state = self.output.lock().expect("acp terminal output");
+        if state.truncated {
+            return;
+        }
+        let room = self.limit.saturating_sub(state.bytes.len());
+        if chunk.len() > room {
+            state.bytes.extend_from_slice(&chunk[..room]);
+            state.truncated = true;
+            trim_incomplete_utf8_tail(&mut state.bytes);
+        } else {
+            state.bytes.extend_from_slice(chunk);
+        }
+    }
+
+    fn output_snapshot(&self) -> (String, bool) {
+        let state = self.output.lock().expect("acp terminal output");
+        (
+            crate::feishu::card::terminal::neutralize_terminal_output(&state.bytes),
+            state.truncated,
+        )
+    }
+
+    fn exit_status(&self) -> Option<TerminalExit> {
+        self.exit.lock().expect("acp terminal exit").clone()
+    }
+
+    fn set_exit(&self, exit: TerminalExit) {
+        let mut slot = self.exit.lock().expect("acp terminal exit");
+        if slot.is_none() {
+            *slot = Some(exit);
+            drop(slot);
+            self.exit_notify.notify_waiters();
+        }
+    }
+
+    async fn wait_exit(&self) -> TerminalExit {
+        loop {
+            let notified = self.exit_notify.notified();
+            if let Some(exit) = self.exit_status() {
+                return exit;
+            }
+            notified.await;
+        }
+    }
+
+    async fn wait_readers(&self) {
+        loop {
+            if self.readers_remaining.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            let notified = self.readers_notify.notified();
+            if self.readers_remaining.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn reader_finished(&self) {
+        if self.readers_remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.readers_notify.notify_waiters();
+        }
+    }
+
+    fn kill_now(&self) {
+        #[cfg(unix)]
+        signal_group(self.group_pid, rustix::process::Signal::KILL);
+        if let Some(child) = self.child.lock().expect("acp terminal child").as_mut() {
+            let _ = child.start_kill();
+        }
+    }
+
+    fn take_child(&self) -> Option<Child> {
+        self.child.lock().expect("acp terminal child").take()
+    }
+}
+
+#[cfg(unix)]
+fn signal_group(pgid: Option<u32>, signal: rustix::process::Signal) {
+    let Some(pgid) = pgid.filter(|pid| *pid > 1) else {
+        return;
+    };
+    let Ok(pid) = i32::try_from(pgid) else {
+        return;
+    };
+    let Some(group) = rustix::process::Pid::from_raw(pid) else {
+        return;
+    };
+    let alive = match rustix::process::test_kill_process_group(group) {
+        Ok(()) => true,
+        Err(error) => error != rustix::io::Errno::SRCH,
+    };
+    if !alive {
+        return;
+    }
+    if let Err(error) = rustix::process::kill_process_group(group, signal)
+        && error != rustix::io::Errno::SRCH
+    {
+        tracing::warn!("ACP terminal process group {pgid} signal failed: {error}");
+    }
+}
+
+/// All terminals owned by one ACP agent process generation.
+pub(crate) struct HostTerminals {
+    generation: u64,
+    entries: Mutex<HashMap<String, Arc<TerminalEntry>>>,
+    next_id: AtomicU64,
+}
+
+impl HostTerminals {
+    pub(crate) fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            entries: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn spawn(&self, create: TerminalCreate) -> Result<String, String> {
+        if create.command.trim().is_empty() {
+            return Err("terminal command is empty".to_string());
+        }
+        let limit = create
+            .output_byte_limit
+            .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
+            .unwrap_or(DEFAULT_OUTPUT_LIMIT_BYTES);
+        let mut command = Command::new(&create.command);
+        command.args(&create.args);
+        command.envs(create.env);
+        command.current_dir(&create.cwd);
+        command.stdin(Stdio::null());
+        command.stdout(Stdio::piped());
+        command.stderr(Stdio::piped());
+        command.kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("could not start `{}`: {error}", create.command))?;
+        let group_pid = child.id();
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "terminal stdout pipe missing".to_string())?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "terminal stderr pipe missing".to_string())?;
+        let entry = Arc::new(TerminalEntry {
+            child: Mutex::new(Some(child)),
+            group_pid,
+            output: Mutex::new(OutputState {
+                bytes: Vec::new(),
+                truncated: false,
+            }),
+            limit,
+            exit: Mutex::new(None),
+            exit_notify: tokio::sync::Notify::new(),
+            readers_remaining: AtomicUsize::new(2),
+            readers_notify: tokio::sync::Notify::new(),
+        });
+        tokio::spawn(read_terminal_pipe(stdout, Arc::clone(&entry)));
+        tokio::spawn(read_terminal_pipe(stderr, Arc::clone(&entry)));
+        tokio::spawn(reap_terminal(Arc::clone(&entry)));
+        let number = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let id = format!("acp-terminal-{}-{number}", self.generation);
+        self.entries
+            .lock()
+            .expect("acp terminals")
+            .insert(id.clone(), entry);
+        Ok(id)
+    }
+
+    fn entry(&self, id: &str) -> Result<Arc<TerminalEntry>, String> {
+        self.entries
+            .lock()
+            .expect("acp terminals")
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("unknown terminal id `{id}`"))
+    }
+
+    pub(crate) async fn output(&self, id: &str) -> Result<Value, String> {
+        let entry = self.entry(id)?;
+        let (output, truncated) = entry.output_snapshot();
+        let mut result = json!({
+            "output": output,
+            "truncated": truncated,
+        });
+        if let Some(exit) = entry.exit_status() {
+            result["exitStatus"] = exit.to_json();
+        }
+        Ok(result)
+    }
+
+    pub(crate) async fn wait_for_exit(&self, id: &str) -> Result<Value, String> {
+        let entry = self.entry(id)?;
+        let exit = entry.wait_exit().await;
+        let _ = tokio::time::timeout(READER_DRAIN_TIMEOUT, entry.wait_readers()).await;
+        Ok(exit.to_json())
+    }
+
+    pub(crate) async fn kill(&self, id: &str) -> Result<Value, String> {
+        let entry = self.entry(id)?;
+        terminate_entry(&entry).await;
+        let _ = tokio::time::timeout(READER_DRAIN_TIMEOUT, entry.wait_readers()).await;
+        Ok(json!({}))
+    }
+
+    pub(crate) async fn release(&self, id: &str) -> Result<Value, String> {
+        let entry = self
+            .entries
+            .lock()
+            .expect("acp terminals")
+            .remove(id)
+            .ok_or_else(|| format!("unknown terminal id `{id}`"))?;
+        terminate_entry(&entry).await;
+        let _ = tokio::time::timeout(READER_DRAIN_TIMEOUT, entry.wait_readers()).await;
+        Ok(json!({}))
+    }
+
+    pub(crate) async fn shutdown_all(&self) {
+        let entries: Vec<Arc<TerminalEntry>> = self
+            .entries
+            .lock()
+            .expect("acp terminals")
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect();
+        for entry in entries {
+            terminate_entry(&entry).await;
+        }
+    }
+}
+
+async fn terminate_entry(entry: &Arc<TerminalEntry>) {
+    if entry.exit_status().is_none() {
+        entry.kill_now();
+        let _ = tokio::time::timeout(KILL_REAP_TIMEOUT, entry.wait_exit()).await;
+    }
+    if entry.exit_status().is_none() {
+        // The watcher could not observe the exit in time: take the child and
+        // wait on it directly so release/shutdown never leaks a zombie.
+        if let Some(mut child) = entry.take_child() {
+            let _ = child.start_kill();
+            if let Ok(Ok(status)) = tokio::time::timeout(KILL_REAP_TIMEOUT, child.wait()).await {
+                entry.set_exit(TerminalExit::from_status(status));
+            }
+        }
+    }
+}
+
+async fn read_terminal_pipe<R: AsyncRead + Unpin>(mut reader: R, entry: Arc<TerminalEntry>) {
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => entry.append_output(&buffer[..read]),
+        }
+    }
+    entry.reader_finished();
+}
+
+async fn reap_terminal(entry: Arc<TerminalEntry>) {
+    loop {
+        let status = {
+            let mut slot = entry.child.lock().expect("acp terminal child");
+            match slot.as_mut() {
+                Some(child) => match child.try_wait() {
+                    Ok(Some(status)) => {
+                        *slot = None;
+                        Some(Some(status))
+                    }
+                    Ok(None) => Some(None),
+                    Err(_) => {
+                        *slot = None;
+                        None
+                    }
+                },
+                None => break,
+            }
+        };
+        match status {
+            Some(Some(status)) => {
+                entry.set_exit(TerminalExit::from_status(status));
+                break;
+            }
+            Some(None) => {}
+            None => {
+                entry.set_exit(TerminalExit {
+                    exit_code: None,
+                    signal: None,
+                });
+                break;
+            }
+        }
+        tokio::time::sleep(REAP_POLL_INTERVAL).await;
+    }
+}
+
+/// Keep a byte prefix at a valid UTF-8 character boundary: if the byte limit
+/// landed inside a multi-byte character, drop that character's partial bytes.
+fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
+    if bytes.is_empty() {
+        return;
+    }
+    let start = bytes.len().saturating_sub(3);
+    let mut cut = None;
+    for index in (start..bytes.len()).rev() {
+        let byte = bytes[index];
+        if byte & 0xC0 != 0x80 {
+            let expected = match byte {
+                0x00..=0x7f => 1,
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                _ => 1,
+            };
+            if index + expected > bytes.len() {
+                cut = Some(index);
+            }
+            break;
+        }
+    }
+    if let Some(index) = cut {
+        bytes.truncate(index);
+    }
+}

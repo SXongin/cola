@@ -498,6 +498,23 @@ impl AcpSessionStore {
         Ok((session.wire_id.clone(), session.cwd.clone()))
     }
 
+    /// Resolve one agent-reported session id in this process generation to
+    /// the neutral Session id and its workspace root. A lost, detached or
+    /// foreign-generation route fails closed.
+    pub(crate) fn neutral_for_wire(&self, generation: u64, wire_id: &str) -> Option<(String, String)> {
+        let state = self.state.lock().expect("acp sessions");
+        let neutral = state.routes.get(&(generation, wire_id.to_string()))?;
+        let session = state.sessions.get(neutral)?;
+        if session.generation != generation
+            || session.wire_id != wire_id
+            || session.lost.is_some()
+            || session.abandoned
+        {
+            return None;
+        }
+        Some((neutral.clone(), session.cwd.clone()))
+    }
+
     pub(crate) fn is_restored(&self, session_id: &str) -> bool {
         self.state
             .lock()

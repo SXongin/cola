@@ -684,7 +684,7 @@ fn strip_ansi_and_control(input: &str) -> String {
             '\u{9b}' => skip_csi(&mut chars),
             '\u{9d}' => skip_string(&mut chars, true),
             '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => skip_string(&mut chars, false),
-            '\t' => out.push('\t'),
+            '\t' | '\n' => out.push(c),
             c if c.is_control() => {}
             c => out.push(c),
         }
@@ -747,6 +747,12 @@ fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, bel_ends: b
 /// before.
 pub(crate) fn decode_log_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&strip_raw_c1(bytes)).into_owned()
+}
+
+/// Decode one terminal output window and neutralize ANSI/control sequences
+/// for text sent back to an ACP agent or rendered to a card.
+pub(crate) fn neutralize_terminal_output(bytes: &[u8]) -> String {
+    strip_ansi_and_control(&decode_log_bytes(bytes))
 }
 
 /// Strip the raw 8-bit C1 controls from one window of log bytes (#823a).

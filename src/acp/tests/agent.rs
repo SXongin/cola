@@ -136,6 +136,48 @@ impl FakeAcpAgent {
             .expect("the agent received initialize")
     }
 
+    /// Requests the fake agent itself sent to cola (`client_request` events).
+    pub(crate) fn agent_requests(&self) -> Vec<(String, Value)> {
+        self.events()
+            .into_iter()
+            .filter(|(event, _)| event == "client_request")
+            .map(|(_, payload)| {
+                let value: Value = serde_json::from_str(&payload).expect("client request trace JSON");
+                let method = value
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                (method, value)
+            })
+            .collect()
+    }
+
+    /// Responses cola wrote back to the fake agent's own requests.
+    pub(crate) fn client_responses(&self) -> Vec<Value> {
+        self.events()
+            .into_iter()
+            .filter(|(event, _)| event == "client_response")
+            .map(|(_, payload)| serde_json::from_str(&payload).expect("client response trace JSON"))
+            .collect()
+    }
+
+    pub(crate) async fn wait_for_client_responses(&self, count: usize) -> Vec<Value> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let responses = self.client_responses();
+            if responses.len() >= count {
+                return responses;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {count} client response(s); trace: {:?}",
+                self.events()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     pub(crate) async fn wait_for_requests(&self, method: &str, count: usize) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {

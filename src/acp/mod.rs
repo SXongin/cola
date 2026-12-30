@@ -4,8 +4,11 @@
 
 pub(crate) mod client;
 mod error;
+mod host;
 mod listed;
+mod paths;
 mod session;
+mod terminal;
 mod transport;
 
 pub(crate) use client::{AcpClient, AcpTimeouts, resolve_command};

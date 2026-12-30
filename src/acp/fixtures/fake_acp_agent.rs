@@ -59,6 +59,14 @@ fn main() {
     let mut cancel_update_delay_ms = 0u64;
     let mut cancel_update_always = false;
     let mut stall_after_method: Option<String> = None;
+    let mut client_requests: Vec<String> = Vec::new();
+    let mut client_request_trigger = "session/prompt".to_string();
+    let mut client_request_next: Option<usize> = None;
+    let mut client_request_session = String::new();
+    let mut client_request_pending: HashMap<String, usize> = HashMap::new();
+    let mut client_request_counter = 0u64;
+    let mut client_request_terminal_id: Option<String> = None;
+    let mut client_request_delay_ms = 0u64;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -184,6 +192,19 @@ fn main() {
                 cancel_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
             }
             "--stall-after-method" => stall_after_method = arguments.next(),
+            "--client-request" => {
+                if let Some(request) = arguments.next() {
+                    client_requests.push(request);
+                }
+            }
+            "--client-request-trigger" => {
+                if let Some(trigger) = arguments.next() {
+                    client_request_trigger = trigger;
+                }
+            }
+            "--client-request-delay-ms" => {
+                client_request_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+            }
             _ => {}
         }
     }
@@ -236,6 +257,39 @@ fn main() {
         }
         record(trace.as_deref(), &format!("request {line}"));
         let method = string_field(line, "method").unwrap_or_default();
+        if method.is_empty() {
+            record(trace.as_deref(), &format!("client_response {line}"));
+            if let Some(id) = id_token(line) {
+                let key = id.trim_matches('"').to_string();
+                if let Some(index) = client_request_pending.remove(&key) {
+                    if let Some(terminal_id) = string_field(line, "terminalId") {
+                        client_request_terminal_id = Some(terminal_id);
+                    }
+                    let next = index + 1;
+                    if next < client_requests.len() {
+                        if client_request_delay_ms > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(client_request_delay_ms));
+                        }
+                        if !send_client_request(
+                            &mut stdout,
+                            trace.as_deref(),
+                            &client_requests,
+                            next,
+                            &client_request_session,
+                            Some(line),
+                            client_request_terminal_id.as_deref(),
+                            &mut client_request_counter,
+                            &mut client_request_pending,
+                        ) {
+                            return;
+                        }
+                    } else {
+                        client_request_next = None;
+                    }
+                }
+            }
+            continue;
+        }
         if die_on_method.as_deref() == Some(method.as_str()) {
             std::process::exit(0);
         }
@@ -277,6 +331,30 @@ fn main() {
         let Some(id) = id_token(line) else {
             continue;
         };
+        if method == client_request_trigger
+            && !client_requests.is_empty()
+            && client_request_next.is_none()
+            && client_request_pending.is_empty()
+        {
+            client_request_session = string_field(line, "sessionId").unwrap_or_default();
+            client_request_next = Some(0);
+            if client_request_delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(client_request_delay_ms));
+            }
+            if !send_client_request(
+                &mut stdout,
+                trace.as_deref(),
+                &client_requests,
+                0,
+                &client_request_session,
+                None,
+                client_request_terminal_id.as_deref(),
+                &mut client_request_counter,
+                &mut client_request_pending,
+            ) {
+                return;
+            }
+        }
         if let Some(lines) = non_object_lines {
             let kinds = ["[]", "null", "true", "123"];
             for index in 0..lines {
@@ -550,6 +628,53 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
     }
+}
+
+fn send_client_request(
+    stdout: &mut io::Stdout,
+    trace: Option<&str>,
+    templates: &[String],
+    index: usize,
+    session_id: &str,
+    last_response: Option<&str>,
+    remembered_terminal_id: Option<&str>,
+    counter: &mut u64,
+    pending: &mut HashMap<String, usize>,
+) -> bool {
+    let Some(template) = templates.get(index) else {
+        return true;
+    };
+    let mut body = template.replace("{{sessionId}}", &escape(session_id));
+    while let Some(start) = body.find("{{last.") {
+        let rest = &body[start + 7..];
+        let Some(end) = rest.find("}}") else {
+            break;
+        };
+        let key = &rest[..end];
+        let value = last_response
+            .and_then(|line| string_field(line, key))
+            .or_else(|| {
+                (key == "terminalId")
+                    .then(|| remembered_terminal_id.map(str::to_string))
+                    .flatten()
+            })
+            .unwrap_or_default();
+        let replacement = escape(&value);
+        body.replace_range(start..start + 7 + end + 2, &replacement);
+    }
+    let trimmed = body.trim();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    *counter += 1;
+    let id = format!("acp-client-{}", *counter);
+    let frame = format!("{{\"jsonrpc\":\"2.0\",\"id\":\"{id}\",{}", &trimmed[1..]);
+    record(trace, &format!("client_request {frame}"));
+    if writeln!(stdout, "{frame}").is_err() || stdout.flush().is_err() {
+        return false;
+    }
+    pending.insert(id, index);
+    true
 }
 
 fn record(trace: Option<&str>, line: &str) {

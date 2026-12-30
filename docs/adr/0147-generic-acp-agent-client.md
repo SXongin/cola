@@ -277,3 +277,30 @@ The staged Session surfaces and restore path now run in the adapter:
 - `fork` remains unwired (no `session/fork` call), and the adapter's
   `AgentCapabilities` keeps diffs, MCP and background absent; the client-side
   capability declaration remains the staged empty object from #1602.
+
+
+## Update (2026-12-30, ticket #1592): host fs and terminal callbacks landed
+
+The staged client-capability declaration now advertises `fs.readTextFile`,
+`fs.writeTextFile` and `terminal`, together with their handlers over the
+existing stdio JSON-RPC transport:
+
+- `fs/read_text_file` honors `line`/`limit` and `fs/write_text_file` creates a
+  missing file; `terminal/create` spawns without a shell with `args`, `env`,
+  `cwd` and `outputByteLimit`, and `terminal/output`, `terminal/wait_for_exit`,
+  `terminal/kill` and `terminal/release` own the child lifecycle, reaping it on
+  release and on process shutdown/detach. Returned terminal output has control
+  sequences neutralized; byte-limit truncation happens at a character boundary
+  from the beginning and reports `truncated`.
+- Host paths and terminal cwds resolve at time of use through symlinks and `..`
+  from the longest existing ancestor, compared by path component against the
+  Session Root Set and failing closed on resolution errors. An out-of-root
+  path/cwd raises a cola-initiated confirmation using the neutral
+  `allow_once`/`reject` Permission Options and `PermissionDecision::Explicit`,
+  so `/autoaccept` never answers it; rejection returns a JSON-RPC error to the
+  agent. Writes to execution-controlling files (VCS hooks, agent/editor
+  settings, MCP configuration) raise the same confirmation inside the root set,
+  while ordinary in-root writes execute directly.
+- These confirmations surface through `Backend::list_permissions` /
+  `reply_permission` on the existing Permission card and stay independent of
+  the agent-initiated `session/request_permission` surface (#1594).
