@@ -21,7 +21,7 @@ use super::elicitation::{self, ElicitationKind, ElicitationScope, FormSchema};
 use super::paths::RootSet;
 use super::session::AcpSessionStore;
 use super::terminal::{HostTerminals, TerminalCreate};
-use super::transport::{RequestArrival, RequestHandler, ResponseDelivery, RpcError};
+use super::transport::{RequestArrival, RequestHandler, RequestOrigins, ResponseDelivery, RpcError};
 
 /// What an agent-driven permission request's JSON-RPC handler receives back.
 enum AgentPermissionAnswer {
@@ -142,7 +142,7 @@ pub(crate) struct AcpHost {
     /// request-scoped elicitation carrying that `requestId` can route to the
     /// Chat that started the operation. Shared with the client's request
     /// starts.
-    request_origins: Arc<Mutex<HashMap<String, String>>>,
+    request_origins: RequestOrigins,
     terminals: HostTerminals,
     /// Optional test seam: pauses one permission step deterministically —
     /// either a reply/close after the pending entry is removed and before its
@@ -161,7 +161,7 @@ impl AcpHost {
         sessions: Arc<AcpSessionStore>,
         generation: u64,
         nonce: &str,
-        request_origins: Arc<Mutex<HashMap<String, String>>>,
+        request_origins: RequestOrigins,
     ) -> Self {
         Self {
             sessions,
@@ -255,7 +255,7 @@ impl AcpHost {
                                 .lock()
                                 .expect("acp request origins")
                                 .get(id)
-                                .cloned()
+                                .map(|entry| entry.session_id.clone())
                         })
                     })
                     .filter(|neutral| self.sessions.contains(neutral));
@@ -545,7 +545,7 @@ impl AcpHost {
                     .lock()
                     .expect("acp request origins")
                     .get(&id)
-                    .cloned()
+                    .map(|entry| entry.session_id.clone())
             });
             return RequestArrival {
                 epoch: self.cancel_clock.load(Ordering::SeqCst),
@@ -1344,6 +1344,17 @@ pub(crate) fn request_handler(host: Arc<AcpHost>) -> RequestHandler {
                             result
                         }
                         StartedPermission::Waiting(answer) => host.await_permission_answer(answer).await,
+                    }
+                })
+            } else if method == "elicitation/create" {
+                // Register synchronously in the reader loop before the handler
+                // is spawned, so an `elicitation/complete` notification in the
+                // same read burst always sees the pending URL record.
+                let started = host.start_elicitation(&params, &arrival, delivery);
+                Box::pin(async move {
+                    match started {
+                        StartedElicitation::Immediate(result) => result,
+                        StartedElicitation::Waiting(answer) => host.await_elicitation_answer(answer).await,
                     }
                 })
             } else {

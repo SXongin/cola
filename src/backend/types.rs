@@ -582,6 +582,9 @@ pub struct QuestionInfo {
     pub url: Option<String>,
     /// The schema's declared default value for the field, when it carries one.
     pub default_value: Option<FormValue>,
+    /// Whether this field's form may be submitted with no field finalized yet
+    /// (ACP elicitation forms: an optional-only form accepts defaults/omits).
+    pub accept_blank_submit: bool,
     /// The wire marked this field as a secret (`format: "password"`): its
     /// value must never be collected on a shared card, so the whole request
     /// is uncollectable with [`UncollectableReason::SecretInput`].

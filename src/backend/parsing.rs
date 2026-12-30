@@ -103,6 +103,27 @@ pub(crate) fn model_spec_for_provider_generation(
     (spec.to_string(), false)
 }
 
+/// The explicit `:port` written in an http(s) URL authority, if any. The URL
+/// parser omits a default port from its serialized form, so callers that must
+/// show the exact target host read the explicit port before normalization.
+pub(crate) fn explicit_url_port(url: &str) -> Option<u16> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let port = if host_port.starts_with('[') {
+        host_port.split_once("]:")?.1
+    } else {
+        host_port.rsplit_once(':')?.1
+    };
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    port.parse().ok()
+}
+
 /// The quoted-provider form of [`join_model`]: `"foo/bar"/gpt`. `\\` and `\"`
 /// are the only escapes (a provider id is a config key, not free text).
 fn quoted_provider(spec: &str) -> Option<(String, &str)> {

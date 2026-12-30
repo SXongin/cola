@@ -537,7 +537,7 @@ A structured input request raised by an MCP server while it serves a tool, a res
 _Avoid_: Question (that is the model's prompt), permission (that is a tool's access decision), ACP Elicitation (that is the agent's request)
 
 **ACP Elicitation**:
-A structured input request an **ACP Agent** raises over the connection (`elicitation/create`): a form takes the ordinary **Question** path, a URL request renders a consent card naming the full host and URL and opens it on accept, and a request-scoped one with no **Session** routes to the Chat that initiated the operation, else the Host's main conversation. Distinct from an **Elicitation**, which is an MCP server's request (ADR-0147).
+A structured input request an **ACP Agent** raises over the connection (`elicitation/create`): a form takes the ordinary **Question** path, a URL request renders a consent card naming the full host and URL and exposes the link on accept, and a request-scoped one with no **Session** routes to the Chat that initiated the operation, else the Host's main conversation. Distinct from an **Elicitation**, which is an MCP server's request (ADR-0147).
 _Avoid_: Elicitation (bare — that is the MCP server's request)
 
 **Location Form** (目录级输入请求):

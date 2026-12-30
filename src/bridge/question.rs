@@ -1006,4 +1006,40 @@ mod tests {
         state.confirm(1);
         assert_eq!(state.paint().drafts[1], "");
     }
+
+    #[test]
+    fn question_state_presees_schema_default_drafts_for_typed_fields() {
+        use crate::backend::types::{FormFieldKind, FormValue, QuestionInfo, QuestionRequest};
+        let request = QuestionRequest {
+            id: "q_default".into(),
+            session_id: "ses_1".into(),
+            questions: vec![
+                QuestionInfo {
+                    key: "name".into(),
+                    kind: FormFieldKind::String,
+                    default_value: Some(FormValue::Text("default name".into())),
+                    ..Default::default()
+                },
+                QuestionInfo {
+                    key: "count".into(),
+                    kind: FormFieldKind::Integer,
+                    default_value: Some(FormValue::Integer(7)),
+                    ..Default::default()
+                },
+                QuestionInfo {
+                    key: "flag".into(),
+                    kind: FormFieldKind::Boolean,
+                    default_value: Some(FormValue::Bool(true)),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let state = QuestionState::new(request, "/work".into());
+        let paint = state.paint();
+        assert_eq!(
+            paint.drafts,
+            vec!["default name".to_string(), "7".to_string(), String::new()]
+        );
+    }
 }

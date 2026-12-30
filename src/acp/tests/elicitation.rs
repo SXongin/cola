@@ -8,11 +8,11 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::acp::client::AcpClient;
-use crate::backend::Backend;
 use crate::backend::types::{
     CreateSessionInput, FormAnswer, FormFieldKind, FormValue, Location, QuestionRequest, RequestScope,
     SessionListQuery,
 };
+use crate::backend::{Backend, ServerLifecycle};
 use crate::bridge::handler::App;
 use crate::bridge::test_support::{
     HostCardAction, PlatformCall, RecordingPlatform, card_buttons, card_text, seed_entry, test_config,
@@ -658,6 +658,18 @@ async fn session_scoped_form_card_routes_to_owning_chat_and_accepts_edited_answe
         .expect("standalone question record")
         .message_id
         .clone();
+    let crafted = json!({
+        "action": "question",
+        "reply": "accept",
+        "request_id": pending[0].id,
+        "session_id": session,
+        "directory": project_text,
+    });
+    let crafted_result = app.host_action_on_message(crafted, &message_id).await;
+    assert!(
+        crafted_result.is_none(),
+        "a URL action on a non-URL form is ignored without claiming the request"
+    );
     let balanced = card_buttons(card)
         .into_iter()
         .find(|button| {
@@ -874,7 +886,33 @@ async fn request_scoped_elicitation_routes_to_initiating_chat_via_request_id() {
         vec!["chat_initiator".to_string()],
         "the request-scoped form reaches the Chat that initiated the operation"
     );
-    assert_eq!(sent_cards_to(&platform, "chat_initiator").await.len(), 1);
+    let cards = sent_cards_to(&platform, "chat_initiator").await;
+    assert_eq!(cards.len(), 1);
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("request-scoped question record")
+        .message_id
+        .clone();
+    let yes = card_buttons(&cards[0])
+        .into_iter()
+        .find(|button| {
+            button["value"]["reply"] == json!("answer") && button["value"]["answer"] == json!("true")
+        })
+        .expect("yes button")["value"]
+        .clone();
+    app.host_action_on_message(yes, &message_id)
+        .await
+        .expect("request-scoped form answer");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "accept", "content": { "go": true } }),
+        "{responses:?}"
+    );
 }
 
 #[tokio::test]
@@ -916,5 +954,524 @@ async fn request_scoped_elicitation_without_known_initiator_routes_to_host_main_
         vec!["chat_main".to_string()],
         "no initiating Chat means the Host main conversation, never a broadcast"
     );
-    assert_eq!(sent_cards_to(&platform, "chat_main").await.len(), 1);
+    let cards = sent_cards_to(&platform, "chat_main").await;
+    assert_eq!(cards.len(), 1);
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("request-scoped consent record")
+        .message_id
+        .clone();
+    let accept = button_with_reply(&cards[0], "accept");
+    app.host_action_on_message(accept, &message_id)
+        .await
+        .expect("request-scoped URL accept");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "accept" }),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
+async fn url_elicitation_normalizes_injection_and_preserves_explicit_default_port() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let port = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "url",
+        "elicitationId": "port-1",
+        "url": "https://good.test:443/connect?x=1",
+        "message": "port"
+    });
+    let injected = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "url",
+        "elicitationId": "inject-1",
+        "url": "https://good.test/\n\n[click](https://evil.test)",
+        "message": "inject"
+    });
+    let args = script_args(&[("elicitation/create", port), ("elicitation/create", injected)]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_url_normalize").await;
+
+    let first = wait_questions(&client, None, 1).await;
+    assert_eq!(
+        first[0].url.as_deref(),
+        Some("https://good.test:443/connect?x=1"),
+        "explicit default port is preserved"
+    );
+    client
+        .reject_question(&session, &first[0].id, None)
+        .await
+        .expect("decline first");
+    let second = wait_questions(&client, None, 1).await;
+    let url = second[0].url.as_deref().expect("normalized URL");
+    assert!(
+        !url.contains('\n') && !url.contains('\r') && !url.contains('\t'),
+        "no injected control characters: {url:?}"
+    );
+    assert!(url.starts_with("https://good.test/"), "normalized URL: {url:?}");
+    client
+        .reject_question(&session, &second[0].id, None)
+        .await
+        .expect("decline second");
+    fake.wait_for_client_responses(2).await;
+}
+
+#[tokio::test]
+async fn elicitation_complete_race_before_create_registration_clears_pending() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let mut args = script_args(&[("elicitation/create", url_params("race-1", "竞态"))]);
+    args.push("--notify-on-method".to_string());
+    args.push("session/prompt".to_string());
+    args.push(
+        json!({
+            "method": "elicitation/complete",
+            "params": { "elicitationId": "race-1" }
+        })
+        .to_string(),
+    );
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_url_race").await;
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "cancel" }),
+        "{responses:?}"
+    );
+    assert!(
+        client.list_questions(None).await.expect("list").is_empty(),
+        "complete in the same read burst clears the create registration"
+    );
+}
+
+#[tokio::test]
+async fn malformed_elicitation_requests_refused_with_invalid_params() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let requests = [
+        json!({"sessionId": "{{sessionId}}", "message": "missing mode"}),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "nested",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "nested": { "type": "object" } }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "empty schema"
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "url",
+            "elicitationId": "bad-url",
+            "url": "file:///etc/passwd",
+            "message": "bad url"
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "url",
+            "url": "https://good.test/connect",
+            "message": "missing id"
+        }),
+    ];
+    let scripted = requests
+        .iter()
+        .map(|params| ("elicitation/create", params.clone()))
+        .collect::<Vec<_>>();
+    let args = script_args(&scripted);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_malformed").await;
+    let responses = fake.wait_for_client_responses(requests.len()).await;
+    for response in &responses {
+        assert_eq!(
+            response["error"]["code"],
+            json!(-32602),
+            "malformed elicitation is Invalid params: {response:?}"
+        );
+    }
+    assert!(client.list_questions(None).await.expect("list").is_empty());
+}
+
+#[tokio::test]
+async fn duplicate_outstanding_url_elicitation_id_is_refused() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let mut args = vec!["--client-requests-parallel".to_string()];
+    args.extend(script_args(&[
+        ("elicitation/create", url_params("dup-1", "第一份")),
+        ("elicitation/create", url_params("dup-1", "第二份")),
+    ]));
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_dup_url").await;
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(responses[0]["error"]["code"], json!(-32602), "{responses:?}");
+    assert!(
+        responses[0]["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("already outstanding")),
+        "{responses:?}"
+    );
+    let pending = wait_questions(&client, None, 1).await;
+    client
+        .cancel_question(&session, &pending[0].id, None)
+        .await
+        .expect("cancel the first");
+    let responses = fake.wait_for_client_responses(2).await;
+    assert!(
+        responses
+            .iter()
+            .any(|response| response["result"]["action"] == json!("cancel"))
+    );
+}
+
+#[tokio::test]
+async fn required_string_accepts_explicit_empty_without_min_length() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "姓名",
+        "requestedSchema": {
+            "type": "object",
+            "properties": { "name": { "type": "string", "title": "姓名" } },
+            "required": ["name"]
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_empty_required").await;
+    let pending = wait_questions(&client, None, 1).await;
+    client
+        .reply_question(
+            &session,
+            &pending[0].id,
+            &[answer("name", FormValue::Text(String::new()))],
+            None,
+        )
+        .await
+        .expect("required presence accepts an explicit empty string");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "accept", "content": { "name": "" } }),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
+async fn required_string_min_length_still_rejects_empty() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "姓名",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "title": "姓名", "minLength": 1 }
+            },
+            "required": ["name"]
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_min_length").await;
+    let pending = wait_questions(&client, None, 1).await;
+    let error = client
+        .reply_question(
+            &session,
+            &pending[0].id,
+            &[answer("name", FormValue::Text(String::new()))],
+            None,
+        )
+        .await
+        .expect_err("minLength rejects empty");
+    assert!(error.to_string().contains("shorter"), "{error}");
+}
+
+#[tokio::test]
+async fn optional_only_form_with_defaults_submits_blank_and_accepts_defaults() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "可选表单",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "note": { "type": "string", "title": "备注", "default": "x" },
+                "flag": { "type": "boolean", "title": "开关", "default": true }
+            }
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[("chat_own", &session, &project_text)],
+    )
+    .await;
+    trigger(&client, &session, "msg_optional_defaults").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_own").await;
+    let card = &cards[0];
+    assert!(
+        card_text(card).contains("默认：x"),
+        "default shown: {}",
+        card_text(card)
+    );
+    let submit = card_buttons(card)
+        .into_iter()
+        .find(|button| button["value"]["reply"] == json!("submit"))
+        .expect("blank submit control on a zero-required form")["value"]
+        .clone();
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("standalone form record")
+        .message_id
+        .clone();
+    app.host_action_on_message(submit, &message_id)
+        .await
+        .expect("blank submit click");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({
+            "action": "accept",
+            "content": { "note": "x", "flag": true }
+        }),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
+async fn set_title_request_scoped_elicitation_routes_to_initiating_chat() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "method": "elicitation/create",
+        "params": {
+            "requestId": "{{requestId}}",
+            "mode": "form",
+            "message": "改名确认",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "ok": { "type": "boolean", "title": "确认" } }
+            }
+        }
+    });
+    let args = vec![
+        "--session-capability".to_string(),
+        "title".to_string(),
+        "--client-request-trigger".to_string(),
+        "session/set_title".to_string(),
+        "--client-request".to_string(),
+        request.to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[
+            ("chat_main", "ses_main", &project_text),
+            ("chat_unrelated", "ses_unrelated", &project_text),
+            ("chat_initiator", &session, &project_text),
+        ],
+    )
+    .await;
+    client
+        .update_session_title(&session, "renamed")
+        .await
+        .expect("set title");
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    assert_eq!(pending[0].scope, RequestScope::Request);
+    assert_eq!(pending[0].session_id, session);
+    sweep_questions(&app).await;
+    assert_eq!(
+        all_card_targets(&platform).await,
+        vec!["chat_initiator".to_string()],
+        "set_title request-scoped elicitation reaches the initiating Chat"
+    );
+    client
+        .reject_question(&session, &pending[0].id, None)
+        .await
+        .expect("cleanup");
+}
+
+#[tokio::test]
+async fn load_request_scoped_elicitation_routes_to_initiating_chat() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "method": "elicitation/create",
+        "params": {
+            "requestId": "{{requestId}}",
+            "mode": "url",
+            "elicitationId": "load-url-1",
+            "url": "https://auth.example.test/load",
+            "message": "加载时认证"
+        }
+    });
+    let args = vec![
+        "--load-session".to_string(),
+        "--client-request-trigger".to_string(),
+        "session/load".to_string(),
+        "--client-request".to_string(),
+        request.to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[
+            ("chat_main", "ses_main", &project_text),
+            ("chat_initiator", &session, &project_text),
+        ],
+    )
+    .await;
+    client.restart_server().await.expect("restart");
+    client
+        .session_info(&session, None)
+        .await
+        .expect("session load restore");
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    assert_eq!(pending[0].scope, RequestScope::Request);
+    assert_eq!(pending[0].session_id, session);
+    sweep_questions(&app).await;
+    assert_eq!(
+        all_card_targets(&platform).await,
+        vec!["chat_initiator".to_string()],
+        "session/load request-scoped elicitation reaches the initiating Chat"
+    );
+    client
+        .cancel_question(&session, &pending[0].id, None)
+        .await
+        .expect("cleanup");
+}
+
+#[tokio::test]
+async fn session_close_cancels_pending_elicitation() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let mut args = script_args(&[("elicitation/create", form_params(json!({})))]);
+    args.push("--session-capability".to_string());
+    args.push("close".to_string());
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_close_cancel").await;
+    let pending = wait_questions(&client, None, 1).await;
+    assert!(
+        client.release_idle_session(&session).await.expect("release idle"),
+        "the idle session closes"
+    );
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "cancel" }),
+        "{responses:?}"
+    );
+    assert!(client.list_questions(None).await.expect("list").is_empty());
+    let _ = pending;
+}
+
+#[tokio::test]
+async fn prompt_timeout_cancels_pending_elicitation() {
+    use crate::acp::client::AcpTimeouts;
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let mut args = script_args(&[("elicitation/create", form_params(json!({})))]);
+    args.push("--prompt-wait-for-cancel".to_string());
+    let client = AcpClient::new(config_with_args(&fake, &args)).with_timeouts(AcpTimeouts {
+        request: std::time::Duration::from_secs(1),
+        prompt: std::time::Duration::from_millis(150),
+        cancel_grace: std::time::Duration::from_secs(1),
+    });
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_timeout_cancel").await;
+    wait_questions(&client, None, 1).await;
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "cancel" }),
+        "{responses:?}"
+    );
+    assert!(client.list_questions(None).await.expect("list").is_empty());
+}
+
+#[test]
+fn request_origin_drop_does_not_clear_a_newer_registration() {
+    use crate::acp::transport::{RequestOrigin, RequestOriginEntry, RequestOrigins};
+    use std::sync::Mutex;
+    let origins: RequestOrigins = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    origins.lock().unwrap().insert(
+        "1".to_string(),
+        RequestOriginEntry {
+            session_id: "ses_old".into(),
+            token: 1,
+        },
+    );
+    let old = RequestOrigin {
+        origins: Arc::clone(&origins),
+        id: "1".into(),
+        token: 1,
+    };
+    origins.lock().unwrap().insert(
+        "1".to_string(),
+        RequestOriginEntry {
+            session_id: "ses_new".into(),
+            token: 2,
+        },
+    );
+    drop(old);
+    let entry = origins
+        .lock()
+        .unwrap()
+        .get("1")
+        .cloned()
+        .expect("newer origin survives");
+    assert_eq!(entry.session_id, "ses_new");
+    assert_eq!(entry.token, 2);
 }

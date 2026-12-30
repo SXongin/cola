@@ -141,19 +141,34 @@ pub(crate) struct RequestArrival {
     pub(crate) origin_session: Option<String>,
 }
 
-/// Shared map of outgoing client-request id → initiating neutral Session id.
-pub(crate) type RequestOrigins = Arc<Mutex<HashMap<String, String>>>;
+/// One outgoing request's initiating-Session attribution, generation-tokened
+/// so an old generation's dropping request can never clear a newer request
+/// that reused the same numeric id.
+#[derive(Debug, Clone)]
+pub(crate) struct RequestOriginEntry {
+    pub(crate) session_id: String,
+    pub(crate) token: u64,
+}
+
+/// Shared map of outgoing client-request id → initiating neutral Session.
+pub(crate) type RequestOrigins = Arc<Mutex<HashMap<String, RequestOriginEntry>>>;
 
 /// Registration of one outgoing request id to its initiating neutral Session;
-/// dropped when the request handle is gone.
+/// dropped when the request handle is gone, only if this exact registration
+/// still owns the id.
 pub(crate) struct RequestOrigin {
-    origins: RequestOrigins,
-    id: String,
+    pub(crate) origins: RequestOrigins,
+    pub(crate) id: String,
+    pub(crate) token: u64,
 }
 
 impl Drop for RequestOrigin {
     fn drop(&mut self) {
-        if let Ok(mut origins) = self.origins.lock() {
+        if let Ok(mut origins) = self.origins.lock()
+            && origins
+                .get(&self.id)
+                .is_some_and(|entry| entry.token == self.token)
+        {
             origins.remove(&self.id);
         }
     }
@@ -182,6 +197,7 @@ struct ProcessShared {
     closed: AtomicBool,
     closed_notify: tokio::sync::Notify,
     next_id: AtomicU64,
+    next_origin_token: AtomicU64,
     outgoing: mpsc::Sender<OutgoingFrame>,
     /// Permission-request response tasks currently in flight, keyed by wire
     /// session id. A session control frame waits for the count to reach zero so
@@ -395,6 +411,7 @@ impl AcpProcess {
             closed: AtomicBool::new(false),
             closed_notify: tokio::sync::Notify::new(),
             next_id: AtomicU64::new(1),
+            next_origin_token: AtomicU64::new(1),
             outgoing,
             inbound_permissions: Mutex::new(HashMap::new()),
             inbound_permissions_notify: tokio::sync::Notify::new(),
@@ -453,6 +470,27 @@ impl AcpProcess {
         .await
     }
 
+    /// [`Self::start_request_with_origin`] ordered after in-flight permission
+    /// responses for one Session.
+    pub(crate) async fn start_request_after_permissions_with_origin(
+        &self,
+        method: &str,
+        params: Value,
+        permissions_session: &str,
+        origins: RequestOrigins,
+        session_id: &str,
+        timeout: Duration,
+    ) -> Result<AcpRequest> {
+        self.start_request_inner(
+            method,
+            params,
+            Some(permissions_session),
+            Some((origins, session_id.to_string())),
+            timeout,
+        )
+        .await
+    }
+
     /// Queue one JSON-RPC request after every in-flight permission response for
     /// `permissions_session` has been queued, so a session control frame cannot
     /// overtake its cancelled permission responses.
@@ -477,13 +515,15 @@ impl AcpProcess {
     ) -> Result<AcpRequest> {
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
         let request_origin = origin.map(|(origins, session_id)| {
+            let token = self.shared.next_origin_token.fetch_add(1, Ordering::SeqCst);
             origins
                 .lock()
                 .expect("acp request origins")
-                .insert(id.to_string(), session_id);
+                .insert(id.to_string(), RequestOriginEntry { session_id, token });
             RequestOrigin {
                 origins,
                 id: id.to_string(),
+                token,
             }
         });
         let (reply, response) = oneshot::channel();
@@ -636,8 +676,35 @@ impl AcpProcess {
         params: Value,
         timeout: Duration,
     ) -> Result<Value> {
+        self.request_with_timeout_origin(method, params, timeout, None)
+            .await
+    }
+
+    /// [`Self::request_with_timeout`] while attributing the request to its
+    /// initiating Session.
+    pub(crate) async fn request_with_timeout_with_origin(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        origins: RequestOrigins,
+        session_id: &str,
+    ) -> Result<Value> {
+        self.request_with_timeout_origin(method, params, timeout, Some((origins, session_id.to_string())))
+            .await
+    }
+
+    async fn request_with_timeout_origin(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        origin: Option<(RequestOrigins, String)>,
+    ) -> Result<Value> {
         let started = tokio::time::Instant::now();
-        let mut request = self.start_request(method, params, timeout).await?;
+        let mut request = self
+            .start_request_inner(method, params, None, origin, timeout)
+            .await?;
         let remaining = timeout.saturating_sub(started.elapsed());
         match request.wait_step(remaining).await {
             WaitStep::Finished(result) => result,
