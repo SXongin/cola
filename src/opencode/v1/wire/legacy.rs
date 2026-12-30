@@ -374,6 +374,7 @@ fn decode_tokens(tokens: &WireMessageTokens) -> TokenUsage {
         total: tokens.total,
         cache_read: tokens.cache.as_ref().map(|cache| cache.read).unwrap_or(0),
         cache_write: tokens.cache.as_ref().map(|cache| cache.write).unwrap_or(0),
+        ..Default::default()
     }
 }
 

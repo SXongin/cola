@@ -2034,14 +2034,10 @@ pub(super) fn render_turn_parts(
         acc.observe_message(message.id.as_str());
         // Capture the answering model + token usage for the card footer.
         capture_footer_model(acc, message);
-        // An in-flight step is its own assistant message and carries all-zero
-        // usage until it finishes. Capturing that zero would wipe the last
-        // completed step's figure and hide the footer's 📊 segment mid-turn.
+        // An in-flight step carries all-zero usage until it finishes; capturing
+        // zero would wipe the last completed step's figure and hide 📊 mid-turn.
         if let Some(tokens) = &message.tokens {
-            let used = tokens.context_used();
-            if used > 0 {
-                acc.set_context_tokens(used);
-            }
+            acc.observe_usage(tokens);
         }
         let message_pos = message_positions.get(message.id.as_str()).copied();
         // The part order keys this message's card entries sort by (issue #1022):

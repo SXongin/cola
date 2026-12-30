@@ -15,6 +15,7 @@ mod session;
 mod terminal;
 mod tool;
 mod transport;
+mod usage;
 
 pub(crate) use client::{AcpClient, AcpTimeouts, resolve_command};
 

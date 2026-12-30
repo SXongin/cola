@@ -697,6 +697,7 @@ async fn the_compactions_own_usage_rides_its_row_and_never_the_turn_footer() {
         total: 300_000,
         cache_read: 0,
         cache_write: 0,
+        ..Default::default()
     });
     let mut zero_usage = completed(CompactionReason::Auto, "更早的对话已被压缩。");
     zero_usage.usage = Some(TokenUsage::default());
@@ -707,6 +708,7 @@ async fn the_compactions_own_usage_rides_its_row_and_never_the_turn_footer() {
         total: 42_000,
         cache_read: 0,
         cache_write: 0,
+        ..Default::default()
     });
     let timeline = vec![
         user("msg_cola_anchor", 1_000, "第一条消息"),
@@ -1484,6 +1486,7 @@ async fn a_v1_summary_message_never_answers_the_turn_nor_feeds_the_footer() {
         total: 300_000,
         cache_read: 0,
         cache_write: 0,
+        ..Default::default()
     });
     let mut reply = assistant(3_000, "第一轮回答。");
     reply.tokens = Some(TokenUsage {
@@ -1492,6 +1495,7 @@ async fn a_v1_summary_message_never_answers_the_turn_nor_feeds_the_footer() {
         total: 42_000,
         cache_read: 0,
         cache_write: 0,
+        ..Default::default()
     });
     let timeline = vec![
         user("msg_cola_anchor", 1_000, "第一条消息"),

@@ -698,7 +698,7 @@ impl ThreadProjection {
                 continue;
             }
             if let Some(usage) = self.usage.get(&item.turn_id) {
-                messages[index].tokens = Some(*usage);
+                messages[index].tokens = Some(usage.clone());
             }
             messages[index].error = turn_ending_error(turn);
             if !turn.live {
@@ -3359,6 +3359,7 @@ impl TokenBreakdown {
             total: self.total_tokens,
             cache_read: self.cached_input_tokens,
             cache_write: self.cache_write_input_tokens,
+            ..Default::default()
         }
     }
 }
@@ -4897,7 +4898,7 @@ mod tests {
         let usage = transcript
             .messages
             .iter()
-            .find_map(|message| message.tokens)
+            .find_map(|message| message.tokens.clone())
             .expect("token usage rides the turn's newest assistant message");
         assert_eq!(usage.total, 12_345);
         assert_eq!(usage.cache_read, 8_000);

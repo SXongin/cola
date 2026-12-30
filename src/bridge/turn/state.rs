@@ -460,7 +460,7 @@ fn hash_slice_content(
             compaction.summary.hash(hasher);
             compaction.error.hash(hasher);
             // The row's title renders the compaction's own usage (ADR-0044).
-            match compaction.usage {
+            match &compaction.usage {
                 Some(usage) => {
                     usage.input.hash(hasher);
                     usage.output.hash(hasher);
@@ -731,9 +731,10 @@ pub struct CardSession {
     pub(super) card_message_id: Option<String>,
     /// The header signature of the last flush (ADR-0014).
     pub(super) last_header_sig: String,
-    /// The context segment's render inputs as of the last flush (ADR-0044), so a
-    /// step's usage change flushes even when no part and no header second changed.
-    pub(super) last_context_sig: (i64, Option<i64>),
+    /// The context/footer segment's render inputs as of the last flush
+    /// (ADR-0044), so a step's usage or cost change flushes even when no part
+    /// and no header second changed.
+    pub(super) last_context_sig: ContextSig,
     /// The Supplement split queue (ADR-0043), in arrival order. The flush that
     /// finalizes the live card writes one receipt per queued supplement and sends
     /// exactly ONE continuation, replied to the NEWEST queued supplement and
@@ -1132,6 +1133,29 @@ enum DiffScope {
     User(Option<MessageId>),
 }
 
+/// The footer inputs the render gate compares: `(used tokens, effective window,
+/// reported cost)`. A change on any of them owes a flush (ADR-0044).
+pub(super) type ContextSig = (i64, Option<i64>, Option<crate::backend::TokenCost>);
+
+/// Format a reported cost amount without float noise: up to six decimals with
+/// trailing zeros trimmed, and the full value when a sub-micro amount would
+/// otherwise round to zero.
+fn format_cost_amount(amount: f64) -> String {
+    if amount == 0.0 {
+        return "0".to_string();
+    }
+    let mut text = format!("{amount:.6}");
+    if text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+    if text == "0" { format!("{amount}") } else { text }
+}
+
 /// Accumulates streaming state for one session.
 #[derive(Default, Clone)]
 pub(super) struct StreamAccumulator {
@@ -1244,6 +1268,12 @@ pub(super) struct StreamAccumulator {
     context_window: Option<i64>,
     /// The (provider, model) pair [`Self::context_window`] was fetched for.
     context_window_key: Option<(String, String)>,
+    /// The context window the latest usage snapshot itself reported (`ACP`
+    /// `usage_update.size`); `None` for clients whose window is looked up from
+    /// the provider/model pair.
+    reported_context_window: Option<i64>,
+    /// The latest usage snapshot's optional cost (ACP `usage_update.cost`).
+    usage_cost: Option<crate::backend::TokenCost>,
     directory: Option<String>,
     project_name: Option<String>,
     /// Git branch: captured at turn start, refreshed at turn end (ADR-0019) and
@@ -2231,6 +2261,8 @@ impl StreamAccumulator {
         }
         if capabilities.usage == crate::backend::UsageMode::None {
             self.context_tokens = 0;
+            self.reported_context_window = None;
+            self.usage_cost = None;
         }
         // A lost question surface must drop the stored blocks too: leaving an
         // unanswered typed answer in place makes `awaits_typed_answer` freeze
@@ -2255,6 +2287,23 @@ impl StreamAccumulator {
         if self.capabilities().usage != crate::backend::UsageMode::None {
             self.context_tokens = tokens;
         }
+    }
+
+    /// Record one transcript message's usage snapshot for the footer: the
+    /// context tokens, a client-reported context window and the optional cost.
+    /// Existing clients carry neither of the last two, so their footer bytes
+    /// stay unchanged; an in-flight zero-token step does not wipe the last
+    /// completed step's context figure.
+    pub(super) fn observe_usage(&mut self, tokens: &crate::backend::TokenUsage) {
+        if self.capabilities().usage == crate::backend::UsageMode::None {
+            return;
+        }
+        let used = tokens.context_used();
+        if used > 0 {
+            self.set_context_tokens(used);
+        }
+        self.reported_context_window = tokens.context_window.filter(|window| *window > 0);
+        self.usage_cost = tokens.cost.clone();
     }
 
     /// The monotonic progress mark (#457).
@@ -3526,6 +3575,9 @@ impl StreamAccumulator {
     /// newer model's usage would silently lie; ADR-0044 says an unknown window
     /// renders the used tokens alone.
     fn current_context_window(&self) -> Option<i64> {
+        if let Some(window) = self.reported_context_window.filter(|window| *window > 0) {
+            return Some(window);
+        }
         let (Some(provider), Some(model)) = (&self.provider_id, &self.model_id) else {
             return None;
         };
@@ -3535,11 +3587,16 @@ impl StreamAccumulator {
         }
     }
 
-    /// The context segment's render inputs `(used tokens, effective window)` —
-    /// the signature the flush compares. [`Self::context_segment`] renders from
-    /// exactly this, so the two cannot drift.
-    pub(super) fn context_sig(&self) -> (i64, Option<i64>) {
-        (self.context_tokens, self.current_context_window())
+    /// The context segment's render inputs `(used tokens, effective window,
+    /// reported cost)` — the signature the flush compares.
+    /// [`Self::context_segment`] and [`Self::cost_segment`] render from exactly
+    /// this, so the three cannot drift.
+    pub(super) fn context_sig(&self) -> ContextSig {
+        (
+            self.context_tokens,
+            self.current_context_window(),
+            self.usage_cost.clone(),
+        )
     }
 
     /// The Turn Footer's context-usage segment (ADR-0044), derived from the
@@ -3552,7 +3609,7 @@ impl StreamAccumulator {
         if self.capabilities().usage == crate::backend::UsageMode::None {
             return None;
         }
-        let (used, window) = self.context_sig();
+        let (used, window, _) = self.context_sig();
         if used <= 0 {
             return None;
         }
@@ -3569,6 +3626,18 @@ impl StreamAccumulator {
             }
             None => Some(format!("📊 上下文 {}", used)),
         }
+    }
+
+    /// The Turn Footer's cost segment, rendered only when the latest usage
+    /// snapshot carried a cost and the client declares a usage surface. The
+    /// amount keeps its reported currency or unit — never a guessed symbol.
+    pub(super) fn cost_segment(&self) -> Option<String> {
+        if self.capabilities().usage == crate::backend::UsageMode::None {
+            return None;
+        }
+        self.usage_cost
+            .as_ref()
+            .map(|cost| format!("💰 {} {}", format_cost_amount(cost.amount), cost.currency))
     }
 
     /// Key for a push with no server part time (tests, synthetic content), and
@@ -5356,6 +5425,7 @@ impl StreamAccumulator {
         if let Some(segment) = self.context_segment() {
             footer_parts.push(segment);
         }
+        footer_parts.extend(self.cost_segment());
         if !footer_parts.is_empty() {
             builder = builder.with_footer(&footer_parts.join(" · "));
         }
@@ -6510,6 +6580,7 @@ mod tests {
                 total: 3,
                 cache_read: 4,
                 cache_write: 5,
+                ..Default::default()
             }),
             ..compaction("xyz")
         };
@@ -6597,6 +6668,82 @@ mod tests {
         fresh.context_window = Some(200_000);
         fresh.push_text("结果");
         assert!(!fresh.build_card().to_string().contains("📊"));
+    }
+
+    /// A reported cost renders with its reported currency or unit, next to
+    /// the context segment, only when the usage snapshot carried one.
+    #[test]
+    fn card_footer_shows_reported_cost_with_its_currency() {
+        let mut acc = StreamAccumulator::new("test");
+        acc.card_state = CardState::Done;
+        acc.directory = Some("/root/workspace/dev/cola".into());
+        acc.observe_usage(&crate::backend::TokenUsage {
+            total: 84_200,
+            context_window: Some(200_000),
+            cost: Some(crate::backend::TokenCost {
+                amount: 0.0123,
+                currency: "USD".into(),
+            }),
+            ..Default::default()
+        });
+        acc.push_text("结果");
+
+        let text = acc.build_card().to_string();
+        assert!(
+            text.contains("📊 上下文 84k/200k (42%)"),
+            "the reported window renders the ratio: {text}"
+        );
+        assert!(text.contains("💰 0.0123 USD"), "reported cost missing: {text}");
+    }
+
+    /// ADR-0106: a cost is part of the usage axis, and an absent cost leaves
+    /// the footer byte-identical to the pre-cost rendering.
+    #[test]
+    fn card_footer_omits_cost_when_absent_and_keeps_the_old_footer_bytes() {
+        let mut legacy = StreamAccumulator::new("test");
+        legacy.card_state = CardState::Done;
+        legacy.directory = Some("/root/workspace/dev/cola".into());
+        legacy.provider_id = Some("opencode-go".into());
+        legacy.model_id = Some("deepseek-v4-flash".into());
+        legacy.context_tokens = 84_200;
+        legacy.context_window = Some(200_000);
+        legacy.context_window_key = Some(("opencode-go".into(), "deepseek-v4-flash".into()));
+        legacy.push_text("结果");
+
+        let mut observed = legacy.clone();
+        observed.observe_usage(&crate::backend::TokenUsage {
+            total: 84_200,
+            context_window: Some(200_000),
+            cost: None,
+            ..Default::default()
+        });
+        let text = observed.build_card().to_string();
+        assert!(!text.contains("💰"), "no cost segment when absent: {text}");
+        assert_eq!(
+            observed.build_card(),
+            legacy.build_card(),
+            "an absent cost must not change the footer bytes"
+        );
+    }
+
+    /// A non-USD unit is rendered verbatim, never normalized to a guessed
+    /// currency symbol.
+    #[test]
+    fn card_footer_formats_non_usd_cost_with_its_reported_unit() {
+        let mut acc = StreamAccumulator::new("test");
+        acc.card_state = CardState::Done;
+        acc.usage_cost = Some(crate::backend::TokenCost {
+            amount: 12.5,
+            currency: "credits".into(),
+        });
+        acc.push_text("结果");
+
+        let text = acc.build_card().to_string();
+        assert!(text.contains("💰 12.5 credits"), "reported unit missing: {text}");
+        assert!(
+            !text.contains("USD") && !text.contains('$'),
+            "no guessed currency: {text}"
+        );
     }
 
     /// ADR-0044: a window memoized for ANOTHER model is never paired with the
@@ -10199,6 +10346,10 @@ mod tests {
             deletions: 1,
         });
         acc.set_context_tokens(84_200);
+        acc.usage_cost = Some(crate::backend::TokenCost {
+            amount: 0.5,
+            currency: "USD".into(),
+        });
         let question = |request_id: &str, session_id: &str, text: &str| {
             InteractionBlock::Question(PendingQuestion {
                 request_id: request_id.into(),
@@ -10281,6 +10432,8 @@ mod tests {
             "the change index is gone"
         );
         assert_eq!(acc.context_tokens, 0, "the usage figure is gone");
+        assert!(acc.reported_context_window.is_none());
+        assert!(acc.usage_cost.is_none(), "the cost segment is gone too");
         let text = acc.build_card().to_string();
         assert!(
             !text.contains("UNIQUE_QUESTION_TEXT") && !text.contains("UNIQUE_LOCATION_FORM"),

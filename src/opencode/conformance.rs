@@ -666,7 +666,7 @@ async fn transcript_reads_the_same_neutral_view_on_every_generation() {
             fixture.provider
         );
         assert_eq!(answer.model.as_ref().unwrap().model_id, fixture.model);
-        let tokens = answer.tokens.expect("the answer reports usage");
+        let tokens = answer.tokens.as_ref().expect("the answer reports usage");
         assert_eq!(tokens.total, fixture.total_tokens, "{generation}: neutral total");
         assert_eq!(
             tokens.context_used(),

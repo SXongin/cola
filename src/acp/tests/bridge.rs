@@ -164,6 +164,84 @@ async fn turn_card_streams_acp_text_and_reasoning_to_done() {
     );
 }
 
+#[tokio::test]
+async fn turn_card_footer_renders_acp_usage_window_and_cost() {
+    let args = vec![
+        "--prompt-update".to_string(),
+        update(json!({
+            "sessionUpdate": "usage_update",
+            "used": 84_200,
+            "size": 200_000,
+            "cost": { "amount": 0.0123, "currency": "USD" }
+        })),
+        "--prompt-update".to_string(),
+        update(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "带用量的回答" }
+        })),
+    ];
+    let fixture = acp_bridge_app(&args).await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "花了多少？".into(),
+            None,
+        ))
+        .await;
+
+    let card = final_card(&fixture.platform).await;
+    assert_eq!(card_header(&card), "✅ 完成");
+    let body = card_text(&card);
+    assert!(
+        body.contains("📊 上下文 84k/200k (42%)"),
+        "ACP usage_update used/size missing from footer: {body}"
+    );
+    assert!(
+        body.contains("💰 0.0123 USD"),
+        "ACP usage_update cost missing from footer: {body}"
+    );
+}
+
+#[tokio::test]
+async fn turn_card_footer_omits_cost_for_usage_only_acp_update() {
+    let args = vec![
+        "--prompt-update".to_string(),
+        update(json!({
+            "sessionUpdate": "usage_update",
+            "used": 10_000,
+            "size": 100_000
+        })),
+        "--prompt-update".to_string(),
+        update(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "没有费用" }
+        })),
+    ];
+    let fixture = acp_bridge_app(&args).await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "用量？".into(),
+            None,
+        ))
+        .await;
+
+    let body = card_text(&final_card(&fixture.platform).await);
+    assert!(
+        body.contains("📊 上下文 10k/100k (10%)"),
+        "usage-only update must still show context: {body}"
+    );
+    assert!(!body.contains("💰"), "absent cost must not render: {body}");
+}
+
 fn panel_ids(card: &serde_json::Value) -> Vec<String> {
     card_tags(card, ElementTag::Panel)
         .into_iter()

@@ -52,6 +52,7 @@ fn surface_transcript() -> crate::backend::SessionTranscript {
             total: 42_000,
             cache_read: 0,
             cache_write: 0,
+            ..Default::default()
         }),
         ..assistant(2_000, "答案。")
     };
