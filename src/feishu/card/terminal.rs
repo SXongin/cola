@@ -672,7 +672,18 @@ fn display_line(line: &str) -> String {
 /// original bytes. This is the char-level pass: the raw 8-bit C1 controls are
 /// not valid UTF-8 and are stripped on the bytes by [`decode_log_bytes`], which
 /// is where a log window is turned into text.
-pub(crate) fn strip_ansi_and_control(input: &str) -> String {
+fn strip_ansi_and_control(input: &str) -> String {
+    strip_controls(input, false)
+}
+
+/// The same stateful sanitizer for callers that must keep line breaks; the
+/// escape state machine still spans newlines so an OSC/DCS payload cannot leak
+/// after a line split.
+pub(crate) fn strip_ansi_and_control_keeping_newlines(input: &str) -> String {
+    strip_controls(input, true)
+}
+
+fn strip_controls(input: &str, keep_newlines: bool) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
@@ -685,6 +696,7 @@ pub(crate) fn strip_ansi_and_control(input: &str) -> String {
             '\u{9d}' => skip_string(&mut chars, true),
             '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => skip_string(&mut chars, false),
             '\t' => out.push('\t'),
+            '\n' if keep_newlines => out.push('\n'),
             c if c.is_control() => {}
             c => out.push(c),
         }

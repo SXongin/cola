@@ -81,7 +81,11 @@ pub(crate) struct TerminalCreate {
 }
 
 struct OutputState {
+    /// Complete UTF-8 bytes retained for output (at most `limit` bytes).
     bytes: Vec<u8>,
+    /// An incomplete trailing multi-byte UTF-8 character carried to the next
+    /// read chunk (at most three bytes).
+    pending: Vec<u8>,
     truncated: bool,
 }
 
@@ -106,15 +110,51 @@ impl TerminalEntry {
         if self.limit == 0 {
             state.truncated = true;
             state.bytes.clear();
+            state.pending.clear();
             return;
         }
-        state.bytes.extend_from_slice(chunk);
+        // Keep only complete UTF-8 characters and carry an incomplete
+        // multi-byte tail to the next read, so a byte limit never strands a
+        // lone continuation byte or emits U+FFFD for a split character.
+        let mut data = std::mem::take(&mut state.pending);
+        data.extend_from_slice(chunk);
+        let mut rest = &data[..];
+        while !rest.is_empty() {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    state.bytes.extend_from_slice(valid.as_bytes());
+                    break;
+                }
+                Err(error) => {
+                    let valid_len = error.valid_up_to();
+                    let invalid_len = error.error_len();
+                    if valid_len > 0 {
+                        state.bytes.extend_from_slice(&rest[..valid_len]);
+                    }
+                    rest = &rest[valid_len..];
+                    if rest.is_empty() {
+                        break;
+                    }
+                    match invalid_len {
+                        Some(invalid_len) => {
+                            state.bytes.extend_from_slice("\u{FFFD}".as_bytes());
+                            rest = &rest[invalid_len..];
+                        }
+                        None => {
+                            state.pending.extend_from_slice(rest);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         if state.bytes.len() > self.limit {
             state.truncated = true;
             // ACP truncates from the beginning of the output to stay within
             // the limit: retain the byte tail, starting at a character boundary.
             let mut start = state.bytes.len() - self.limit;
-            while start < state.bytes.len() && (state.bytes[start] & 0xC0) == 0x80 {
+            let text = std::str::from_utf8(&state.bytes).expect("terminal output buffer stays valid UTF-8");
+            while start < text.len() && !text.is_char_boundary(start) {
                 start += 1;
             }
             state.bytes.drain(..start);
@@ -123,9 +163,7 @@ impl TerminalEntry {
 
     fn output_snapshot(&self) -> (String, bool) {
         let state = self.output.lock().expect("acp terminal output");
-        let mut bytes = state.bytes.clone();
-        trim_incomplete_utf8_tail(&mut bytes);
-        (neutralize_output(&bytes), state.truncated)
+        (neutralize_output(&state.bytes), state.truncated)
     }
 
     fn exit_status(&self) -> Option<TerminalExit> {
@@ -271,6 +309,7 @@ impl HostTerminals {
             group_pid,
             output: Mutex::new(OutputState {
                 bytes: Vec::new(),
+                pending: Vec::new(),
                 truncated: false,
             }),
             limit,
@@ -340,15 +379,27 @@ impl HostTerminals {
     }
 
     pub(crate) async fn shutdown_all(&self) {
-        let entries: Vec<Arc<TerminalEntry>> = self
-            .entries
-            .lock()
-            .expect("acp terminals")
-            .drain()
-            .map(|(_, entry)| entry)
-            .collect();
-        for entry in entries {
+        // Cancellation-safe: entries stay in the map until their termination
+        // completes, so an aborted cleanup leaves the rest retryable.
+        loop {
+            let next = self
+                .entries
+                .lock()
+                .expect("acp terminals")
+                .iter()
+                .next()
+                .map(|(id, entry)| (id.clone(), Arc::clone(entry)));
+            let Some((id, entry)) = next else {
+                return;
+            };
             terminate_entry(&entry).await;
+            let mut entries = self.entries.lock().expect("acp terminals");
+            if entries
+                .get(&id)
+                .is_some_and(|current| Arc::ptr_eq(current, &entry))
+            {
+                entries.remove(&id);
+            }
         }
     }
 }
@@ -420,44 +471,10 @@ async fn reap_terminal(entry: Arc<TerminalEntry>) {
     }
 }
 
-/// Neutralize terminal control sequences while keeping line breaks; the shared
-/// log sanitizer is line-oriented so each line is stripped separately.
+/// Neutralize terminal control sequences over the full output while keeping
+/// line breaks, so an escape payload cannot leak after a newline.
 fn neutralize_output(bytes: &[u8]) -> String {
-    let decoded = crate::feishu::card::terminal::decode_log_bytes(bytes);
-    let mut out = String::with_capacity(decoded.len());
-    for (index, line) in decoded.split('\n').enumerate() {
-        if index > 0 {
-            out.push('\n');
-        }
-        out.push_str(&crate::feishu::card::terminal::strip_ansi_and_control(line));
-    }
-    out
-}
-
-/// Drop a trailing partial multi-byte UTF-8 character from a snapshot window.
-fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
-    if bytes.is_empty() {
-        return;
-    }
-    let start = bytes.len().saturating_sub(3);
-    let mut cut = None;
-    for index in (start..bytes.len()).rev() {
-        let byte = bytes[index];
-        if byte & 0xC0 != 0x80 {
-            let expected = match byte {
-                0x00..=0x7f => 1,
-                0xC2..=0xDF => 2,
-                0xE0..=0xEF => 3,
-                0xF0..=0xF4 => 4,
-                _ => 1,
-            };
-            if index + expected > bytes.len() {
-                cut = Some(index);
-            }
-            break;
-        }
-    }
-    if let Some(index) = cut {
-        bytes.truncate(index);
-    }
+    crate::feishu::card::terminal::strip_ansi_and_control_keeping_newlines(
+        &crate::feishu::card::terminal::decode_log_bytes(bytes),
+    )
 }
