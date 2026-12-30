@@ -9,6 +9,7 @@ mod host;
 mod listed;
 mod paths;
 mod plan;
+mod request;
 mod safe_fs;
 mod session;
 mod terminal;

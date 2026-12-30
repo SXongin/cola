@@ -43,6 +43,9 @@ use crate::error::{BridgeError, Result as BridgeResult};
 use super::error::{ACP_PROTOCOL_VERSION, AcpError, Result};
 use super::host::{AcpHost, connection_nonce};
 use super::listed::{SESSION_LIST_PAGE_CAP, WireListedSession, WireListedSessions};
+use super::request::{
+    RpcFailure, finish_cancellation_window_result, request_classified, request_classified_after_permissions,
+};
 use super::session::{
     AcpSessionStore, CancelState, ListedAcpSession, PromptTimeoutOutcome, abandoned_session_error,
 };
@@ -627,23 +630,29 @@ impl AcpClient {
             }
             (Arc::clone(&attached.process), Arc::clone(&attached.host))
         };
-        host.cancel_session_permissions(session_id).await?;
-        if snapshot.active_turn.is_none() {
-            return Ok(());
+        host.begin_cancellation_window(session_id);
+        let outcome: BridgeResult<()> = async {
+            host.cancel_session_permissions(session_id).await?;
+            if snapshot.active_turn.is_none() {
+                return Ok(());
+            }
+            process
+                .notify_after_permissions(
+                    "session/cancel",
+                    json!({ "sessionId": &snapshot.wire_id }),
+                    &snapshot.wire_id,
+                    self.timeouts.request,
+                )
+                .await
+                .map_err(Self::client_error)?;
+            if let Some(turn_id) = snapshot.active_turn {
+                self.sessions
+                    .mark_turn_cancelled(session_id, snapshot.generation, turn_id);
+            }
+            Ok(())
         }
-        process
-            .notify(
-                "session/cancel",
-                json!({ "sessionId": &snapshot.wire_id }),
-                self.timeouts.request,
-            )
-            .await
-            .map_err(Self::client_error)?;
-        if let Some(turn_id) = snapshot.active_turn {
-            self.sessions
-                .mark_turn_cancelled(session_id, snapshot.generation, turn_id);
-        }
-        Ok(())
+        .await;
+        finish_cancellation_window_result(&host, session_id, outcome).await
     }
 
     /// Ensure the shared agent process is attached and alive, spawning a fresh
@@ -712,46 +721,41 @@ async fn close_idle_session_owned(
             wire_session_id,
         )
     };
-    host.cancel_session_permissions(&session_id).await?;
-    match request_classified(
-        &process,
-        "session/close",
-        json!({ "sessionId": wire_session_id }),
-        timeouts.request,
-    )
-    .await
-    {
-        Ok(_) => {}
-        Err(RpcFailure::NotSent(error)) => return Err(AcpClient::client_error(error)),
-        Err(RpcFailure::Ambiguous(AcpError::Rpc {
-            code: Some(-32002), ..
-        })) => {}
-        Err(RpcFailure::Ambiguous(error)) => {
-            if let Err(cancel_error) = host.cancel_session_permissions(&session_id).await {
-                tracing::warn!(
-                    session = %session_id,
-                    "ACP permission cancel during ambiguous close failed: {cancel_error}"
-                );
+    host.begin_cancellation_window(&session_id);
+    let outcome: BridgeResult<()> = async {
+        host.cancel_session_permissions(&session_id).await?;
+        match request_classified_after_permissions(
+            &process,
+            "session/close",
+            json!({ "sessionId": &wire_session_id }),
+            &wire_session_id,
+            timeouts.request,
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(RpcFailure::NotSent(error)) => return Err(AcpClient::client_error(error)),
+            Err(RpcFailure::Ambiguous(AcpError::Rpc {
+                code: Some(-32002), ..
+            })) => {}
+            Err(RpcFailure::Ambiguous(error)) => {
+                let detail = format!("session/close outcome is unknown: {error}");
+                let persisted = sessions.mark_lost(&session_id, &detail);
+                let bridge = AcpClient::client_error(error);
+                let note = match persisted {
+                    Ok(()) => "the session was marked lost because the close outcome is unknown".to_string(),
+                    Err(persist) => format!(
+                        "the session was marked lost in memory because the close outcome is unknown, \
+                         but persisting the lost marker failed: {persist}"
+                    ),
+                };
+                return Err(with_note(bridge, &note));
             }
-            let detail = format!("session/close outcome is unknown: {error}");
-            let persisted = sessions.mark_lost(&session_id, &detail);
-            let bridge = AcpClient::client_error(error);
-            let note = match persisted {
-                Ok(()) => "the session was marked lost because the close outcome is unknown".to_string(),
-                Err(persist) => format!(
-                    "the session was marked lost in memory because the close outcome is unknown, \
-                     but persisting the lost marker failed: {persist}"
-                ),
-            };
-            return Err(with_note(bridge, &note));
         }
+        Ok(())
     }
-    if let Err(cancel_error) = host.cancel_session_permissions(&session_id).await {
-        tracing::warn!(
-            session = %session_id,
-            "ACP permission cancel after close failed: {cancel_error}"
-        );
-    }
+    .await;
+    finish_cancellation_window_result(&host, &session_id, outcome).await?;
     sessions.mark_detached(&session_id, generation);
     Ok(true)
 }
@@ -1275,6 +1279,9 @@ impl PromptWaiter {
             ..
         } = self;
         let timeout_error = pending.timeout_error(timeouts.prompt);
+        if let Some(host) = &host {
+            host.begin_cancellation_window(&session);
+        }
         let permissions_cancelled = match &host {
             Some(host) => match host.cancel_session_permissions(&session).await {
                 Ok(_) => true,
@@ -1299,9 +1306,10 @@ impl PromptWaiter {
             if outcome == PromptTimeoutOutcome::MarkedTimeout
                 && permissions_cancelled
                 && let Err(error) = process
-                    .notify(
+                    .notify_after_permissions(
                         "session/cancel",
                         json!({ "sessionId": &wire_session_id }),
+                        &wire_session_id,
                         timeouts.request,
                     )
                     .await
@@ -1313,6 +1321,14 @@ impl PromptWaiter {
             }
             outcome
         };
+        if let Some(host) = &host
+            && let Err(error) = host.finish_cancellation_window(&session).await
+        {
+            tracing::warn!(
+                session = %session,
+                "ACP timed-out prompt permission finish failed: {error}"
+            );
+        }
         if outcome == PromptTimeoutOutcome::NotActive {
             drop(pending);
             return;
@@ -1367,36 +1383,6 @@ fn with_note(error: BridgeError, note: &str) -> BridgeError {
             detail: format!("{detail}; {note}"),
         },
         other => other,
-    }
-}
-
-enum RpcFailure {
-    /// The request was refused before it entered the outgoing queue.
-    NotSent(AcpError),
-    /// The request may have reached the agent before the error or timeout.
-    Ambiguous(AcpError),
-}
-
-async fn request_classified(
-    process: &AcpProcess,
-    method: &str,
-    params: Value,
-    timeout: Duration,
-) -> std::result::Result<Value, RpcFailure> {
-    let started = tokio::time::Instant::now();
-    let mut request = match process.start_request(method, params, timeout).await {
-        Ok(request) => request,
-        Err(error) => return Err(RpcFailure::NotSent(error)),
-    };
-    let remaining = timeout.saturating_sub(started.elapsed());
-    match request.wait_step(remaining).await {
-        WaitStep::Finished(Ok(value)) => Ok(value),
-        WaitStep::Finished(Err(error)) => Err(RpcFailure::Ambiguous(error)),
-        WaitStep::TimedOut => {
-            let error = request.timeout_error(timeout);
-            drop(request);
-            Err(RpcFailure::Ambiguous(error))
-        }
     }
 }
 

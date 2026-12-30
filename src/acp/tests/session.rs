@@ -1381,9 +1381,10 @@ async fn stalled_agent_queue_admission_and_stop_notify_are_bounded() {
     let mut fill_count = 0usize;
     let fill_error = loop {
         match process
-            .notify(
+            .notify_after_permissions(
                 "notifications/fill",
                 json!({ "pad": pad }),
+                &session_id,
                 Duration::from_millis(20),
             )
             .await

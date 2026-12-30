@@ -62,6 +62,7 @@ fn main() {
     let mut stall_after_method: Option<String> = None;
     let mut client_requests: Vec<String> = Vec::new();
     let mut client_request_trigger = "session/prompt".to_string();
+    let mut client_request_force_on: Option<String> = None;
     let mut client_request_next: Option<usize> = None;
     let mut client_request_session = String::new();
     let mut client_request_pending: HashMap<String, usize> = HashMap::new();
@@ -208,6 +209,9 @@ fn main() {
                     client_request_trigger = trigger;
                 }
             }
+            "--client-request-force-on" => {
+                client_request_force_on = arguments.next();
+            }
             "--client-request-delay-ms" => {
                 client_request_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
             }
@@ -314,6 +318,8 @@ fn main() {
                                 }
                             }
                         }
+                    } else if client_request_force_on.is_some() {
+                        client_request_next = None;
                     } else {
                         let next = index + 1;
                         if next < client_requests.len() {
@@ -407,6 +413,26 @@ fn main() {
         let Some(id) = id_token(line) else {
             continue;
         };
+        if client_request_force_on.as_deref() == Some(method.as_str())
+            && (client_request_counter as usize) < client_requests.len()
+        {
+            let index = client_request_counter as usize;
+            let session_id =
+                string_field(line, "sessionId").unwrap_or_else(|| client_request_session.clone());
+            if !send_client_request(
+                &mut stdout,
+                trace.as_deref(),
+                &client_requests,
+                index,
+                &session_id,
+                None,
+                client_request_terminal_id.as_deref(),
+                &mut client_request_counter,
+                &mut client_request_pending,
+            ) {
+                return;
+            }
+        }
         if method == client_request_trigger
             && !client_requests.is_empty()
             && client_request_next.is_none()
