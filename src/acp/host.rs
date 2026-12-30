@@ -329,11 +329,8 @@ impl AcpHost {
     }
 
     fn abort_cancellation_window(&self, session_id: &str) {
-        self.confirmations
-            .lock()
-            .expect("acp host confirmations")
-            .cancelling
-            .remove(session_id);
+        let mut state = self.confirmations.lock().expect("acp host confirmations");
+        self.seal_cancellation_window(&mut state, session_id);
     }
 
     /// Open a cancellation window for `session_id`: any permission arriving
@@ -354,6 +351,21 @@ impl AcpHost {
             true
         } else {
             false
+        }
+    }
+
+    /// Close an open cancellation window and advance the Session's cancel
+    /// epoch, so a request that captured the old clock while the window was
+    /// open is still rejected after the window closes while a fresh request
+    /// starts at the new clock value and registers normally.
+    fn seal_cancellation_window(&self, state: &mut Confirmations, session_id: &str) {
+        if state.cancelling.remove(session_id).is_none() {
+            return;
+        }
+        let epoch = self.cancel_clock.fetch_add(1, Ordering::SeqCst) + 1;
+        state.cancel_epochs.insert(session_id.to_string(), epoch);
+        if let Some((wire_id, _)) = self.sessions.identity(session_id) {
+            state.wire_cancel_epochs.insert(wire_id, epoch);
         }
     }
 
@@ -392,13 +404,18 @@ impl AcpHost {
         loop {
             let tracked = {
                 let mut state = self.confirmations.lock().expect("acp host confirmations");
-                match state.cancelling.get_mut(session_id) {
-                    None => None,
-                    Some(entry) if entry.deliveries.is_empty() => {
-                        state.cancelling.remove(session_id);
-                        None
-                    }
-                    Some(entry) => Some(std::mem::take(&mut entry.deliveries)),
+                let empty = state
+                    .cancelling
+                    .get(session_id)
+                    .is_some_and(|entry| entry.deliveries.is_empty());
+                if empty {
+                    self.seal_cancellation_window(&mut state, session_id);
+                    None
+                } else {
+                    state
+                        .cancelling
+                        .get_mut(session_id)
+                        .map(|entry| std::mem::take(&mut entry.deliveries))
                 }
             };
             let Some(tracked) = tracked else {
@@ -590,9 +607,14 @@ impl AcpHost {
                 RpcError::invalid_params("`toolCall` must carry a non-empty string `toolCallId`")
             })?;
         self.refresh_permission_terminals(session_id, &mut call);
+        let context = PermissionToolContext::from_tool_call(&call);
+        if context.targets().is_empty() {
+            return Err(RpcError::invalid_params(
+                "`toolCall` has no usable context (title, locations, detail or content) and no recorded tool call is available",
+            ));
+        }
         let sequence = self.next_confirmation.fetch_add(1, Ordering::SeqCst) + 1;
         let request_id = format!("acp-permission-{}-{}-{sequence}", self.nonce, self.generation);
-        let context = PermissionToolContext::from_tool_call(&call);
         Ok(PermissionRequest {
             request_id,
             session_id: Some(session_id.to_string()),
