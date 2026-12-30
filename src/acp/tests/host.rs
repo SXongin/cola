@@ -614,34 +614,6 @@ async fn git_worktree_pointer_file_write_confirms_inside_root() {
     );
 }
 
-#[tokio::test]
-async fn agent_permission_request_stays_unwired_and_independent_of_host_confirmations() {
-    let fake = FakeAcpAgent::new();
-    let project = fake.dir().join("project");
-    std::fs::create_dir_all(&project).expect("project dir");
-    let args = script_args(&[(
-        "session/request_permission",
-        session_params(json!({
-            "toolCall": { "toolCallId": "call_1", "title": "do something" },
-            "options": [],
-        })),
-    )]);
-    let client = AcpClient::new(config_with_args(&fake, &args));
-    let session = create_session(&client, &project.to_string_lossy()).await;
-    trigger(&client, &session, "msg_trigger_agent_perm").await;
-    let responses = fake.wait_for_client_responses(1).await;
-    assert_eq!(responses[0]["error"]["code"], json!(-32601), "{responses:?}");
-    assert!(client.list_permissions(None).await.expect("list").is_empty());
-    assert_eq!(
-        fake.agent_requests()
-            .into_iter()
-            .filter(|(method, _)| method == "session/request_permission")
-            .count(),
-        1,
-        "the agent-initiated path stays distinct"
-    );
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn terminal_create_spawns_without_shell_and_returns_output() {

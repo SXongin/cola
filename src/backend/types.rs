@@ -1107,6 +1107,68 @@ pub struct PermissionOption {
     pub kind: PermissionOptionKind,
 }
 
+/// The neutral tool-call context an agent-driven permission request carries
+/// (ACP `session/request_permission`'s `toolCall`): the same `ToolKind`,
+/// `ToolDetail`, title and locations the Tool Panel renders. Cola's host
+/// confirmations and existing adapters leave the context empty and keep the
+/// action-name table (ADR-0105, ADR-0147).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PermissionToolContext {
+    pub kind: crate::backend::ToolKind,
+    pub detail: crate::backend::ToolDetail,
+    pub title: Option<String>,
+    pub locations: Vec<crate::backend::ToolLocation>,
+}
+
+impl PermissionToolContext {
+    /// Decode a permission request's tool call through the one neutral tool
+    /// decoder, so the permission card and Tool Panel classify it identically.
+    pub fn from_tool_call(call: &crate::backend::ToolCall) -> Self {
+        Self {
+            kind: call.kind,
+            detail: call.detail.clone(),
+            title: call.title.clone(),
+            locations: call.locations.clone(),
+        }
+    }
+
+    /// The context's target strings for the Permission card's display budget
+    /// and companion lane: the title, locations and the detail's own subject.
+    pub fn targets(&self) -> Vec<String> {
+        let mut targets = Vec::new();
+        let mut push = |value: &str| {
+            let value = value.trim();
+            if !value.is_empty() && !targets.iter().any(|existing| existing == value) {
+                targets.push(value.to_string());
+            }
+        };
+        if let Some(title) = &self.title {
+            push(title);
+        }
+        for location in &self.locations {
+            let text = match location.line {
+                Some(line) => format!("{}:{line}", location.path),
+                None => location.path.clone(),
+            };
+            push(&text);
+        }
+        match &self.detail {
+            crate::backend::ToolDetail::Command { command, .. } => push(command),
+            crate::backend::ToolDetail::Read { path: Some(path), .. } => push(path),
+            crate::backend::ToolDetail::FileEdits(edits) => {
+                for edit in edits {
+                    push(&edit.path);
+                }
+            }
+            crate::backend::ToolDetail::Search {
+                query: Some(query), ..
+            } => push(query),
+            _ => {}
+        }
+        targets
+    }
+}
+
 /// The fixed once/always/reject projection an existing adapter (OpenCode V1/V2
 /// and Codex) maps its decisions onto, and a legacy serialized request without
 /// an `options` field deserializes to. The option ids stay the legacy reply
@@ -1215,6 +1277,11 @@ pub struct PermissionRequest {
     /// [`PermissionDecision::Ordinary`]: every existing backend keeps the
     /// ordinary once/always/reject ask.
     pub decision: PermissionDecision,
+    /// The neutral tool-call context for an agent permission request; `None`
+    /// for existing action-name requests and cola host confirmations. Not
+    /// serialized: the context is rebuilt from the live pending request.
+    #[serde(skip)]
+    pub tool: Option<PermissionToolContext>,
 }
 
 /// The pre-options serialized shape: `always_supported` still deserializes a
@@ -1263,6 +1330,7 @@ impl<'de> Deserialize<'de> for PermissionRequest {
             always: legacy.always,
             options,
             decision: legacy.decision,
+            tool: None,
         })
     }
 }
@@ -1629,6 +1697,7 @@ mod tests {
             always: Vec::new(),
             options,
             decision: PermissionDecision::Ordinary,
+            tool: None,
         };
         assert!(
             request(default_permission_options(true)).always_supported(),
@@ -1735,6 +1804,7 @@ mod tests {
             always: Vec::new(),
             options,
             decision: PermissionDecision::Ordinary,
+            tool: None,
         };
         assert_eq!(request.reject_option_id(), Some("no"));
         let allow_only = vec![
@@ -1817,6 +1887,7 @@ mod tests {
             always: Vec::new(),
             options: default_permission_options(true),
             decision: Default::default(),
+            tool: None,
         };
         assert_eq!(PERMISSION_TARGET_MAX_CHARS, 3000);
         assert!(

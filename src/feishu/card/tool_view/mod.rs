@@ -637,6 +637,60 @@ pub(crate) fn permission_view(action: &str) -> PermissionView {
         .unwrap_or(GENERIC_PERMISSION)
 }
 
+/// The permission surface's view of a neutral tool call (`ToolKind` +
+/// `ToolDetail`), classified by the same identity the Tool Panel renders.
+/// ACP's agent permission requests carry this instead of a vendor action name.
+pub(crate) fn permission_view_for_tool(kind: ToolKind, detail: &ToolDetail) -> PermissionView {
+    match (kind, detail) {
+        (ToolKind::Execute, ToolDetail::Command { .. }) => {
+            view(Some(ToolFamily::Command), "⚡", "执行 Shell 命令", false)
+        }
+        (ToolKind::Execute, ToolDetail::Program { .. }) => {
+            view(Some(ToolFamily::Program), "📜", "执行脚本", false)
+        }
+        (ToolKind::Edit | ToolKind::Delete | ToolKind::Move, ToolDetail::FileEdits(edits)) => {
+            if matches!(kind, ToolKind::Delete) {
+                view(Some(ToolFamily::FileEdits), "🗑️", "删除文件", true)
+            } else if matches!(kind, ToolKind::Move) {
+                view(Some(ToolFamily::FileEdits), "📦", "移动文件", true)
+            } else if !edits.is_empty()
+                && edits
+                    .iter()
+                    .all(|edit| edit.action == crate::backend::FileAction::Add)
+            {
+                view(Some(ToolFamily::FileEdits), "✏️", "修改文件", true)
+            } else {
+                view(Some(ToolFamily::FileEdits), "✏️", "编辑文件", true)
+            }
+        }
+        (ToolKind::Read, ToolDetail::Read { image: true, .. }) => {
+            view(Some(ToolFamily::ImageRead), "🖼️", "查看图片", false)
+        }
+        (ToolKind::Read, _) => view(Some(ToolFamily::Read), "📖", "读取文件", false),
+        (ToolKind::Search, ToolDetail::Search { scope, .. }) => match scope {
+            crate::backend::SearchScope::FileName => view(Some(ToolFamily::Search), "🔍", "查找文件", false),
+            crate::backend::SearchScope::Content => view(Some(ToolFamily::Search), "🔎", "搜索内容", false),
+            crate::backend::SearchScope::Web => view(Some(ToolFamily::Search), "🌐", "网络搜索", false),
+        },
+        (ToolKind::Search, _) => view(Some(ToolFamily::Search), "🔎", "搜索内容", false),
+        (ToolKind::Fetch, _) => view(Some(ToolFamily::Fetch), "🌐", "访问网页", false),
+        (_, ToolDetail::Plan) => view(Some(ToolFamily::Plan), "📋", "更新计划", false),
+        (_, ToolDetail::Skill) => view(Some(ToolFamily::Skill), "🧩", "调用技能", false),
+        (_, ToolDetail::Ask) => view(Some(ToolFamily::Ask), "❓", "向你提问", false),
+        (
+            _,
+            ToolDetail::Delegation {
+                effect: crate::backend::DelegationEffect::Launch,
+                ..
+            },
+        ) => view(Some(ToolFamily::Launch), "🤖", "调用子代理", false),
+        (ToolKind::Edit, _) => view(Some(ToolFamily::FileEdits), "✏️", "编辑文件", false),
+        (ToolKind::Delete, _) => view(Some(ToolFamily::FileEdits), "🗑️", "删除文件", false),
+        (ToolKind::Move, _) => view(Some(ToolFamily::FileEdits), "📦", "移动文件", false),
+        _ => GENERIC_PERMISSION,
+    }
+}
+
 /// The note a Codex search's raw-JSON fallback appends under a body its budget
 /// CLIPPED ([`SEARCH_TRUNCATION_NOTE`]): the body clips bare, so without this
 /// line a cut payload would look complete.

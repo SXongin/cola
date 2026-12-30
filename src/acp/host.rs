@@ -1,6 +1,7 @@
-//! ACP host callbacks (ADR-0147 decision 4, ticket #1592): fs and terminal
-//! methods, Root Set enforcement, and cola-initiated confirmation requests
-//! routed through the neutral Permission model.
+//! ACP host callbacks (ADR-0147 decision 4, tickets #1592, #1594): fs and
+//! terminal methods, Root Set enforcement, cola-initiated confirmations and
+//! agent-driven `session/request_permission`, all routed through the neutral
+//! Permission model.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -10,7 +11,10 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::backend::types::{PermissionDecision, PermissionRequest, default_permission_options};
+use crate::backend::types::{
+    PermissionDecision, PermissionOption, PermissionOptionKind, PermissionRequest, PermissionToolContext,
+    default_permission_options,
+};
 use crate::error::BridgeError;
 
 use super::paths::RootSet;
@@ -18,14 +22,27 @@ use super::session::AcpSessionStore;
 use super::terminal::{HostTerminals, TerminalCreate};
 use super::transport::RpcError;
 
-struct PendingConfirmation {
+/// What an agent-driven permission request's JSON-RPC handler receives back.
+enum AgentPermissionAnswer {
+    Selected(String),
+    Cancelled,
+}
+
+enum PermissionResponder {
+    /// A cola-initiated Root Set or high-risk confirmation.
+    Host(oneshot::Sender<bool>),
+    /// An agent's `session/request_permission`, waiting for its JSON-RPC result.
+    Agent(oneshot::Sender<AgentPermissionAnswer>),
+}
+
+struct PendingPermission {
     request: PermissionRequest,
-    reply: oneshot::Sender<bool>,
+    responder: PermissionResponder,
 }
 
 #[derive(Default)]
 struct Confirmations {
-    pending: BTreeMap<String, PendingConfirmation>,
+    pending: BTreeMap<String, PendingPermission>,
     closed: bool,
 }
 
@@ -51,9 +68,7 @@ impl AcpHost {
     }
 
     /// Answer one agent-initiated request. Only the capabilities advertised in
-    /// `client_capabilities()` are dispatched; every other method (including
-    /// `session/request_permission`, which #1594 owns separately) stays
-    /// unsupported.
+    /// `client_capabilities()` are dispatched.
     pub(crate) async fn handle_request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if self.confirmations.lock().expect("acp host confirmations").closed {
             return Err(RpcError::failed("ACP host is shutting down"));
@@ -66,6 +81,7 @@ impl AcpHost {
             "terminal/wait_for_exit" => self.terminal_wait_for_exit(&params).await,
             "terminal/kill" => self.terminal_kill(&params).await,
             "terminal/release" => self.terminal_release(&params).await,
+            "session/request_permission" => self.request_permission(&params).await,
             other => Err(RpcError::method_not_found(other)),
         }
     }
@@ -94,6 +110,9 @@ impl AcpHost {
             .collect()
     }
 
+    /// Answer one pending permission with an offered option id. A host
+    /// confirmation maps the option to allow/deny; an agent permission replies
+    /// the exact id through ACP's selected outcome.
     pub(crate) fn reply_permission(
         &self,
         session_id: &str,
@@ -101,39 +120,95 @@ impl AcpHost {
         reply: &str,
     ) -> Result<(), BridgeError> {
         let mut confirmations = self.confirmations.lock().expect("acp host confirmations");
+        if confirmations.closed {
+            return Err(unanswerable_permission(request_id));
+        }
         let Some(pending) = confirmations.pending.get(request_id) else {
-            return Err(BridgeError::NotFound(format!(
-                "ACP host confirmation `{request_id}` is not pending"
-            )));
+            return Err(not_pending(request_id));
         };
         if let Some(expected) = pending.request.session_id.as_deref()
             && expected != session_id
         {
             return Err(BridgeError::NotFound(format!(
-                "ACP host confirmation `{request_id}` does not belong to session `{session_id}`"
+                "ACP permission request `{request_id}` does not belong to session `{session_id}`"
             )));
         }
-        let allow = pending
+        let option = pending
             .request
             .options
             .iter()
             .find(|option| option.option_id == reply)
-            .map(|option| option.kind.is_allow())
+            .cloned()
             .ok_or_else(|| BridgeError::Client {
                 client: "acp",
-                detail: format!("unknown permission reply `{reply}` for ACP host confirmation"),
+                detail: format!("unknown permission reply `{reply}` for ACP permission request"),
             })?;
         let Some(pending) = confirmations.pending.remove(request_id) else {
-            return Err(BridgeError::NotFound(format!(
-                "ACP host confirmation `{request_id}` is not pending"
-            )));
+            return Err(not_pending(request_id));
         };
         drop(confirmations);
-        pending.reply.send(allow).map_err(|_| {
-            BridgeError::NotFound(format!(
-                "ACP host confirmation `{request_id}` is no longer waiting for an answer"
-            ))
-        })
+        match pending.responder {
+            PermissionResponder::Host(answer) => answer.send(option.kind.is_allow()).map_err(|_| {
+                BridgeError::NotFound(format!(
+                    "ACP permission request `{request_id}` is no longer waiting for an answer"
+                ))
+            }),
+            PermissionResponder::Agent(answer) => answer
+                .send(AgentPermissionAnswer::Selected(option.option_id))
+                .map_err(|_| {
+                    BridgeError::NotFound(format!(
+                        "ACP permission request `{request_id}` is no longer waiting for an answer"
+                    ))
+                }),
+        }
+    }
+
+    /// Cancel one pending permission without selecting an option id. ACP's
+    /// agent permission responds with the protocol's cancelled outcome.
+    pub(crate) fn cancel_permission(&self, session_id: &str, request_id: &str) -> Result<(), BridgeError> {
+        let mut confirmations = self.confirmations.lock().expect("acp host confirmations");
+        if confirmations.closed {
+            return Err(unanswerable_permission(request_id));
+        }
+        let Some(pending) = confirmations.pending.get(request_id) else {
+            return Err(not_pending(request_id));
+        };
+        if let Some(expected) = pending.request.session_id.as_deref()
+            && expected != session_id
+        {
+            return Err(BridgeError::NotFound(format!(
+                "ACP permission request `{request_id}` does not belong to session `{session_id}`"
+            )));
+        }
+        let Some(pending) = confirmations.pending.remove(request_id) else {
+            return Err(not_pending(request_id));
+        };
+        drop(confirmations);
+        deliver_cancel(pending.responder, request_id)
+    }
+
+    /// Cancel every pending permission for one Session: ACP requires each
+    /// pending `session/request_permission` to receive the cancelled outcome
+    /// when the Session is cancelled or closed.
+    pub(crate) fn cancel_session_permissions(&self, session_id: &str) -> usize {
+        let drained: Vec<PendingPermission> = {
+            let mut state = self.confirmations.lock().expect("acp host confirmations");
+            let ids: Vec<String> = state
+                .pending
+                .iter()
+                .filter(|(_, pending)| pending.request.session_id.as_deref() == Some(session_id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| state.pending.remove(&id))
+                .collect()
+        };
+        let count = drained.len();
+        for pending in drained {
+            let request_id = pending.request.request_id.clone();
+            let _ = deliver_cancel(pending.responder, &request_id);
+        }
+        count
     }
 
     /// The current output of a terminal embedded in one of `session_id`'s tool
@@ -142,7 +217,7 @@ impl AcpHost {
         self.terminals.snapshot(terminal_id, session_id)
     }
 
-    /// Clear pending prompts and reap every terminal owned by this process.
+    /// Clear pending permissions and reap every terminal owned by this process.
     pub(crate) async fn shutdown(&self) {
         {
             let mut state = self.confirmations.lock().expect("acp host confirmations");
@@ -150,6 +225,59 @@ impl AcpHost {
             state.pending.clear();
         }
         self.terminals.shutdown_all().await;
+    }
+
+    async fn request_permission(&self, params: &Value) -> Result<Value, RpcError> {
+        let object = params
+            .as_object()
+            .ok_or_else(|| RpcError::invalid_params("params must be a JSON object"))?;
+        let (session_id, _cwd) = self.session_context(params)?;
+        let options = parse_permission_options(object.get("options"))?;
+        let tool_call = object
+            .get("toolCall")
+            .filter(|value| value.is_object())
+            .ok_or_else(|| RpcError::invalid_params("missing object `toolCall`"))?;
+        let now = jiff::Timestamp::now().as_millisecond();
+        let call = super::tool::decode_tool_call(tool_call, now).ok_or_else(|| {
+            RpcError::invalid_params("`toolCall` must carry a non-empty string `toolCallId`")
+        })?;
+        let sequence = self.next_confirmation.fetch_add(1, Ordering::SeqCst) + 1;
+        let request_id = format!("acp-permission-{}-{sequence}", self.generation);
+        let context = PermissionToolContext::from_tool_call(&call);
+        let request = PermissionRequest {
+            request_id: request_id.clone(),
+            session_id: Some(session_id),
+            permission: None,
+            patterns: context.targets(),
+            metadata: None,
+            always: Vec::new(),
+            options,
+            decision: PermissionDecision::Ordinary,
+            tool: Some(context),
+        };
+        let (reply, answer) = oneshot::channel();
+        {
+            let mut state = self.confirmations.lock().expect("acp host confirmations");
+            if state.closed {
+                return Err(RpcError::failed("ACP host is shutting down"));
+            }
+            state.pending.insert(
+                request_id,
+                PendingPermission {
+                    request,
+                    responder: PermissionResponder::Agent(reply),
+                },
+            );
+        }
+        match answer.await {
+            Ok(AgentPermissionAnswer::Selected(option_id)) => {
+                Ok(json!({ "outcome": "selected", "optionId": option_id }))
+            }
+            Ok(AgentPermissionAnswer::Cancelled) => Ok(json!({ "outcome": "cancelled" })),
+            Err(_) => Err(RpcError::failed(
+                "ACP permission request was cancelled before an answer",
+            )),
+        }
     }
 
     fn session_context(&self, params: &Value) -> Result<(String, String), RpcError> {
@@ -193,6 +321,7 @@ impl AcpHost {
             always: Vec::new(),
             options: default_permission_options(false),
             decision: PermissionDecision::Explicit,
+            tool: None,
         };
         let (reply, answer) = oneshot::channel();
         {
@@ -200,9 +329,13 @@ impl AcpHost {
             if state.closed {
                 return Err(RpcError::failed("ACP host is shutting down"));
             }
-            state
-                .pending
-                .insert(request_id.clone(), PendingConfirmation { request, reply });
+            state.pending.insert(
+                request_id.clone(),
+                PendingPermission {
+                    request,
+                    responder: PermissionResponder::Host(reply),
+                },
+            );
         }
         match answer.await {
             Ok(true) => Ok(()),
@@ -395,6 +528,79 @@ impl AcpHost {
             .await
             .map_err(RpcError::failed)
     }
+}
+
+fn deliver_cancel(responder: PermissionResponder, request_id: &str) -> Result<(), BridgeError> {
+    match responder {
+        PermissionResponder::Host(answer) => answer.send(false).map_err(|_| {
+            BridgeError::NotFound(format!(
+                "ACP permission request `{request_id}` is no longer waiting for an answer"
+            ))
+        }),
+        PermissionResponder::Agent(answer) => answer.send(AgentPermissionAnswer::Cancelled).map_err(|_| {
+            BridgeError::NotFound(format!(
+                "ACP permission request `{request_id}` is no longer waiting for an answer"
+            ))
+        }),
+    }
+}
+
+fn not_pending(request_id: &str) -> BridgeError {
+    BridgeError::Client {
+        client: "acp",
+        detail: format!("ACP permission request `{request_id}` is not pending"),
+    }
+}
+
+fn unanswerable_permission(request_id: &str) -> BridgeError {
+    BridgeError::Client {
+        client: "acp",
+        detail: format!(
+            "ACP agent process exited; pending permission `{request_id}` is no longer answerable"
+        ),
+    }
+}
+
+fn parse_permission_options(value: Option<&Value>) -> Result<Vec<PermissionOption>, RpcError> {
+    let Some(Value::Array(items)) = value else {
+        return Err(RpcError::invalid_params("missing array `options`"));
+    };
+    if items.is_empty() {
+        return Err(RpcError::invalid_params(
+            "`options` must contain at least one Permission Option",
+        ));
+    }
+    items
+        .iter()
+        .map(|item| {
+            let object = item
+                .as_object()
+                .ok_or_else(|| RpcError::invalid_params("`options` entries must be objects"))?;
+            let option_id = required_string(object, "optionId")?.to_string();
+            if option_id.is_empty() {
+                return Err(RpcError::invalid_params(
+                    "permission option `optionId` must not be empty",
+                ));
+            }
+            let name = required_string(object, "name")?.to_string();
+            let kind = match required_string(object, "kind")? {
+                "allow_once" => PermissionOptionKind::AllowOnce,
+                "allow_always" => PermissionOptionKind::AllowAlways,
+                "reject_once" => PermissionOptionKind::RejectOnce,
+                "reject_always" => PermissionOptionKind::RejectAlways,
+                other => {
+                    return Err(RpcError::invalid_params(format!(
+                        "unknown permission option kind `{other}`"
+                    )));
+                }
+            };
+            Ok(PermissionOption {
+                option_id,
+                name,
+                kind,
+            })
+        })
+        .collect()
 }
 
 fn directories_match(left: &str, right: &str) -> bool {

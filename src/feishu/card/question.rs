@@ -3260,6 +3260,7 @@ mod tests {
             always: Vec::new(),
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            tool: None,
         };
         let summary = crate::bridge::request::kind::permission_target(&request);
         let body = crate::bridge::request::companion::describe_permission_card_body(&request, None);
@@ -3339,6 +3340,7 @@ mod tests {
             always: Vec::new(),
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            tool: None,
         };
         let summary = crate::bridge::request::kind::permission_target(&request);
         let details = crate::bridge::request::companion::describe_permission_card_body(&request, None);
@@ -3403,6 +3405,7 @@ mod tests {
             always: Vec::new(),
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            tool: None,
         };
         let delivery = crate::bridge::surfaces::CompanionDelivery {
             message_id: "om_post".into(),
@@ -3482,6 +3485,7 @@ mod tests {
             always: Vec::new(),
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            tool: None,
         };
         let target = crate::bridge::request::kind::permission_target(&request);
         assert!(
@@ -3872,6 +3876,7 @@ mod tests {
             always: Vec::new(),
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            tool: None,
         };
 
         // 3,000 CJK characters: 3 bytes each, ~9 KB of JSON plus the card's

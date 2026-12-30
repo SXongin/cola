@@ -334,6 +334,7 @@ async fn a_surfaced_permission_carries_its_session_chat_and_topic() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let (app, _platform) = build_app(cfg, backend).await;
     let topic = ThreadKey::new("oc_chat".into(), "omt_topic".into());

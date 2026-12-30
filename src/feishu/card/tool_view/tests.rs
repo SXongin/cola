@@ -39,6 +39,7 @@ fn permission(action: &str, metadata: serde_json::Value) -> PermissionRequest {
         always: vec![],
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }
 }
 
@@ -248,4 +249,123 @@ fn a_file_edit_and_an_edit_permission_render_the_same_change() {
         permission_body.contains("**改动**: 📄 `/x/a.rs` (+1 −1)") && permission_body.contains("+new"),
         "the permission card renders the same change: {permission_body}"
     );
+}
+
+/// A neutral tool-call context on a permission request selects the same view
+/// family as the Tool Panel for that `(kind, detail)` and renders the call's
+/// title, detail and locations through the shared classification.
+#[test]
+fn neutral_permission_context_renders_through_the_tool_call_view() {
+    use super::permission_view_for_tool;
+    use crate::backend::types::{PermissionRequest, PermissionToolContext};
+    use crate::backend::{ToolDetail, ToolKind, ToolLocation};
+
+    let cases: Vec<(ToolKind, ToolDetail, Vec<ToolLocation>, &str)> = vec![
+        (
+            ToolKind::Execute,
+            ToolDetail::Command {
+                command: "make test".to_string(),
+                cwd: Some("/work".to_string()),
+                description: None,
+                exit: Some(0),
+                timeout: false,
+            },
+            vec![ToolLocation {
+                path: "/work/Makefile".to_string(),
+                line: Some(1),
+            }],
+            "make test",
+        ),
+        (
+            ToolKind::Read,
+            ToolDetail::Read {
+                path: Some("/work/src/lib.rs".to_string()),
+                preview: None,
+                directory: false,
+                image: false,
+            },
+            vec![ToolLocation {
+                path: "/work/src/lib.rs".to_string(),
+                line: Some(8),
+            }],
+            "/work/src/lib.rs",
+        ),
+        (
+            ToolKind::Edit,
+            ToolDetail::FileEdits(vec![FileEdit {
+                path: "/work/src/lib.rs".to_string(),
+                action: FileAction::Update,
+                rename_to: None,
+                diff: Some("@@ -1 +1 @@\n-old\n+new".to_string()),
+            }]),
+            vec![ToolLocation {
+                path: "/work/src/lib.rs".to_string(),
+                line: Some(1),
+            }],
+            "+new",
+        ),
+        (
+            ToolKind::Search,
+            ToolDetail::Search {
+                query: Some("rust".to_string()),
+                matches: None,
+                scope: SearchScope::Content,
+            },
+            vec![],
+            "rust",
+        ),
+        (
+            ToolKind::Fetch,
+            ToolDetail::None,
+            vec![ToolLocation {
+                path: "https://example.com".to_string(),
+                line: None,
+            }],
+            "https://example.com",
+        ),
+    ];
+    for (kind, detail, locations, expected) in cases {
+        let call = ToolCall {
+            identity: ToolIdentity {
+                name: "probe".to_string(),
+                call_id: "call_probe".to_string(),
+            },
+            kind,
+            detail: detail.clone(),
+            title: Some("Agent title".to_string()),
+            locations: locations.clone(),
+            status: ToolStatus::Pending,
+            output: ToolOutput::default(),
+            ..ToolCall::default()
+        };
+        assert_eq!(
+            permission_view_for_tool(kind, &detail).family,
+            Some(ToolView::of(&ToolPanel::new(call)).family()),
+            "the permission card and Tool Panel name one family"
+        );
+        let request = PermissionRequest {
+            request_id: "per_ctx".to_string(),
+            session_id: Some("ses_1".to_string()),
+            permission: None,
+            patterns: vec![],
+            metadata: None,
+            always: vec![],
+            options: crate::backend::types::default_permission_options(true),
+            decision: Default::default(),
+            tool: Some(PermissionToolContext {
+                kind,
+                detail,
+                title: Some("Agent title".to_string()),
+                locations,
+            }),
+        };
+        let body = describe_permission(&request);
+        let view = permission_view_for_tool(kind, &request.tool.as_ref().expect("context").detail);
+        assert!(
+            body.starts_with(&format!("{} **{}**", view.icon, view.label)),
+            "the context selects the shared label: {body}"
+        );
+        assert!(body.contains("Agent title"), "the title renders: {body}");
+        assert!(body.contains(expected), "the detail value renders: {body}");
+    }
 }

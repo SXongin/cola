@@ -68,6 +68,7 @@ fn main() {
     let mut client_request_counter = 0u64;
     let mut client_request_terminal_id: Option<String> = None;
     let mut client_request_delay_ms = 0u64;
+    let mut client_requests_parallel = false;
     let mut die_after_client_responses: Option<u64> = None;
     let mut die_after_client_responses_delay_ms = 0u64;
     let mut client_responses_seen = 0u64;
@@ -210,6 +211,7 @@ fn main() {
             "--client-request-delay-ms" => {
                 client_request_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
             }
+            "--client-requests-parallel" => client_requests_parallel = true,
             "--die-after-client-responses" => {
                 die_after_client_responses = arguments.next().and_then(|value| value.parse().ok());
             }
@@ -287,49 +289,76 @@ fn main() {
                     if let Some(terminal_id) = string_field(line, "terminalId") {
                         client_request_terminal_id = Some(terminal_id);
                     }
-                    let next = index + 1;
-                    if next < client_requests.len() {
-                        if client_request_delay_ms > 0 {
-                            std::thread::sleep(std::time::Duration::from_millis(client_request_delay_ms));
-                        }
-                        if !send_client_request(
-                            &mut stdout,
-                            trace.as_deref(),
-                            &client_requests,
-                            next,
-                            &client_request_session,
-                            Some(line),
-                            client_request_terminal_id.as_deref(),
-                            &mut client_request_counter,
-                            &mut client_request_pending,
-                        ) {
-                            return;
-                        }
-                    } else {
-                        client_request_next = None;
-                        if let Some((id, session_id)) = deferred_prompts.first().cloned() {
-                            deferred_prompts.remove(0);
-                            let response = emit_scripted_prompt(
-                                &mut stdout,
-                                trace.as_deref(),
-                                &id,
-                                &session_id,
-                                &prompt_updates,
-                                &prompt_stop_reason,
-                                prompt_error.as_deref(),
-                                prompt_delay_ms,
-                                prompt_wait_for_cancel,
-                                &mut pending_prompts,
-                                client_request_terminal_id.as_deref(),
-                                Some(line),
-                            );
-                            match response {
-                                Some(frame) => {
+                    if client_requests_parallel {
+                        if client_request_pending.is_empty() {
+                            client_request_next = None;
+                            if let Some((id, session_id)) = deferred_prompts.first().cloned() {
+                                deferred_prompts.remove(0);
+                                if let Some(frame) = emit_scripted_prompt(
+                                    &mut stdout,
+                                    trace.as_deref(),
+                                    &id,
+                                    &session_id,
+                                    &prompt_updates,
+                                    &prompt_stop_reason,
+                                    prompt_error.as_deref(),
+                                    prompt_delay_ms,
+                                    prompt_wait_for_cancel,
+                                    &mut pending_prompts,
+                                    client_request_terminal_id.as_deref(),
+                                    Some(line),
+                                ) {
                                     if writeln!(stdout, "{frame}").is_err() || stdout.flush().is_err() {
                                         break;
                                     }
                                 }
-                                None => {}
+                            }
+                        }
+                    } else {
+                        let next = index + 1;
+                        if next < client_requests.len() {
+                            if client_request_delay_ms > 0 {
+                                std::thread::sleep(std::time::Duration::from_millis(client_request_delay_ms));
+                            }
+                            if !send_client_request(
+                                &mut stdout,
+                                trace.as_deref(),
+                                &client_requests,
+                                next,
+                                &client_request_session,
+                                Some(line),
+                                client_request_terminal_id.as_deref(),
+                                &mut client_request_counter,
+                                &mut client_request_pending,
+                            ) {
+                                return;
+                            }
+                        } else {
+                            client_request_next = None;
+                            if let Some((id, session_id)) = deferred_prompts.first().cloned() {
+                                deferred_prompts.remove(0);
+                                let response = emit_scripted_prompt(
+                                    &mut stdout,
+                                    trace.as_deref(),
+                                    &id,
+                                    &session_id,
+                                    &prompt_updates,
+                                    &prompt_stop_reason,
+                                    prompt_error.as_deref(),
+                                    prompt_delay_ms,
+                                    prompt_wait_for_cancel,
+                                    &mut pending_prompts,
+                                    client_request_terminal_id.as_deref(),
+                                    Some(line),
+                                );
+                                match response {
+                                    Some(frame) => {
+                                        if writeln!(stdout, "{frame}").is_err() || stdout.flush().is_err() {
+                                            break;
+                                        }
+                                    }
+                                    None => {}
+                                }
                             }
                         }
                     }
@@ -388,18 +417,25 @@ fn main() {
             if client_request_delay_ms > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(client_request_delay_ms));
             }
-            if !send_client_request(
-                &mut stdout,
-                trace.as_deref(),
-                &client_requests,
-                0,
-                &client_request_session,
-                None,
-                client_request_terminal_id.as_deref(),
-                &mut client_request_counter,
-                &mut client_request_pending,
-            ) {
-                return;
+            let count = if client_requests_parallel {
+                client_requests.len()
+            } else {
+                1
+            };
+            for index in 0..count {
+                if !send_client_request(
+                    &mut stdout,
+                    trace.as_deref(),
+                    &client_requests,
+                    index,
+                    &client_request_session,
+                    None,
+                    client_request_terminal_id.as_deref(),
+                    &mut client_request_counter,
+                    &mut client_request_pending,
+                ) {
+                    return;
+                }
             }
         }
         if let Some(lines) = non_object_lines {
