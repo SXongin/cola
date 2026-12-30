@@ -76,6 +76,7 @@ fn signal_name(signal: i32) -> String {
 
 pub(crate) struct TerminalCreate {
     pub(crate) owner: String,
+    pub(crate) anchor: std::path::PathBuf,
     pub(crate) command: String,
     pub(crate) args: Vec<String>,
     pub(crate) env: Vec<(String, String)>,
@@ -294,7 +295,7 @@ impl HostTerminals {
             .output_byte_limit
             .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
             .unwrap_or(DEFAULT_OUTPUT_LIMIT_BYTES);
-        let dir = VerifiedDir::open(&create.cwd)
+        let dir = VerifiedDir::open(&create.anchor, &create.cwd)
             .map_err(|error| format!("terminal cwd `{}`: {error}", create.cwd.display()))?;
         let mut command = Command::new(&create.command);
         command.args(&create.args);

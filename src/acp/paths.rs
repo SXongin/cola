@@ -53,6 +53,17 @@ impl RootSet {
         Ok(ResolvedHostPath { path, in_root })
     }
 
+    /// The anchor directory for a verified open: the matched in-root root
+    /// when the path is inside the Root Set, else `/` for a confirmed
+    /// out-of-root target.
+    pub(crate) fn anchor_for(&self, resolved: &Path) -> PathBuf {
+        self.roots
+            .iter()
+            .find(|root| resolved.starts_with(root))
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
     /// Whether a resolved in-root path is execution-controlling and therefore
     /// requires confirmation even inside the Root Set.
     pub(crate) fn is_execution_controlling(&self, resolved: &Path) -> bool {

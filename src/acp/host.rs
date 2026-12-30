@@ -238,7 +238,9 @@ impl AcpHost {
             }
             target = rechecked.path;
         }
-        let content = super::safe_fs::read_file_verified(&target, line, limit).map_err(RpcError::failed)?;
+        let anchor = roots.anchor_for(&target);
+        let content =
+            super::safe_fs::read_file_verified(&anchor, &target, line, limit).map_err(RpcError::failed)?;
         Ok(json!({ "content": content }))
     }
 
@@ -252,6 +254,12 @@ impl AcpHost {
         let resolved = roots.resolve(raw_path).map_err(RpcError::failed)?;
         let display = resolved.path.to_string_lossy().into_owned();
         let controlling = roots.is_execution_controlling(&resolved.path);
+        let create_missing_parents = resolved.path.parent().is_some_and(|parent| {
+            matches!(
+                std::fs::symlink_metadata(parent),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        });
         let mut target = resolved.path.clone();
         if !resolved.in_root || controlling {
             let reason = if !resolved.in_root {
@@ -281,7 +289,9 @@ impl AcpHost {
             }
             target = rechecked.path;
         }
-        super::safe_fs::write_file_verified(&target, content).map_err(RpcError::failed)?;
+        let anchor = roots.anchor_for(&target);
+        super::safe_fs::write_file_verified(&anchor, &target, content, create_missing_parents)
+            .map_err(RpcError::failed)?;
         Ok(json!({}))
     }
 
@@ -328,10 +338,12 @@ impl AcpHost {
             }
             None => roots.resolve(".").map_err(RpcError::failed)?.path,
         };
+        let anchor = roots.anchor_for(&cwd);
         let terminal_id = self
             .terminals
             .spawn(TerminalCreate {
                 owner: session_id,
+                anchor,
                 command,
                 args,
                 env,
