@@ -296,8 +296,9 @@ existing stdio JSON-RPC transport:
 - Host paths and terminal cwds resolve at time of use through symlinks and `..`
   from the longest existing ancestor, compared by path component against the
   Session Root Set, then open component-verified without following a swapped
-  symlink (file reads/writes via held directory descriptors, terminal cwd via
-  the opened directory), failing closed on resolution or open errors. An out-of-root
+  symlink (Unix holds directory descriptors; Windows holds no-delete directory
+  handles and rejects every reparse-point component, including the terminal
+  cwd), failing closed on resolution or open errors. An out-of-root
   path/cwd raises a cola-initiated confirmation using the neutral
   `allow_once`/`reject` Permission Options and `PermissionDecision::Explicit`,
   so `/autoaccept` never answers it; rejection returns a JSON-RPC error to the

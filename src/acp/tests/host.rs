@@ -1256,6 +1256,88 @@ async fn verified_terminal_dir_uses_opened_inode_after_path_swap() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_safe_open_rejects_parent_and_leaf_reparse_points() {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    use super::super::safe_fs::{read_file_verified, write_file_verified};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = std::fs::canonicalize(dir.path())
+        .expect("canonical temp")
+        .join("project");
+    let outside = project.parent().expect("parent").join("outside");
+    std::fs::create_dir_all(project.join("sub")).expect("project sub");
+    std::fs::create_dir_all(project.join(".claude")).expect("claude dir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    std::fs::write(project.join("sub").join("secret.txt"), "inside").expect("inside file");
+    std::fs::write(outside.join("secret.txt"), "outside-secret").expect("outside file");
+    std::fs::write(outside.join("victim.txt"), "keep").expect("outside victim");
+
+    let read_target = project.join("sub").join("secret.txt");
+    std::fs::remove_file(&read_target).expect("remove inside file");
+    std::fs::remove_dir(project.join("sub")).expect("remove sub");
+    if symlink_dir(&outside, project.join("sub")).is_err() {
+        return;
+    }
+    read_file_verified(&read_target).expect_err("read must reject a reparse parent");
+
+    let write_target = project.join(".claude").join("settings.json");
+    std::fs::remove_dir(project.join(".claude")).expect("remove claude");
+    symlink_dir(&outside, project.join(".claude")).expect("swap claude to reparse");
+    write_file_verified(&write_target, "escape").expect_err("write must reject a reparse parent");
+    assert!(!outside.join("settings.json").exists());
+
+    let leaf = project.join("leaf.txt");
+    symlink_file(outside.join("victim.txt"), &leaf).expect("leaf reparse");
+    write_file_verified(&leaf, "escape").expect_err("write must reject a reparse leaf");
+    assert_eq!(
+        std::fs::read_to_string(outside.join("victim.txt")).expect("victim unchanged"),
+        "keep"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_verified_terminal_dir_pins_directory_handles() {
+    use std::os::windows::fs::symlink_dir;
+
+    use super::super::safe_fs::VerifiedDir;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = std::fs::canonicalize(dir.path())
+        .expect("canonical temp")
+        .join("project");
+    let work = project.join("work");
+    let moved = project.join("moved");
+    let outside = project.parent().expect("parent").join("outside");
+    std::fs::create_dir_all(&work).expect("work dir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+
+    let verified = VerifiedDir::open(&work).expect("open verified cwd");
+    assert!(
+        std::fs::rename(&work, &moved).is_err(),
+        "held no-delete directory handles must block a rename"
+    );
+    let mut command = tokio::process::Command::new("cmd");
+    command.args(["/C", "cd"]);
+    verified.configure_command(&mut command).expect("configure cwd");
+    let output = command.output().await.expect("run cmd cd");
+    assert!(output.status.success(), "{output:?}");
+    let printed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let canonical_printed = std::fs::canonicalize(printed).expect("canonical printed cwd");
+    assert_eq!(canonical_printed, work);
+
+    let link = project.join("work-link");
+    if symlink_dir(&outside, &link).is_ok() {
+        assert!(
+            VerifiedDir::open(&link).is_err(),
+            "a reparse-point cwd spelling must fail closed"
+        );
+    }
+}
+
 #[test]
 fn root_set_rules_pin_component_symlink_and_execution_controlling_paths() {
     use super::super::paths::RootSet;

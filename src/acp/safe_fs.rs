@@ -163,145 +163,229 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
+    use std::ffi::OsString;
     use std::fs::{File, OpenOptions};
     use std::io::{Read, Write};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Component, Path, PathBuf};
+
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
     pub(crate) struct VerifiedDir {
         path: PathBuf,
-        handle: same_file::Handle,
+        // Held without FILE_SHARE_DELETE so no ancestor can be renamed or
+        // replaced by a reparse point while the directory is pinned.
+        handles: Vec<File>,
     }
 
     impl VerifiedDir {
         pub(crate) fn open(path: &Path) -> Result<Self, String> {
             let canonical = std::fs::canonicalize(path)
                 .map_err(|error| format!("could not resolve `{}`: {error}", path.display()))?;
-            let handle = same_file::Handle::from_path(&canonical)
-                .map_err(|error| format!("could not open `{}`: {error}", canonical.display()))?;
-            let recheck = same_file::Handle::from_path(&canonical)
-                .map_err(|error| format!("could not re-open `{}`: {error}", canonical.display()))?;
-            if handle != recheck {
-                return Err(format!("`{}` changed while opening", canonical.display()));
+            if canonical != path {
+                return Err(format!(
+                    "`{}` does not name the verified canonical path `{}`",
+                    path.display(),
+                    canonical.display()
+                ));
             }
+            let (root, names) = path_parts(&canonical)?;
+            let (handles, _final_path) = walk_directories(&root, &names, false)?;
             Ok(Self {
                 path: canonical,
-                handle,
+                handles,
             })
         }
 
-        fn revalidate(&self) -> Result<(), String> {
-            let current = same_file::Handle::from_path(&self.path)
-                .map_err(|error| format!("could not re-open `{}`: {error}", self.path.display()))?;
-            if current != self.handle {
-                return Err(format!("`{}` changed", self.path.display()));
-            }
-            Ok(())
-        }
-
         pub(crate) fn configure_command(&self, command: &mut tokio::process::Command) -> Result<(), String> {
-            self.revalidate()?;
+            for handle in &self.handles {
+                verify_directory(handle, &self.path)?;
+            }
             command.current_dir(&self.path);
             Ok(())
         }
     }
 
     pub(crate) fn read_file_verified(path: &Path) -> Result<String, String> {
-        verify_canonical(path)?;
-        let file =
-            File::open(path).map_err(|error| format!("could not open `{}`: {error}", path.display()))?;
-        let opened = same_file::Handle::from_file(
-            file.try_clone()
-                .map_err(|error| format!("could not clone handle for `{}`: {error}", path.display()))?,
-        )
-        .map_err(|error| format!("could not identify `{}`: {error}", path.display()))?;
-        let named = same_file::Handle::from_path(path)
-            .map_err(|error| format!("could not identify `{}`: {error}", path.display()))?;
-        if opened != named
-            || std::fs::canonicalize(path)
-                .map_err(|error| error.to_string())?
-                .as_path()
-                != path
-        {
-            return Err(format!("`{}` changed while opening", path.display()));
-        }
-        let meta = file
-            .metadata()
-            .map_err(|error| format!("could not inspect `{}`: {error}", path.display()))?;
-        if !meta.is_file() {
-            return Err(format!("`{}` is not a regular file", path.display()));
-        }
+        let (handles, parent_path, leaf) = open_parent_dirs(path, false)?;
+        let full = parent_path.join(&leaf);
+        let mut file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&full)
+            .map_err(|error| format!("could not open `{}`: {error}", full.display()))?;
+        verify_regular(&file, &full)?;
         let mut content = String::new();
-        let mut file = file;
         file.read_to_string(&mut content)
-            .map_err(|error| format!("could not read `{}`: {error}", path.display()))?;
+            .map_err(|error| format!("could not read `{}`: {error}", full.display()))?;
+        drop(handles);
         Ok(content)
     }
 
     pub(crate) fn write_file_verified(path: &Path, content: &str) -> Result<(), String> {
-        verify_canonical(path)?;
-        if let Some(parent) = path.parent()
-            && !parent.exists()
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("could not create `{}`: {error}", parent.display()))?;
-        }
-        verify_canonical(path)?;
-        let mut file = OpenOptions::new()
+        let (handles, parent_path, leaf) = open_parent_dirs(path, true)?;
+        let full = parent_path.join(&leaf);
+        let mut file = match OpenOptions::new()
+            .read(true)
             .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
-            .map_err(|error| format!("could not open `{}`: {error}", path.display()))?;
-        let opened = same_file::Handle::from_file(
-            file.try_clone()
-                .map_err(|error| format!("could not clone handle for `{}`: {error}", path.display()))?,
-        )
-        .map_err(|error| format!("could not identify `{}`: {error}", path.display()))?;
-        let named = same_file::Handle::from_path(path)
-            .map_err(|error| format!("could not identify `{}`: {error}", path.display()))?;
-        if opened != named
-            || std::fs::canonicalize(path)
-                .map_err(|error| error.to_string())?
-                .as_path()
-                != path
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&full)
         {
-            return Err(format!("`{}` changed while opening", path.display()));
-        }
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&full)
+                .map_err(|error| format!("could not create `{}`: {error}", full.display()))?,
+            Err(error) => return Err(format!("could not open `{}`: {error}", full.display())),
+        };
+        verify_regular(&file, &full)?;
+        file.set_len(0)
+            .map_err(|error| format!("could not truncate `{}`: {error}", full.display()))?;
         file.write_all(content.as_bytes())
-            .map_err(|error| format!("could not write `{}`: {error}", path.display()))?;
+            .map_err(|error| format!("could not write `{}`: {error}", full.display()))?;
+        drop(handles);
         Ok(())
     }
 
-    fn verify_canonical(path: &Path) -> Result<(), String> {
-        let mut existing = path;
-        loop {
-            if std::fs::symlink_metadata(existing).is_ok() {
-                break;
-            }
-            let Some(parent) = existing.parent() else {
-                return Err(format!("could not resolve `{}`", path.display()));
+    fn open_parent_dirs(path: &Path, create_missing: bool) -> Result<(Vec<File>, PathBuf, OsString), String> {
+        let (root, names) = path_parts(path)?;
+        let Some((leaf, parents)) = names.split_last() else {
+            return Err("path names no file".to_string());
+        };
+        let (handles, parent_path) = walk_directories(&root, parents, create_missing)?;
+        Ok((handles, parent_path, leaf.clone()))
+    }
+
+    fn walk_directories(
+        root: &Path,
+        names: &[OsString],
+        create_missing: bool,
+    ) -> Result<(Vec<File>, PathBuf), String> {
+        let mut current = root.to_path_buf();
+        let mut handles = Vec::new();
+        let root_handle = open_directory_component(&current).map_err(|error| {
+            format!(
+                "cannot open root `{}` without following reparse points: {error}",
+                current.display()
+            )
+        })?;
+        handles.push(root_handle);
+        for name in names {
+            current.push(name);
+            let handle = match open_directory_component(&current) {
+                Ok(handle) => handle,
+                Err(error) if create_missing && error.kind() == std::io::ErrorKind::NotFound => {
+                    match std::fs::create_dir(&current) {
+                        Ok(()) => {}
+                        Err(create_error) if create_error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(create_error) => {
+                            return Err(format!(
+                                "could not create directory `{}`: {create_error}",
+                                current.display()
+                            ));
+                        }
+                    }
+                    open_directory_component(&current).map_err(|error| {
+                        format!(
+                            "cannot open directory `{}` after creating it: {error}",
+                            current.display()
+                        )
+                    })?
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "cannot open directory `{}` without following reparse points: {error}",
+                        current.display()
+                    ));
+                }
             };
-            if parent == existing {
-                return Err(format!("could not resolve `{}`", path.display()));
-            }
-            existing = parent;
+            handles.push(handle);
         }
-        let canonical = std::fs::canonicalize(existing)
-            .map_err(|error| format!("could not resolve `{}`: {error}", path.display()))?;
-        let tail = path
-            .strip_prefix(existing)
-            .map_err(|_| format!("could not resolve `{}`", path.display()))?;
-        let mut expected = canonical;
-        for component in tail.components() {
-            match component {
-                Component::Normal(part) => expected.push(part),
-                _ => return Err(format!("`{}` cannot be verified", path.display())),
-            }
+        Ok((handles, current))
+    }
+
+    fn open_directory_component(path: &Path) -> std::io::Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        verify_directory(&file, path)
+            .map_err(|detail| std::io::Error::new(std::io::ErrorKind::InvalidData, detail))?;
+        Ok(file)
+    }
+
+    fn verify_directory(file: &File, path: &Path) -> Result<(), String> {
+        let meta = file
+            .metadata()
+            .map_err(|error| format!("could not inspect `{}`: {error}", path.display()))?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!("`{}` is a reparse point", path.display()));
         }
-        if expected.as_path() != path {
-            return Err(format!("`{}` changed after resolution", path.display()));
+        if !meta.is_dir() {
+            return Err(format!("`{}` is not a directory", path.display()));
         }
         Ok(())
+    }
+
+    fn verify_regular(file: &File, path: &Path) -> Result<(), String> {
+        let meta = file
+            .metadata()
+            .map_err(|error| format!("could not inspect `{}`: {error}", path.display()))?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!("`{}` is a reparse point", path.display()));
+        }
+        if !meta.is_file() {
+            return Err(format!("`{}` is not a regular file", path.display()));
+        }
+        Ok(())
+    }
+
+    fn path_parts(path: &Path) -> Result<(PathBuf, Vec<OsString>), String> {
+        if !path.is_absolute() {
+            return Err(format!("`{}` is not an absolute path", path.display()));
+        }
+        let mut root = PathBuf::new();
+        let mut names = Vec::new();
+        let mut in_root = false;
+        for component in path.components() {
+            match component {
+                Component::Prefix(prefix) => {
+                    if in_root {
+                        return Err(format!("`{}` has an unexpected prefix", path.display()));
+                    }
+                    root.push(prefix.as_os_str());
+                }
+                Component::RootDir => {
+                    if in_root {
+                        return Err(format!("`{}` has a repeated root", path.display()));
+                    }
+                    root.push(component.as_os_str());
+                    in_root = true;
+                }
+                Component::Normal(part) if in_root => names.push(part.to_os_string()),
+                Component::CurDir if in_root => {}
+                _ => {
+                    return Err(format!(
+                        "`{}` cannot be opened component-verified",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        if !in_root {
+            return Err(format!("`{}` has no root", path.display()));
+        }
+        Ok((root, names))
     }
 }
 
