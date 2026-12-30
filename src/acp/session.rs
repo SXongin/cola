@@ -1416,6 +1416,7 @@ impl AcpSession {
     fn ensure_assistant(&mut self) -> usize {
         if let Some(index) = self.active_assistant
             && index < self.messages.len()
+            && index + 1 == self.messages.len()
         {
             return index;
         }

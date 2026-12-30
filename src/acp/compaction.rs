@@ -66,9 +66,12 @@ pub(crate) fn apply_compaction_update(fact: &mut Compaction, update: &Compaction
 }
 
 /// The text one `compaction_summary_chunk` carries, when its content block is
-/// text this build models.
+/// non-empty text this build models.
 pub(crate) fn summary_chunk_text(update: &Value) -> Option<String> {
-    update.get("content").and_then(content_block_text)
+    update
+        .get("content")
+        .and_then(content_block_text)
+        .filter(|text| !text.is_empty())
 }
 
 /// Append one `compaction_summary_chunk`'s content block text.
