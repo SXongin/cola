@@ -1920,6 +1920,104 @@ async fn duplicate_url_id_is_refused_before_early_completion_tombstone() {
     assert_eq!(result, json!({ "action": "cancel" }));
 }
 
+/// A delayed duplicate create must not register after the outstanding request
+/// completes: every pending arrival token for the id is tombstoned, not only
+/// the branch where no request was outstanding.
+#[tokio::test]
+async fn delayed_duplicate_url_id_cannot_register_after_completion() {
+    use super::super::host::{AcpHost, request_handler};
+    use super::super::session::AcpSessionStore;
+    use super::super::transport::ResponseDelivery;
+
+    let store = Arc::new(AcpSessionStore::new());
+    let session_id = store
+        .insert("wire".into(), "/tmp/wire-dup-complete".into(), 34, 1_000)
+        .expect("insert session");
+    let host = Arc::new(AcpHost::with_nonce(
+        Arc::clone(&store),
+        34,
+        "test-nonce-dup-complete",
+    ));
+    let handler = request_handler(Arc::clone(&host));
+    let params = json!({
+        "sessionId": "wire",
+        "mode": "url",
+        "elicitationId": "dup-complete",
+        "url": "https://auth.example.test/dup-complete",
+        "message": "重复完成"
+    });
+
+    let first_arrival = (handler.arrival)("elicitation/create", &params);
+    let (first_delivery, first_ack) = ResponseDelivery::channel();
+    let _ = first_ack.send(Ok(()));
+    let first = (handler.handle)(
+        json!("acp-dup-complete-first"),
+        "elicitation/create".to_string(),
+        params.clone(),
+        first_arrival,
+        first_delivery,
+    );
+    tokio::pin!(first);
+    tokio::select! {
+        result = &mut first => panic!("first URL resolved before an answer: {result:?}"),
+        _ = wait_until("first URL elicitation pending", || async {
+            (host.list_questions(None).len() == 1).then_some(())
+        }) => {}
+    }
+
+    // A duplicate create arrives while the first is outstanding, but its
+    // handler is delayed until after completion.
+    let duplicate_arrival = (handler.arrival)("elicitation/create", &params);
+    host.handle_notification(
+        "elicitation/complete",
+        &json!({ "elicitationId": "dup-complete" }),
+    );
+    let first_result = first.await.expect("first completion result");
+    assert_eq!(first_result, json!({ "action": "cancel" }));
+
+    let (duplicate_delivery, duplicate_ack) = ResponseDelivery::channel();
+    let _ = duplicate_ack.send(Ok(()));
+    let duplicate_result = (handler.handle)(
+        json!("acp-dup-complete-delayed"),
+        "elicitation/create".to_string(),
+        params.clone(),
+        duplicate_arrival,
+        duplicate_delivery,
+    )
+    .await
+    .expect("delayed duplicate resolves as completed");
+    assert_eq!(duplicate_result, json!({ "action": "cancel" }));
+    assert!(
+        host.list_questions(None).is_empty(),
+        "the delayed duplicate must not register a fresh pending card after completion"
+    );
+
+    // Existing id-reuse semantics still hold after the tombstoned duplicate
+    // cleans its token: a new create for the same id surfaces normally.
+    let reuse_arrival = (handler.arrival)("elicitation/create", &params);
+    let (reuse_delivery, reuse_ack) = ResponseDelivery::channel();
+    let _ = reuse_ack.send(Ok(()));
+    let reuse = (handler.handle)(
+        json!("acp-dup-complete-reuse"),
+        "elicitation/create".to_string(),
+        params,
+        reuse_arrival,
+        reuse_delivery,
+    );
+    tokio::pin!(reuse);
+    tokio::select! {
+        result = &mut reuse => panic!("reused URL id resolved before an answer: {result:?}"),
+        _ = wait_until("reused URL elicitation pending", || async {
+            (host.list_questions(None).len() == 1).then_some(())
+        }) => {}
+    }
+    host.cancel_session_elicitations(&session_id)
+        .await
+        .expect("cancel reused URL elicitation");
+    let result = reuse.await.expect("cancelled reused URL result");
+    assert_eq!(result, json!({ "action": "cancel" }));
+}
+
 /// A handler that registers after session cancel/close/timeout drained the
 /// pending elicitations still answers `cancel` from its arrival stamp and
 /// leaves nothing pending; a fresh arrival after the window registers.

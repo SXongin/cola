@@ -709,6 +709,18 @@ impl AcpHost {
         };
         let cancel = {
             let mut state = self.elicitations.lock().expect("acp elicitations");
+            // Any arrival still waiting to register belongs to this completed
+            // id, even when an outstanding request is also being cancelled:
+            // tombstone all of them so a delayed duplicate cannot register a
+            // fresh card after completion.
+            if let Some(tokens) = state.arrived_urls.get(elicitation_id) {
+                let tokens = tokens.clone();
+                state
+                    .completed_early
+                    .entry(elicitation_id.to_string())
+                    .or_default()
+                    .extend(tokens);
+            }
             if state.outstanding_urls.remove(elicitation_id) {
                 let key = state
                     .pending
@@ -717,14 +729,6 @@ impl AcpHost {
                     .map(|(key, _)| key.clone());
                 key.and_then(|key| state.pending.remove(&key))
             } else {
-                if let Some(tokens) = state.arrived_urls.get(elicitation_id) {
-                    let tokens = tokens.clone();
-                    state
-                        .completed_early
-                        .entry(elicitation_id.to_string())
-                        .or_default()
-                        .extend(tokens);
-                }
                 None
             }
         };
