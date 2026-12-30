@@ -219,8 +219,8 @@ impl AcpHost {
             }
             target = rechecked.path;
         }
-        let content = super::safe_fs::read_file_verified(&target).map_err(RpcError::failed)?;
-        Ok(json!({ "content": slice_lines(&content, line, limit) }))
+        let content = super::safe_fs::read_file_verified(&target, line, limit).map_err(RpcError::failed)?;
+        Ok(json!({ "content": content }))
     }
 
     async fn write_text_file(&self, params: &Value) -> Result<Value, RpcError> {
@@ -444,20 +444,4 @@ fn parse_env(value: Option<&Value>) -> Result<Vec<(String, String)>, RpcError> {
             "`env` must be an array of name/value objects",
         )),
     }
-}
-
-fn slice_lines(content: &str, line: Option<usize>, limit: Option<usize>) -> String {
-    if line.is_none() && limit.is_none() {
-        return content.to_string();
-    }
-    let lines: Vec<&str> = content.split('\n').collect();
-    let start = line.unwrap_or(1).max(1) - 1;
-    if start >= lines.len() {
-        return String::new();
-    }
-    let end = match limit {
-        Some(limit) => start.saturating_add(limit).min(lines.len()),
-        None => lines.len(),
-    };
-    lines[start..end].join("\n")
 }
