@@ -254,9 +254,10 @@ fn decode_diff(item: &Value) -> Option<FileEdit> {
     let path = item.get("path").and_then(Value::as_str)?.to_string();
     let old_text = item.get("oldText").and_then(Value::as_str);
     let new_text = item.get("newText").and_then(Value::as_str).unwrap_or("");
+    // ACP's diff carries no action; absence of oldText is an addition, and a
+    // present oldText is an edit (including an edit whose new content is empty).
     let action = match old_text {
         None => FileAction::Add,
-        Some(old) if new_text.is_empty() && !old.is_empty() => FileAction::Delete,
         Some(_) => FileAction::Update,
     };
     let diff = unified_hunk(old_text.unwrap_or(""), new_text);

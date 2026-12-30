@@ -678,6 +678,98 @@ async fn compaction_updates_and_summary_chunks_patch_the_neutral_entry() {
 }
 
 #[tokio::test]
+async fn edit_diff_with_empty_new_text_stays_an_edit() {
+    let updates = vec![json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_empty_edit",
+        "title": "Clear file",
+        "kind": "edit",
+        "status": "completed",
+        "content": [{
+            "type": "diff",
+            "path": "/work/emptied.txt",
+            "oldText": "old",
+            "newText": "",
+        }],
+    })];
+    let (_fake, transcript) = run_updates(&updates).await;
+    let call = tool_call(&transcript, "call_empty_edit");
+    let ToolDetail::FileEdits(edits) = &call.detail else {
+        panic!("edit diff maps to FileEdits: {:?}", call.detail);
+    };
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].path, "/work/emptied.txt");
+    assert_eq!(
+        edits[0].action,
+        FileAction::Update,
+        "an edit emptied by the agent is still an edit, not a deletion"
+    );
+    let card = CardBuilder::new()
+        .with_state(CardState::Done)
+        .with_tool(ToolPanel::new(call.clone()))
+        .build();
+    let text = crate::bridge::test_support::card_text(&card);
+    assert!(text.contains("编辑"), "{text}");
+    assert!(!text.contains("删除"), "{text}");
+}
+
+#[tokio::test]
+async fn assistant_chunks_after_compaction_keep_transcript_order() {
+    let updates = vec![
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "before" },
+        }),
+        json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "cmp-order",
+            "status": "completed",
+            "summary": [{ "type": "text", "text": "middle" }],
+        }),
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "after" },
+        }),
+    ];
+    let (_fake, transcript) = run_updates(&updates).await;
+    let before = transcript
+        .messages
+        .iter()
+        .position(|message| message.role == MessageRole::Assistant && message.text() == "before")
+        .expect("assistant chunk before compaction");
+    let compaction = transcript
+        .messages
+        .iter()
+        .position(|message| message.role == MessageRole::Other("compaction".into()))
+        .expect("compaction message");
+    let after = transcript
+        .messages
+        .iter()
+        .position(|message| message.role == MessageRole::Assistant && message.text() == "after")
+        .expect("assistant chunk after compaction");
+    assert!(
+        before < compaction && compaction < after,
+        "compaction row sits between the assistant chunks in transcript order: {before}, {compaction}, {after}"
+    );
+}
+
+#[tokio::test]
+async fn empty_compaction_summary_chunk_creates_no_entry() {
+    let updates = vec![json!({
+        "sessionUpdate": "compaction_summary_chunk",
+        "compactionId": "cmp-empty-chunk",
+        "content": { "type": "text", "text": "" },
+    })];
+    let (_fake, transcript) = run_updates(&updates).await;
+    let count = transcript
+        .messages
+        .iter()
+        .filter(|message| message.role == MessageRole::Other("compaction".into()))
+        .count();
+    assert_eq!(count, 0, "an empty summary chunk must not create a Running row");
+}
+
+#[tokio::test]
 async fn same_kind_edit_locations_update_refreshes_the_file_detail() {
     let updates = vec![
         json!({
