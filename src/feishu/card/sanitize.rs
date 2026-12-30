@@ -1307,6 +1307,7 @@ pub(crate) fn markdown_literal(text: &str) -> String {
             '>' => out.push_str("&#62;"),
             '(' => out.push_str("&#40;"),
             ')' => out.push_str("&#41;"),
+            '\n' => out.push('\n'),
             c if c.is_control() => out.push(' '),
             other => out.push(other),
         }
@@ -1324,15 +1325,16 @@ pub(crate) fn markdown_link(label: &str, destination: &str) -> String {
     link.push('[');
     link.push_str(&markdown_literal(label));
     link.push_str("](");
-    for c in destination.chars() {
-        if matches!(c, '[' | ']' | '(' | ')' | '\\' | '`' | '<' | '>' | '|') || !is_uri_char(c) {
-            push_percent_encoded(&mut link, c);
-        } else {
-            link.push(c);
-        }
-    }
+    push_link_destination(&mut link, destination);
     link.push(')');
     link
+}
+
+/// The stricter destination encoder for agent-supplied links: even brackets
+/// and parentheses use percent-encoding so one link can never carry a second
+/// Markdown link or break the destination.
+fn push_link_destination(out: &mut String, uri: &str) {
+    push_destination_mode(out, uri, true);
 }
 
 /// Append `uri` as a markdown link destination that resolves to the authored
@@ -1341,12 +1343,22 @@ pub(crate) fn markdown_link(label: &str, destination: &str) -> String {
 /// escape, which the renderer unescapes to the same target), and any other
 /// character — whitespace included — becomes its percent-encoded octets.
 fn push_destination(out: &mut String, uri: &str) {
-    let balanced = balanced_parens(uri);
+    push_destination_mode(out, uri, false);
+}
+
+/// Shared encoder behind both destination forms; `strict` additionally
+/// percent-encodes brackets, parentheses and backticks so agent-supplied links
+/// cannot embed another Markdown construct.
+fn push_destination_mode(out: &mut String, uri: &str, strict: bool) {
+    let balanced = !strict && balanced_parens(uri);
     for c in uri.chars() {
         match c {
             '(' | ')' if !balanced => {
                 out.push('\\');
                 out.push(c);
+            }
+            '[' | ']' | '(' | ')' | '\\' | '`' | '<' | '>' | '|' if strict => {
+                push_percent_encoded(out, c);
             }
             c if is_uri_char(c) => out.push(c),
             c => push_percent_encoded(out, c),

@@ -1441,37 +1441,243 @@ async fn prompt_timeout_cancels_pending_elicitation() {
     assert!(client.list_questions(None).await.expect("list").is_empty());
 }
 
-#[test]
-fn request_origin_drop_does_not_clear_a_newer_registration() {
-    use crate::acp::transport::{RequestOrigin, RequestOriginEntry, RequestOrigins};
-    use std::sync::Mutex;
-    let origins: RequestOrigins = Arc::new(Mutex::new(std::collections::HashMap::new()));
-    origins.lock().unwrap().insert(
-        "1".to_string(),
-        RequestOriginEntry {
-            session_id: "ses_old".into(),
-            token: 1,
-        },
+#[tokio::test]
+async fn optional_only_form_submit_absorbs_a_prefilled_input_edit() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "可选备注",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "note": { "type": "string", "title": "备注", "default": "x" }
+            }
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[("chat_own", &session, &project_text)],
+    )
+    .await;
+    trigger(&client, &session, "msg_optional_edit").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_own").await;
+    let card = &cards[0];
+    let text = card_text(card);
+    assert!(text.contains("默认：x"), "{text}");
+    assert!(
+        crate::bridge::test_support::card_tags(card, crate::bridge::test_support::ElementTag::Input,)
+            .iter()
+            .any(|input| input["default_value"] == json!("x")),
+        "the typed input is prefilled with the default: {card}"
     );
-    let old = RequestOrigin {
-        origins: Arc::clone(&origins),
-        id: "1".into(),
-        token: 1,
-    };
-    origins.lock().unwrap().insert(
-        "1".to_string(),
-        RequestOriginEntry {
-            session_id: "ses_new".into(),
-            token: 2,
-        },
-    );
-    drop(old);
-    let entry = origins
+    let mut submit = button_with_reply(card, "submit");
+    submit["answer"] = json!("y");
+    submit["form_value"] = json!({ "custom_0": "y" });
+    let message_id = app
+        .question
+        .sent_cards
         .lock()
-        .unwrap()
-        .get("1")
-        .cloned()
-        .expect("newer origin survives");
-    assert_eq!(entry.session_id, "ses_new");
-    assert_eq!(entry.token, 2);
+        .await
+        .get(&pending[0].id)
+        .expect("standalone form record")
+        .message_id
+        .clone();
+    app.host_action_on_message(submit, &message_id)
+        .await
+        .expect("submit edited value");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "accept", "content": { "note": "y" } }),
+        "the edited value replaces the default: {responses:?}"
+    );
+}
+
+#[tokio::test]
+async fn optional_only_form_submit_absorbs_an_empty_optional_input_edit() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "可选说明",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "note": { "type": "string", "title": "说明" }
+            }
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[("chat_own", &session, &project_text)],
+    )
+    .await;
+    trigger(&client, &session, "msg_optional_empty_edit").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_own").await;
+    let mut submit = button_with_reply(&cards[0], "submit");
+    submit["form_value"] = json!({ "custom_0": "typed answer" });
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("standalone form record")
+        .message_id
+        .clone();
+    app.host_action_on_message(submit, &message_id)
+        .await
+        .expect("submit typed value");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "accept", "content": { "note": "typed answer" } }),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
+async fn resume_request_scoped_elicitation_routes_to_initiating_chat() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "method": "elicitation/create",
+        "params": {
+            "requestId": "{{requestId}}",
+            "mode": "form",
+            "message": "恢复确认",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "ok": { "type": "boolean", "title": "确认" } }
+            }
+        }
+    });
+    let args = vec![
+        "--session-capability".to_string(),
+        "resume".to_string(),
+        "--client-request-trigger".to_string(),
+        "session/resume".to_string(),
+        "--client-request".to_string(),
+        request.to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[
+            ("chat_main", "ses_main", &project_text),
+            ("chat_initiator", &session, &project_text),
+        ],
+    )
+    .await;
+    client.restart_server().await.expect("restart");
+    client
+        .session_info(&session, None)
+        .await
+        .expect("session resume restore");
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    assert_eq!(pending[0].scope, RequestScope::Request);
+    assert_eq!(pending[0].session_id, session);
+    sweep_questions(&app).await;
+    assert_eq!(
+        all_card_targets(&platform).await,
+        vec!["chat_initiator".to_string()]
+    );
+    client
+        .reject_question(&session, &pending[0].id, None)
+        .await
+        .expect("cleanup");
+}
+
+#[tokio::test]
+async fn delete_request_scoped_elicitation_registers_origin_and_routes() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "method": "elicitation/create",
+        "params": {
+            "requestId": "{{requestId}}",
+            "mode": "form",
+            "message": "删除确认",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "ok": { "type": "boolean", "title": "确认" } }
+            }
+        }
+    });
+    let args = vec![
+        "--session-capability".to_string(),
+        "delete".to_string(),
+        "--client-request-trigger".to_string(),
+        "session/delete".to_string(),
+        "--client-request".to_string(),
+        request.to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[
+            ("chat_main", "ses_main", &project_text),
+            ("chat_initiator", &session, &project_text),
+        ],
+    )
+    .await;
+    client.delete_session(&session).await.expect("delete request");
+    let pending = wait_questions(&client, None, 1).await;
+    assert_eq!(pending[0].scope, RequestScope::Request);
+    assert_eq!(
+        pending[0].session_id, session,
+        "delete request still carries its initiating Session"
+    );
+    sweep_questions(&app).await;
+    assert_eq!(
+        all_card_targets(&platform).await,
+        vec!["chat_initiator".to_string()]
+    );
+    client
+        .cancel_question(&session, &pending[0].id, None)
+        .await
+        .expect("cleanup");
+}
+
+#[test]
+fn request_origin_respawn_id_reuse_does_not_clear_new_registration() {
+    use crate::acp::transport::RequestOrigins;
+    let origins: RequestOrigins = Default::default();
+    // Both generations reuse outgoing id 1, as a respawn restarts ids at 1;
+    // the registry's shared token allocator gives the second a distinct token.
+    let old = origins.register(1, "ses_old".into());
+    let _new = origins.register(1, "ses_new".into());
+    drop(old);
+    assert_eq!(
+        origins.lookup("1").as_deref(),
+        Some("ses_new"),
+        "the old generation's drop must not clear the newer registration"
+    );
 }

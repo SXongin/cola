@@ -246,19 +246,11 @@ impl AcpHost {
                 }
             }
             ElicitationScope::Request(request_id) => {
-                let neutral = arrival
-                    .origin_session
-                    .clone()
-                    .or_else(|| {
-                        request_id.as_deref().and_then(|id| {
-                            self.request_origins
-                                .lock()
-                                .expect("acp request origins")
-                                .get(id)
-                                .map(|entry| entry.session_id.clone())
-                        })
-                    })
-                    .filter(|neutral| self.sessions.contains(neutral));
+                let neutral = arrival.origin_session.clone().or_else(|| {
+                    request_id
+                        .as_deref()
+                        .and_then(|id| self.request_origins.lookup(id))
+                });
                 (RequestScope::Request, neutral)
             }
         };
@@ -335,9 +327,13 @@ impl AcpHost {
                 if request.session_id.is_empty() {
                     request.scope == RequestScope::Request
                 } else {
-                    self.sessions
-                        .session_info(&request.session_id)
-                        .is_some_and(|info| directories_match(&info.directory, directory))
+                    match self.sessions.session_info(&request.session_id) {
+                        Some(info) => directories_match(&info.directory, directory),
+                        // A request-scoped elicitation can outlive the local
+                        // session record (e.g. during session/delete); keep it
+                        // listable so its initiating Chat still receives it.
+                        None => request.is_request(),
+                    }
                 }
             })
             .collect()
@@ -540,13 +536,7 @@ impl AcpHost {
                 Some(Value::Number(id)) => Some(id.to_string()),
                 _ => None,
             };
-            let origin_session = request_id.and_then(|id| {
-                self.request_origins
-                    .lock()
-                    .expect("acp request origins")
-                    .get(&id)
-                    .map(|entry| entry.session_id.clone())
-            });
+            let origin_session = request_id.and_then(|id| self.request_origins.lookup(&id));
             return RequestArrival {
                 epoch: self.cancel_clock.load(Ordering::SeqCst),
                 origin_session,

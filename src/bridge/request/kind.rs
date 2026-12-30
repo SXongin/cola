@@ -240,7 +240,7 @@ pub trait RequestKind: Send + Sync {
     /// Build the standalone interactive card (used when no streaming card hosts
     /// the request inline). The flow supplies the companion delivery a
     /// permission's summary needs.
-    fn build_card(&self, flow: &RequestFlow, req: &PendingRequest, dir: &str) -> serde_json::Value;
+    async fn build_card(&self, flow: &RequestFlow, req: &PendingRequest, dir: &str) -> serde_json::Value;
 
     /// The description shown on the card when it is marked stale (resolved by
     /// another client). The flow supplies the companion delivery.
@@ -430,7 +430,7 @@ impl RequestKind for PermissionKind {
         Turn::add_permission_with_companion_locked(cards, host, p, dir, companion, asked_at).await
     }
 
-    fn build_card(&self, flow: &RequestFlow, req: &PendingRequest, dir: &str) -> serde_json::Value {
+    async fn build_card(&self, flow: &RequestFlow, req: &PendingRequest, dir: &str) -> serde_json::Value {
         let PendingRequest::Permission(p) = req else {
             return serde_json::json!({});
         };
@@ -1388,7 +1388,7 @@ impl RequestKind for QuestionKind {
         Turn::add_question_locked(cards, host, q, dir, &paint, asked_at).await
     }
 
-    fn build_card(&self, flow: &RequestFlow, req: &PendingRequest, dir: &str) -> serde_json::Value {
+    async fn build_card(&self, flow: &RequestFlow, req: &PendingRequest, dir: &str) -> serde_json::Value {
         let PendingRequest::Question(q) = req else {
             return serde_json::json!({});
         };
@@ -1402,7 +1402,10 @@ impl RequestKind for QuestionKind {
         if !q.is_location() && q.uncollectable.is_some() {
             return crate::feishu::card::question::build_uncollectable_card(q, dir);
         }
-        let paint = crate::bridge::question::QuestionPaint::blank(q.questions.len());
+        let paint = flow
+            .with_question_state(&q.id, |state| state.paint())
+            .await
+            .unwrap_or_else(|| crate::bridge::question::QuestionPaint::blank(q.questions.len()));
         question_surface(flow, q, dir, &paint)
     }
 
@@ -1471,6 +1474,23 @@ impl RequestKind for QuestionKind {
             "accept" | "decline" | "cancel" => url_elicitation_click(flow, handles, &click).await,
             _ => None,
         }
+    }
+}
+
+/// Choose the standalone card body: a permission fallback card when the
+/// delivery proof changed, else the kind's own card builder.
+pub(super) async fn surface_card(
+    flow: &super::flow::RequestFlow,
+    fallback_summary: Option<&String>,
+    fallback_loss: crate::feishu::card::permission::FallbackLoss,
+    req: &PendingRequest,
+    dir: &str,
+) -> serde_json::Value {
+    match (fallback_summary, req) {
+        (Some(summary), PendingRequest::Permission(p)) => {
+            super::flow::fallback_permission_card(p, dir, summary, fallback_loss)
+        }
+        _ => flow.kind().build_card(flow, req, dir).await,
     }
 }
 

@@ -591,6 +591,10 @@ fn persisted_field_value(field: &crate::backend::types::QuestionInfo, value: &st
 }
 
 impl RequestFlow {
+    pub(super) fn kind(&self) -> &dyn RequestKind {
+        self.kind.as_ref()
+    }
+
     pub fn new(kind: Box<dyn RequestKind>, surfaces: Arc<Surfaces>) -> Self {
         // Hydrate this kind's half of the persisted record: the standalone
         // cards it sent and the requests whose surfaces the next sweep must
@@ -2570,12 +2574,7 @@ impl RequestFlow {
                 return false;
             }
         }
-        let card = match (&fallback_summary, req) {
-            (Some(summary), PendingRequest::Permission(p)) => {
-                fallback_permission_card(p, dir, summary, fallback_loss)
-            }
-            _ => self.kind.build_card(self, req, dir),
-        };
+        let card = super::kind::surface_card(self, fallback_summary.as_ref(), fallback_loss, req, dir).await;
         // Reply to the message that triggered the prompt for this session; fall
         // back to sending into the chat when the accumulator is gone (e.g.
         // after a cola restart). Sub-task sessions resolve up the parent chain;
@@ -4316,7 +4315,7 @@ pub(crate) async fn reject_leftovers_for_turn(
 /// The fallback card for a permission whose full target no companion lane
 /// delivered, built from its recorded summary. One helper, so the surfacing
 /// path and every rebuild ask the same builder for the same surface.
-fn fallback_permission_card(
+pub(super) fn fallback_permission_card(
     p: &crate::backend::types::PermissionRequest,
     dir: &str,
     summary: &str,

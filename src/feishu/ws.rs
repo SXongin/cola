@@ -829,6 +829,13 @@ pub(crate) fn extract_card_action_value(payload: &[u8]) -> Option<serde_json::Va
                 }
             }
         }
+        // The blank bottom submit can carry typed text (including an empty box
+        // that cleared a prefilled default); keep the keyed input so the
+        // handler can absorb the exact field edit instead of falling back to
+        // the snapshot's unanswered default.
+        if val.get("reply").and_then(|v| v.as_str()) == Some("submit") {
+            val["form_value"] = serde_json::Value::Object(fv.clone());
+        }
         // `/switch` / `/dir` / `/sub` / `/skill` card search: the typed keyword
         // from the search input.
         let is_search = val.get("op").and_then(|v| v.as_str()) == Some("search")
@@ -1624,6 +1631,32 @@ mod tests {
         assert_eq!(value["answer"], "自己写的答案");
         assert_eq!(value["question_index"], 0);
         assert_eq!(value["request_id"], "que_1");
+    }
+
+    /// The blank bottom submit preserves the keyed `form_value` beside the
+    /// convenience `answer`, so the handler can absorb the exact edited field
+    /// even when its text is empty.
+    #[test]
+    fn a_blank_submit_forwards_its_keyed_form_value() {
+        let payload = r#"{
+            "schema": "2.0",
+            "event": {
+                "action": {
+                    "tag": "button",
+                    "value": {
+                        "action": "question",
+                        "reply": "submit",
+                        "request_id": "que_1",
+                        "session_id": "ses_1"
+                    },
+                    "form_value": { "custom_0": "改过的值" }
+                }
+            }
+        }"#;
+        let value = extract_card_action_value(payload.as_bytes()).expect("value extracted");
+        assert_eq!(value["reply"], "submit");
+        assert_eq!(value["form_value"]["custom_0"], "改过的值");
+        assert_eq!(value["answer"], "改过的值");
     }
 
     /// A switch between questions is a form SUBMIT, so it may carry no
