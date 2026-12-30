@@ -161,6 +161,11 @@ struct ProcessShared {
     closed_notify: tokio::sync::Notify,
     next_id: AtomicU64,
     outgoing: mpsc::Sender<OutgoingFrame>,
+    /// Permission-request response tasks currently in flight, keyed by wire
+    /// session id. A session control frame waits for the count to reach zero so
+    /// its cancelled permission responses are already queued before it.
+    inbound_permissions: Mutex<HashMap<String, usize>>,
+    inbound_permissions_notify: tokio::sync::Notify,
     notifications: NotificationHandler,
     requests: RequestHandler,
 }
@@ -197,6 +202,44 @@ impl ProcessShared {
 
     fn pending_count(&self) -> usize {
         self.pending.lock().expect("acp pending requests").len()
+    }
+}
+
+/// One in-flight permission-request response task, counted against its wire
+/// session until its response frame has been queued for the writer.
+struct ActivePermissionResponse {
+    shared: Arc<ProcessShared>,
+    session_id: String,
+}
+
+impl ActivePermissionResponse {
+    fn begin(shared: Arc<ProcessShared>, session_id: String) -> Self {
+        *shared
+            .inbound_permissions
+            .lock()
+            .expect("acp inbound permissions")
+            .entry(session_id.clone())
+            .or_default() += 1;
+        Self { shared, session_id }
+    }
+}
+
+impl Drop for ActivePermissionResponse {
+    fn drop(&mut self) {
+        {
+            let mut active = self
+                .shared
+                .inbound_permissions
+                .lock()
+                .expect("acp inbound permissions");
+            if let Some(count) = active.get_mut(&self.session_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    active.remove(&self.session_id);
+                }
+            }
+        }
+        self.shared.inbound_permissions_notify.notify_waiters();
     }
 }
 
@@ -331,6 +374,8 @@ impl AcpProcess {
             closed_notify: tokio::sync::Notify::new(),
             next_id: AtomicU64::new(1),
             outgoing,
+            inbound_permissions: Mutex::new(HashMap::new()),
+            inbound_permissions_notify: tokio::sync::Notify::new(),
             notifications,
             requests,
         });
@@ -362,6 +407,30 @@ impl AcpProcess {
         params: Value,
         timeout: Duration,
     ) -> Result<AcpRequest> {
+        self.start_request_inner(method, params, None, timeout).await
+    }
+
+    /// Queue one JSON-RPC request after every in-flight permission response for
+    /// `permissions_session` has been queued, so a session control frame cannot
+    /// overtake its cancelled permission responses.
+    pub(crate) async fn start_request_after_permissions(
+        &self,
+        method: &str,
+        params: Value,
+        permissions_session: &str,
+        timeout: Duration,
+    ) -> Result<AcpRequest> {
+        self.start_request_inner(method, params, Some(permissions_session), timeout)
+            .await
+    }
+
+    async fn start_request_inner(
+        &self,
+        method: &str,
+        params: Value,
+        permissions_session: Option<&str>,
+        timeout: Duration,
+    ) -> Result<AcpRequest> {
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
         let (reply, response) = oneshot::channel();
         {
@@ -384,26 +453,35 @@ impl AcpProcess {
             shared: Arc::clone(&self.shared),
             id,
         };
-        let frame = OutgoingFrame::plain(json!({
+        let frame = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
-        }));
-        match tokio::time::timeout(timeout, self.shared.outgoing.send(frame)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
-                return Err(AcpError::NotRunning {
-                    command: self.shared.command.clone(),
-                    detail: "the outgoing queue closed".to_string(),
-                });
+        });
+        match permissions_session {
+            Some(session) => {
+                self.enqueue_after_permission_responses(frame, session, method, timeout)
+                    .await?;
             }
-            Err(_) => {
-                return Err(AcpError::Timeout {
-                    command: self.shared.command.clone(),
-                    method: method.to_string(),
-                    millis: timeout.as_millis(),
-                });
+            None => {
+                let frame = OutgoingFrame::plain(frame);
+                match tokio::time::timeout(timeout, self.shared.outgoing.send(frame)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => {
+                        return Err(AcpError::NotRunning {
+                            command: self.shared.command.clone(),
+                            detail: "the outgoing queue closed".to_string(),
+                        });
+                    }
+                    Err(_) => {
+                        return Err(AcpError::Timeout {
+                            command: self.shared.command.clone(),
+                            method: method.to_string(),
+                            millis: timeout.as_millis(),
+                        });
+                    }
+                }
             }
         }
         Ok(AcpRequest {
@@ -412,6 +490,79 @@ impl AcpProcess {
             response,
             _pending: entry,
         })
+    }
+
+    async fn enqueue_after_permission_responses(
+        &self,
+        frame: Value,
+        permissions_session: &str,
+        method: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.shared.closed.load(Ordering::SeqCst) {
+                return Err(AcpError::NotRunning {
+                    command: self.shared.command.clone(),
+                    detail: self.shared.current_close_detail(),
+                });
+            }
+            let permit =
+                match tokio::time::timeout_at(deadline, self.shared.outgoing.clone().reserve_owned()).await {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => {
+                        return Err(AcpError::NotRunning {
+                            command: self.shared.command.clone(),
+                            detail: "the outgoing queue closed".to_string(),
+                        });
+                    }
+                    Err(_) => {
+                        return Err(AcpError::Timeout {
+                            command: self.shared.command.clone(),
+                            method: method.to_string(),
+                            millis: timeout.as_millis(),
+                        });
+                    }
+                };
+            {
+                let active = self
+                    .shared
+                    .inbound_permissions
+                    .lock()
+                    .expect("acp inbound permissions");
+                if active.get(permissions_session).copied().unwrap_or(0) == 0 {
+                    if self.shared.closed.load(Ordering::SeqCst) {
+                        return Err(AcpError::NotRunning {
+                            command: self.shared.command.clone(),
+                            detail: self.shared.current_close_detail(),
+                        });
+                    }
+                    permit.send(OutgoingFrame::plain(frame.clone()));
+                    return Ok(());
+                }
+            }
+            let notified = self.shared.inbound_permissions_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let count = {
+                let active = self
+                    .shared
+                    .inbound_permissions
+                    .lock()
+                    .expect("acp inbound permissions");
+                active.get(permissions_session).copied().unwrap_or(0)
+            };
+            if count == 0 {
+                continue;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Err(AcpError::Timeout {
+                    command: self.shared.command.clone(),
+                    method: method.to_string(),
+                    millis: timeout.as_millis(),
+                });
+            }
+        }
     }
 
     /// Send one JSON-RPC request and await its response within the default
@@ -453,32 +604,28 @@ impl AcpProcess {
         }
     }
 
-    /// Send one JSON-RPC notification (no response expected), bounded by
-    /// `timeout` while admitting to the outgoing queue.
-    pub(crate) async fn notify(&self, method: &str, params: Value, timeout: Duration) -> Result<()> {
+    /// Send one JSON-RPC notification after every in-flight permission
+    /// response for `permissions_session` has been queued.
+    pub(crate) async fn notify_after_permissions(
+        &self,
+        method: &str,
+        params: Value,
+        permissions_session: &str,
+        timeout: Duration,
+    ) -> Result<()> {
         if self.shared.closed.load(Ordering::SeqCst) {
             return Err(AcpError::NotRunning {
                 command: self.shared.command.clone(),
                 detail: self.shared.current_close_detail(),
             });
         }
-        let frame = OutgoingFrame::plain(json!({
+        let frame = json!({
             "jsonrpc": "2.0",
             "method": method,
             "params": params,
-        }));
-        match tokio::time::timeout(timeout, self.shared.outgoing.send(frame)).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err(AcpError::NotRunning {
-                command: self.shared.command.clone(),
-                detail: "the outgoing queue closed".to_string(),
-            }),
-            Err(_) => Err(AcpError::Timeout {
-                command: self.shared.command.clone(),
-                method: method.to_string(),
-                millis: timeout.as_millis(),
-            }),
-        }
+        });
+        self.enqueue_after_permission_responses(frame, permissions_session, method, timeout)
+            .await
     }
 
     /// Whether the spawned process is still alive and its stream open.
@@ -1113,6 +1260,62 @@ async fn read_loop(stdout: ChildStdout, shared: Weak<ProcessShared>) {
     }
 }
 
+fn spawn_inbound_request(shared: &Arc<ProcessShared>, id: Value, method: &str, params: Value) {
+    let arrival = (shared.requests.arrival)(method, &params);
+    let (delivery, ack) = ResponseDelivery::channel();
+    let permission_guard = (method == "session/request_permission")
+        .then(|| {
+            params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .flatten()
+        .map(|session_id| ActivePermissionResponse::begin(Arc::clone(shared), session_id));
+    let future = (shared.requests.handle)(id.clone(), method.to_string(), params, arrival, delivery);
+    let sender = shared.outgoing.clone();
+    let command = shared.command.clone();
+    let shared = Arc::downgrade(shared);
+    tokio::spawn(async move {
+        let _permission_guard = permission_guard;
+        let result = future.await;
+        let response = match result {
+            Ok(result) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result,
+            }),
+            Err(error) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": error.code, "message": error.message },
+            }),
+        };
+        let closed = match shared.upgrade() {
+            Some(shared) if shared.closed.load(Ordering::SeqCst) => Some(shared.current_close_detail()),
+            Some(_) => None,
+            None => Some("ACP agent process dropped".to_string()),
+        };
+        if let Some(detail) = closed {
+            tracing::debug!(
+                "ACP agent `{command}` connection closed before a client response could be sent: {detail}"
+            );
+            let _ = ack.send(Err(detail));
+            return;
+        }
+        if let Err(error) = sender.send(OutgoingFrame::acknowledged(response, ack)).await {
+            let detail = shared
+                .upgrade()
+                .map(|shared| shared.current_close_detail())
+                .unwrap_or_else(|| "ACP agent process dropped".to_string());
+            tracing::debug!(
+                "ACP agent `{command}` connection closed before a client response could be sent: {detail}"
+            );
+            error.0.resolve(Err(detail));
+        }
+    });
+}
+
 fn handle_inbound(shared: &Weak<ProcessShared>, object: &serde_json::Map<String, Value>) {
     let Some(shared) = shared.upgrade() else {
         return;
@@ -1122,51 +1325,7 @@ fn handle_inbound(shared: &Weak<ProcessShared>, object: &serde_json::Map<String,
         let method_log = bounded_log_snippet(method, MAX_DEBUG_LOG_SNIPPET_BYTES);
         if let Some(id) = id_value.clone() {
             let params = object.get("params").cloned().unwrap_or(Value::Null);
-            let arrival = (shared.requests.arrival)(method, &params);
-            let (delivery, ack) = ResponseDelivery::channel();
-            let future = (shared.requests.handle)(id.clone(), method.to_string(), params, arrival, delivery);
-            let sender = shared.outgoing.clone();
-            let command = shared.command.clone();
-            let shared = Arc::downgrade(&shared);
-            tokio::spawn(async move {
-                let result = future.await;
-                let response = match result {
-                    Ok(result) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": result,
-                    }),
-                    Err(error) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": error.code, "message": error.message },
-                    }),
-                };
-                let closed = match shared.upgrade() {
-                    Some(shared) if shared.closed.load(Ordering::SeqCst) => {
-                        Some(shared.current_close_detail())
-                    }
-                    Some(_) => None,
-                    None => Some("ACP agent process dropped".to_string()),
-                };
-                if let Some(detail) = closed {
-                    tracing::debug!(
-                        "ACP agent `{command}` connection closed before a client response could be sent: {detail}"
-                    );
-                    let _ = ack.send(Err(detail));
-                    return;
-                }
-                if let Err(error) = sender.send(OutgoingFrame::acknowledged(response, ack)).await {
-                    let detail = shared
-                        .upgrade()
-                        .map(|shared| shared.current_close_detail())
-                        .unwrap_or_else(|| "ACP agent process dropped".to_string());
-                    tracing::debug!(
-                        "ACP agent `{command}` connection closed before a client response could be sent: {detail}"
-                    );
-                    error.0.resolve(Err(detail));
-                }
-            });
+            spawn_inbound_request(&shared, id, method, params);
         } else {
             let params = object
                 .get("params")

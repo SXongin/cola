@@ -368,6 +368,71 @@ async fn session_cancel_cancels_every_pending_agent_permission() {
     assert_cancelled_responses_before_request(&fake, 2, "session/cancel");
 }
 
+/// A permission frame that arrives while the session cancellation window is
+/// already open (after the first drain sent its answer and while the handler is
+/// gated) is answered cancelled immediately, and its response is delivered
+/// before `session/cancel`.
+#[tokio::test]
+async fn permission_arriving_during_session_cancel_window_is_cancelled_before_cancel() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let first = permission_params(custom_options());
+    let mut second = permission_params(custom_options());
+    second["toolCall"]["toolCallId"] = json!("call_second_cancel");
+    let mut args = script_args(&[
+        ("session/request_permission", first),
+        ("session/request_permission", second),
+    ]);
+    args.push("--client-request-force-on".to_string());
+    args.push("session/list".to_string());
+    args.push("--session-capability".to_string());
+    args.push("list".to_string());
+    args.push("--prompt-wait-for-cancel".to_string());
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_perm_cancel_window").await;
+    let _ = wait_pending(&client, 1).await;
+
+    let (reached, release) = arm_permission_gate(&client).await;
+    let interrupt = client.interrupt(&session);
+    tokio::pin!(interrupt);
+    tokio::select! {
+        result = &mut interrupt => {
+            panic!("interrupt completed while the permission handler was still gated: {result:?}")
+        }
+        reached = reached => reached.expect("permission handler reached the gate"),
+    }
+
+    client
+        .list_sessions(SessionListQuery::default())
+        .await
+        .expect("session/list triggers the second permission while the window is open");
+    wait_until("second permission cancelled during window", || async {
+        (fake
+            .client_responses()
+            .iter()
+            .filter(|response| response["result"]["outcome"] == json!("cancelled"))
+            .count()
+            == 1)
+            .then_some(())
+    })
+    .await;
+    release.send(()).expect("release the permission handler gate");
+    interrupt.await.expect("cancel the session");
+
+    let responses = fake.wait_for_client_responses(2).await;
+    for response in &responses {
+        assert_eq!(
+            response["result"],
+            json!({ "outcome": "cancelled" }),
+            "both permissions answer cancelled: {response:?}"
+        );
+    }
+    fake.wait_for_requests("session/cancel", 1).await;
+    assert_cancelled_responses_before_request(&fake, 2, "session/cancel");
+}
+
 #[tokio::test]
 async fn session_close_cancels_every_pending_agent_permission() {
     let fake = FakeAcpAgent::new();
@@ -951,6 +1016,79 @@ async fn cancel_session_permissions_fails_fast_when_transport_delivery_is_lost()
         .expect("permission handler task")
         .expect("cancelled result");
     assert_eq!(result, json!({ "outcome": "cancelled" }));
+}
+
+/// The same cancellation window covers `session/close`: a permission arriving
+/// while the first drain is waiting on its gated handler is answered cancelled
+/// and delivered before the `session/close` frame.
+#[tokio::test]
+async fn permission_arriving_during_session_close_window_is_cancelled_before_close() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let first = permission_params(custom_options());
+    let mut second = permission_params(custom_options());
+    second["toolCall"]["toolCallId"] = json!("call_second_close");
+    let mut args = script_args(&[
+        ("session/request_permission", first),
+        ("session/request_permission", second),
+    ]);
+    args.push("--client-request-trigger".to_string());
+    args.push("session/set_title".to_string());
+    args.push("--client-request-force-on".to_string());
+    args.push("session/list".to_string());
+    for capability in ["title", "close", "list"] {
+        args.push("--session-capability".to_string());
+        args.push(capability.to_string());
+    }
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    client
+        .update_session_title(&session, "Named session")
+        .await
+        .expect("title request triggers the first permission");
+    let _ = wait_pending(&client, 1).await;
+
+    let (reached, release) = arm_permission_gate(&client).await;
+    let close = client.release_idle_session(&session);
+    tokio::pin!(close);
+    tokio::select! {
+        result = &mut close => {
+            panic!("close completed while the permission handler was still gated: {result:?}")
+        }
+        reached = reached => reached.expect("permission handler reached the gate"),
+    }
+
+    client
+        .list_sessions(SessionListQuery::default())
+        .await
+        .expect("session/list triggers the second permission while the window is open");
+    wait_until("second permission cancelled during close window", || async {
+        (fake
+            .client_responses()
+            .iter()
+            .filter(|response| response["result"]["outcome"] == json!("cancelled"))
+            .count()
+            == 1)
+            .then_some(())
+    })
+    .await;
+    release.send(()).expect("release the permission handler gate");
+    assert!(
+        close.await.expect("idle close"),
+        "the idle session with pending permissions still closes"
+    );
+
+    let responses = fake.wait_for_client_responses(2).await;
+    for response in &responses {
+        assert_eq!(
+            response["result"],
+            json!({ "outcome": "cancelled" }),
+            "both permissions answer cancelled: {response:?}"
+        );
+    }
+    fake.wait_for_requests("session/close", 1).await;
+    assert_cancelled_responses_before_request(&fake, 2, "session/close");
 }
 
 /// A `session/request_permission` frame is stamped at transport arrival. If

@@ -51,6 +51,15 @@ struct PendingPermission {
     delivery: ResponseDelivery,
 }
 
+/// One open cancellation window for a Session. New permission requests that
+/// arrive while it is open are answered `cancelled` immediately and their
+/// response deliveries are tracked here so the cancellation caller can await
+/// them before sending `session/cancel` or `session/close`.
+#[derive(Default)]
+struct CancellingSession {
+    deliveries: Vec<(String, ResponseDelivery)>,
+}
+
 #[derive(Default)]
 struct Confirmations {
     pending: BTreeMap<String, PendingPermission>,
@@ -64,6 +73,7 @@ struct Confirmations {
     /// handler whose route was already detached/abandoned still answers
     /// `cancelled` instead of failing session resolution.
     wire_cancel_epochs: HashMap<String, u64>,
+    cancelling: HashMap<String, CancellingSession>,
 }
 
 /// A random namespace for one ACP Agent Client connection. Cola persists
@@ -293,45 +303,144 @@ impl AcpHost {
         await_permission_delivery(request_id, pending.delivery).await
     }
 
-    /// Cancel every pending permission for one Session: ACP requires each
-    /// pending `session/request_permission` to receive the cancelled outcome
-    /// when the Session is cancelled or closed.
+    /// Open a cancellation window for `session_id`: any permission arriving
+    /// until [`Self::finish_cancellation_window`] is answered `cancelled`
+    /// immediately instead of being admitted pending. Returns whether this call
+    /// created the window.
+    pub(crate) fn begin_cancellation_window(&self, session_id: &str) -> bool {
+        let mut state = self.confirmations.lock().expect("acp host confirmations");
+        let epoch = self.cancel_clock.fetch_add(1, Ordering::SeqCst) + 1;
+        state.cancel_epochs.insert(session_id.to_string(), epoch);
+        if let Some((wire_id, _)) = self.sessions.identity(session_id) {
+            state.wire_cancel_epochs.insert(wire_id, epoch);
+        }
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            state.cancelling.entry(session_id.to_string())
+        {
+            entry.insert(CancellingSession::default());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancel every pending (or newly arrived, while the window is open)
+    /// permission for one Session and await its cancelled response delivery.
     pub(crate) async fn cancel_session_permissions(&self, session_id: &str) -> Result<usize, BridgeError> {
-        let drained: Vec<(String, PendingPermission)> = {
-            let mut state = self.confirmations.lock().expect("acp host confirmations");
-            let epoch = self.cancel_clock.fetch_add(1, Ordering::SeqCst) + 1;
-            state.cancel_epochs.insert(session_id.to_string(), epoch);
-            if let Some((wire_id, _)) = self.sessions.identity(session_id) {
-                state.wire_cancel_epochs.insert(wire_id, epoch);
+        let owns_window = !self
+            .confirmations
+            .lock()
+            .expect("acp host confirmations")
+            .cancelling
+            .contains_key(session_id);
+        if owns_window {
+            self.begin_cancellation_window(session_id);
+        }
+        let drained = self.drain_cancelled_permissions(session_id).await;
+        if !owns_window {
+            return drained;
+        }
+        let finished = self.finish_cancellation_window(session_id).await;
+        match (drained, finished) {
+            (Err(error), _) => Err(error),
+            (Ok(count), Err(error)) => {
+                let _ = count;
+                Err(error)
             }
-            let ids: Vec<String> = state
-                .pending
-                .iter()
-                .filter(|(_, pending)| pending.request.session_id.as_deref() == Some(session_id))
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| {
-                    let pending = state.pending.remove(&id)?;
-                    Some((id, pending))
-                })
-                .collect()
-        };
-        let count = drained.len();
-        let deliveries = drained.into_iter().map(|(request_id, pending)| async move {
-            let cancelled = deliver_cancel(pending.responder, &request_id);
-            let delivered = await_permission_delivery(&request_id, pending.delivery).await;
-            cancelled.and(delivered)
-        });
+            (Ok(count), Ok(_)) => Ok(count),
+        }
+    }
+
+    /// Close a cancellation window once the session control frame has been
+    /// sent/settled, awaiting any late cancelled responses tracked meanwhile.
+    pub(crate) async fn finish_cancellation_window(&self, session_id: &str) -> Result<usize, BridgeError> {
+        let mut total = 0usize;
         let mut first_error = None;
-        for result in futures_util::future::join_all(deliveries).await {
-            if let Err(error) = result {
-                first_error.get_or_insert(error);
+        loop {
+            let tracked = {
+                let mut state = self.confirmations.lock().expect("acp host confirmations");
+                match state.cancelling.get_mut(session_id) {
+                    None => None,
+                    Some(entry) if entry.deliveries.is_empty() => {
+                        state.cancelling.remove(session_id);
+                        None
+                    }
+                    Some(entry) => Some(std::mem::take(&mut entry.deliveries)),
+                }
+            };
+            let Some(tracked) = tracked else {
+                return match first_error {
+                    Some(error) => Err(error),
+                    None => Ok(total),
+                };
+            };
+            total += tracked.len();
+            let results = futures_util::future::join_all(
+                tracked.into_iter().map(|(request_id, delivery)| async move {
+                    await_permission_delivery(&request_id, delivery).await
+                }),
+            )
+            .await;
+            for result in results {
+                if let Err(error) = result {
+                    first_error.get_or_insert(error);
+                }
             }
         }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(count),
+    }
+
+    async fn drain_cancelled_permissions(&self, session_id: &str) -> Result<usize, BridgeError> {
+        let mut total = 0usize;
+        let mut first_error = None;
+        loop {
+            let (pending, tracked) = {
+                let mut state = self.confirmations.lock().expect("acp host confirmations");
+                let ids: Vec<String> = state
+                    .pending
+                    .iter()
+                    .filter(|(_, pending)| pending.request.session_id.as_deref() == Some(session_id))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                let pending: Vec<(String, PendingPermission)> = ids
+                    .into_iter()
+                    .filter_map(|id| {
+                        let pending = state.pending.remove(&id)?;
+                        Some((id, pending))
+                    })
+                    .collect();
+                let tracked = state
+                    .cancelling
+                    .get_mut(session_id)
+                    .map(|entry| std::mem::take(&mut entry.deliveries))
+                    .unwrap_or_default();
+                (pending, tracked)
+            };
+            let batch = pending.len() + tracked.len();
+            if batch == 0 {
+                return match first_error {
+                    Some(error) => Err(error),
+                    None => Ok(total),
+                };
+            }
+            total += batch;
+            let pending_results =
+                futures_util::future::join_all(pending.into_iter().map(|(request_id, pending)| async move {
+                    let cancelled = deliver_cancel(pending.responder, &request_id);
+                    let delivered = await_permission_delivery(&request_id, pending.delivery).await;
+                    cancelled.and(delivered)
+                }));
+            let tracked_results = futures_util::future::join_all(
+                tracked.into_iter().map(|(request_id, delivery)| async move {
+                    await_permission_delivery(&request_id, delivery).await
+                }),
+            );
+            let (pending_results, tracked_results) =
+                futures_util::future::join(pending_results, tracked_results).await;
+            for result in pending_results.into_iter().chain(tracked_results) {
+                if let Err(error) = result {
+                    first_error.get_or_insert(error);
+                }
+            }
         }
     }
 
@@ -347,6 +456,7 @@ impl AcpHost {
             let mut state = self.confirmations.lock().expect("acp host confirmations");
             state.closed = true;
             state.pending.clear();
+            state.cancelling.clear();
         }
         self.terminals.shutdown_all().await;
     }
@@ -392,55 +502,20 @@ impl AcpHost {
                 return StartedPermission::Immediate(Err(error));
             }
         };
-        let options = match parse_permission_options(object.get("options")) {
-            Ok(options) => options,
+        let request = match self.build_permission_request(&session_id, object) {
+            Ok(request) => request,
             Err(error) => return StartedPermission::Immediate(Err(error)),
         };
-        let tool_call = match object.get("toolCall").filter(|value| value.is_object()) {
-            Some(tool_call) => tool_call,
-            None => {
-                return StartedPermission::Immediate(Err(RpcError::invalid_params(
-                    "missing object `toolCall`",
-                )));
-            }
-        };
-        let call_id = match tool_call
-            .get("toolCallId")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        {
-            Some(id) => id,
-            None => {
-                return StartedPermission::Immediate(Err(RpcError::invalid_params(
-                    "`toolCall` must carry a non-empty string `toolCallId`",
-                )));
-            }
-        };
-        let Some(mut call) = self.permission_tool_call(&session_id, tool_call, call_id) else {
-            return StartedPermission::Immediate(Err(RpcError::invalid_params(
-                "`toolCall` must carry a non-empty string `toolCallId`",
-            )));
-        };
-        self.refresh_permission_terminals(&session_id, &mut call);
-        let sequence = self.next_confirmation.fetch_add(1, Ordering::SeqCst) + 1;
-        let request_id = format!("acp-permission-{}-{}-{sequence}", self.nonce, self.generation);
-        let context = PermissionToolContext::from_tool_call(&call);
-        let request = PermissionRequest {
-            request_id: request_id.clone(),
-            session_id: Some(session_id.clone()),
-            permission: None,
-            patterns: context.targets(),
-            metadata: None,
-            always: Vec::new(),
-            options,
-            decision: PermissionDecision::Ordinary,
-            tool: Some(Box::new(context)),
-        };
+        let request_id = request.request_id.clone();
         let (reply, answer) = oneshot::channel();
         {
             let mut state = self.confirmations.lock().expect("acp host confirmations");
             if state.closed {
                 return StartedPermission::Immediate(Err(RpcError::failed("ACP host is shutting down")));
+            }
+            if let Some(cancelling) = state.cancelling.get_mut(&session_id) {
+                cancelling.deliveries.push((request_id, delivery));
+                return StartedPermission::Immediate(Ok(json!({ "outcome": "cancelled" })));
             }
             let neutral_epoch = state.cancel_epochs.get(&session_id).copied().unwrap_or(0);
             let wire_epoch = state.wire_cancel_epochs.get(wire_id).copied().unwrap_or(0);
@@ -457,6 +532,45 @@ impl AcpHost {
             );
         }
         StartedPermission::Waiting(answer)
+    }
+
+    fn build_permission_request(
+        &self,
+        session_id: &str,
+        object: &serde_json::Map<String, Value>,
+    ) -> Result<PermissionRequest, RpcError> {
+        let options = parse_permission_options(object.get("options"))?;
+        let tool_call = object
+            .get("toolCall")
+            .filter(|value| value.is_object())
+            .ok_or_else(|| RpcError::invalid_params("missing object `toolCall`"))?;
+        let call_id = tool_call
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                RpcError::invalid_params("`toolCall` must carry a non-empty string `toolCallId`")
+            })?;
+        let mut call = self
+            .permission_tool_call(session_id, tool_call, call_id)
+            .ok_or_else(|| {
+                RpcError::invalid_params("`toolCall` must carry a non-empty string `toolCallId`")
+            })?;
+        self.refresh_permission_terminals(session_id, &mut call);
+        let sequence = self.next_confirmation.fetch_add(1, Ordering::SeqCst) + 1;
+        let request_id = format!("acp-permission-{}-{}-{sequence}", self.nonce, self.generation);
+        let context = PermissionToolContext::from_tool_call(&call);
+        Ok(PermissionRequest {
+            request_id,
+            session_id: Some(session_id.to_string()),
+            permission: None,
+            patterns: context.targets(),
+            metadata: None,
+            always: Vec::new(),
+            options,
+            decision: PermissionDecision::Ordinary,
+            tool: Some(Box::new(context)),
+        })
     }
 
     fn permission_tool_call(
