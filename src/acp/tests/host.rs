@@ -1686,6 +1686,32 @@ fn safe_open_rejects_parent_swaps_for_read_and_write() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn safe_open_rejects_hard_links_to_outside_file() {
+    use super::super::safe_fs::{read_file_verified, write_file_verified};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = std::fs::canonicalize(dir.path())
+        .expect("canonical temp")
+        .join("project");
+    let outside = project.parent().expect("parent").join("outside");
+    std::fs::create_dir_all(&project).expect("project dir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    let victim = outside.join("victim.txt");
+    std::fs::write(&victim, "keep").expect("victim");
+    let link = project.join("linked.txt");
+    std::fs::hard_link(&victim, &link).expect("hard link");
+    let read_error = read_file_verified(&project, &link, None, None).expect_err("hard link read must fail");
+    assert!(read_error.contains("hard link"), "{read_error}");
+    let write_error = write_file_verified(&project, &link, "changed").expect_err("hard link write must fail");
+    assert!(write_error.contains("hard link"), "{write_error}");
+    assert_eq!(
+        std::fs::read_to_string(&victim).expect("victim unchanged"),
+        "keep"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn safe_open_rejects_file_moved_outside_after_open() {
     use super::super::safe_fs::verify_open_file;
 
@@ -1746,6 +1772,32 @@ async fn verified_terminal_dir_uses_opened_inode_after_path_swap() {
     assert!(
         VerifiedDir::open(&project, &work).is_err(),
         "a symlinked cwd path must fail closed"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_safe_open_rejects_hard_links_to_outside_file() {
+    use super::super::safe_fs::{read_file_verified, write_file_verified};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = std::fs::canonicalize(dir.path())
+        .expect("canonical temp")
+        .join("project");
+    let outside = project.parent().expect("parent").join("outside");
+    std::fs::create_dir_all(&project).expect("project dir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    let victim = outside.join("victim.txt");
+    std::fs::write(&victim, "keep").expect("victim");
+    let link = project.join("linked.txt");
+    std::fs::hard_link(&victim, &link).expect("hard link");
+    let read_error = read_file_verified(&project, &link, None, None).expect_err("hard link read must fail");
+    assert!(read_error.contains("hard link"), "{read_error}");
+    let write_error = write_file_verified(&project, &link, "changed").expect_err("hard link write must fail");
+    assert!(write_error.contains("hard link"), "{write_error}");
+    assert_eq!(
+        std::fs::read_to_string(&victim).expect("victim unchanged"),
+        "keep"
     );
 }
 
