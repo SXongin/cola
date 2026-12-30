@@ -11,13 +11,13 @@ use serde_json::{Value, json};
 use crate::acp::client::{AcpClient, AcpTimeouts};
 use crate::backend::types::{CreateSessionInput, Location, SessionStatus};
 use crate::backend::{
-    Backend, FinishReason, MessageError, MessageErrorKind, MessageRole, Part, RestartOutcome,
+    AttachOutcome, Backend, FinishReason, MessageError, MessageErrorKind, MessageRole, Part, RestartOutcome,
     ServerLifecycle, SessionTranscript, TurnSettle,
 };
 use crate::codex::Authorship;
 
 use super::agent::{FakeAcpAgent, config_with_args, update};
-use super::wait_until;
+use super::{ensure, wait_until};
 
 fn session_input(directory: &str) -> CreateSessionInput {
     CreateSessionInput {
@@ -764,7 +764,9 @@ fn reused_wire_ids_keep_generations_isolated_in_the_store() {
         Some(SessionStatus::Busy),
         "stale old-generation waiter results are ignored"
     );
-    let tx = store.transcript(&new).expect("new transcript");
+    let tx = store
+        .transcript_with_terminal(&new, &|_| None)
+        .expect("new transcript");
     assert_eq!(tx.messages.len(), 1, "only the new user message exists");
     assert!(tx.messages[0].error.is_none());
 
@@ -774,13 +776,17 @@ fn reused_wire_ids_keep_generations_isolated_in_the_store() {
     });
     store.apply_update(1, &old_update);
     assert_eq!(
-        store.transcript(&new).expect("new transcript").messages.len(),
+        store
+            .transcript_with_terminal(&new, &|_| None)
+            .expect("new transcript")
+            .messages
+            .len(),
         1,
         "an old-generation update never touches the new generation"
     );
     assert!(
         store
-            .transcript(&old)
+            .transcript_with_terminal(&old, &|_| None)
             .expect("old transcript")
             .messages
             .iter()
@@ -794,7 +800,7 @@ fn reused_wire_ids_keep_generations_isolated_in_the_store() {
     store.apply_update(2, &new_update);
     assert!(
         store
-            .transcript(&new)
+            .transcript_with_terminal(&new, &|_| None)
             .expect("new transcript")
             .messages
             .iter()
@@ -2319,6 +2325,24 @@ fn acp_capabilities_keep_diffs_mcp_and_background_absent() {
     assert!(!capabilities.diffs);
     assert!(!capabilities.mcp);
     assert!(!capabilities.background_runs);
+}
+
+#[tokio::test]
+async fn acp_capabilities_declare_plan_and_compaction_and_keep_other_surfaces_absent() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+    let capabilities = client.capabilities();
+    assert_eq!(capabilities.plan, crate::backend::PlanMode::TurnPlan);
+    assert!(capabilities.compaction);
+    assert_eq!(capabilities.usage, crate::backend::UsageMode::None);
+    assert_eq!(capabilities.questions, crate::backend::QuestionMode::None);
+    assert!(!capabilities.modes);
+    assert!(!capabilities.background_runs);
+    assert!(!capabilities.diffs);
+    assert!(!capabilities.mcp);
+
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    assert_eq!(client.capabilities(), capabilities);
 }
 
 #[tokio::test]

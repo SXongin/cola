@@ -1,0 +1,713 @@
+//! ACP tool-call, plan and compaction mapping against the real fake agent over
+//! stdio (ADR-0147 decision 6, ticket #1593): the Backend read model plus the
+//! card surfaces it renders through.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::acp::client::AcpClient;
+use crate::backend::types::{CreateSessionInput, Location, SessionStatus};
+use crate::backend::{
+    Backend, CompactionReason, CompactionStatus, ContentBlock, FileAction, MessageRole, Part,
+    ServerLifecycle, SessionTranscript, ToolDetail, ToolKind, ToolStatus,
+};
+use crate::feishu::card::CardState;
+use crate::feishu::card::shell::CardBuilder;
+use crate::feishu::card::tool_render::ToolPanel;
+
+use super::agent::{FakeAcpAgent, config_with_args, update};
+use super::wait_until;
+
+fn session_input(directory: &str) -> CreateSessionInput {
+    CreateSessionInput {
+        id: None,
+        agent: None,
+        model: None,
+        location: Some(Location {
+            directory: directory.to_string(),
+        }),
+        origin: crate::config::ThreadOrigin::Unknown,
+    }
+}
+
+async fn create_session(client: &AcpClient, directory: &str) -> String {
+    client
+        .create_session(&session_input(directory))
+        .await
+        .expect("create_session")
+        .id
+}
+
+async fn prompt(client: &AcpClient, session_id: &str, message_id: &str) {
+    client
+        .prompt(
+            session_id,
+            "do the work",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some(message_id),
+        )
+        .await
+        .expect("prompt");
+}
+
+async fn wait_idle(client: &AcpClient, session_id: &str) {
+    wait_until("session idle", || async {
+        (client.session_status(session_id, None).await.ok().flatten() == Some(SessionStatus::Idle))
+            .then_some(())
+    })
+    .await;
+}
+
+fn prompt_args(updates: &[Value]) -> Vec<String> {
+    let mut args = Vec::new();
+    for value in updates {
+        args.push("--prompt-update".to_string());
+        args.push(update(value.clone()));
+    }
+    args
+}
+
+async fn run_updates(updates: &[Value]) -> (FakeAcpAgent, SessionTranscript) {
+    let fake = FakeAcpAgent::new();
+    let args = prompt_args(updates);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    prompt(&client, &session_id, "msg_anchor").await;
+    wait_idle(&client, &session_id).await;
+    let transcript = client.transcript(&session_id).await.expect("transcript");
+    (fake, transcript)
+}
+
+fn tool_calls(transcript: &SessionTranscript) -> Vec<&crate::backend::ToolCall> {
+    transcript
+        .messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            Part::Tool(call) => Some(call),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_call<'a>(transcript: &'a SessionTranscript, call_id: &str) -> &'a crate::backend::ToolCall {
+    tool_calls(transcript)
+        .into_iter()
+        .find(|call| call.identity.call_id == call_id)
+        .unwrap_or_else(|| panic!("tool call `{call_id}` missing"))
+}
+
+fn tool_update(id: &str, kind: &str, status: &str, name: &str, extra: Value) -> Value {
+    let mut update = json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": id,
+        "title": format!("Title for {id}"),
+        "name": name,
+        "kind": kind,
+        "status": status,
+        "locations": [{ "path": format!("/work/{id}.rs"), "line": 7 }],
+    });
+    if let Value::Object(extra) = extra
+        && let Some(body) = update.as_object_mut()
+    {
+        body.extend(extra);
+    }
+    update
+}
+
+#[tokio::test]
+async fn tool_call_maps_every_kind_title_status_and_locations() {
+    let kinds = [
+        ("call_read", "read", "read_file", ToolKind::Read),
+        ("call_edit", "edit", "edit_file", ToolKind::Edit),
+        ("call_delete", "delete", "delete_file", ToolKind::Delete),
+        ("call_move", "move", "move_file", ToolKind::Move),
+        ("call_search", "search", "grep", ToolKind::Search),
+        ("call_execute", "execute", "shell", ToolKind::Execute),
+        ("call_think", "think", "thinking", ToolKind::Think),
+        ("call_fetch", "fetch", "fetch", ToolKind::Fetch),
+        ("call_switch", "switch_mode", "switch_mode", ToolKind::SwitchMode),
+        ("call_other", "other", "custom", ToolKind::Other),
+    ];
+    let statuses = [
+        ("call_pending", "pending", ToolStatus::Pending),
+        ("call_running", "in_progress", ToolStatus::Running),
+        ("call_completed", "completed", ToolStatus::Completed),
+        ("call_failed", "failed", ToolStatus::Error),
+    ];
+    let mut updates = Vec::new();
+    for &(id, kind, name, _) in &kinds {
+        let extra = match kind {
+            "read" => json!({ "rawInput": { "path": "/work/read.rs" } }),
+            "edit" => json!({
+                "content": [{
+                    "type": "diff",
+                    "path": "/work/edit.rs",
+                    "oldText": "old",
+                    "newText": "new",
+                }],
+            }),
+            "search" => json!({ "rawInput": { "query": "needle" } }),
+            "execute" => json!({ "rawInput": { "command": "cargo test", "cwd": "/work" } }),
+            _ => json!({}),
+        };
+        updates.push(tool_update(id, kind, "completed", name, extra));
+    }
+    for (id, status, _) in &statuses {
+        updates.push(tool_update(id, "other", status, "custom", json!({})));
+    }
+    let (_fake, transcript) = run_updates(&updates).await;
+    for &(id, _kind, name, expected_kind) in &kinds {
+        let call = tool_call(&transcript, id);
+        assert_eq!(call.kind, expected_kind, "{id}");
+        assert_eq!(
+            call.title.as_deref(),
+            Some(format!("Title for {id}").as_str()),
+            "{id}"
+        );
+        assert_eq!(call.identity.name, name, "{id}");
+        assert_eq!(call.status, ToolStatus::Completed, "{id}");
+        assert_eq!(call.locations.len(), 1, "{id}");
+        assert_eq!(call.locations[0].path, format!("/work/{id}.rs"));
+        assert_eq!(call.locations[0].line, Some(7));
+    }
+    let read = tool_call(&transcript, "call_read");
+    assert!(matches!(
+        &read.detail,
+        ToolDetail::Read { path: Some(path), directory: false, image: false, .. }
+            if path == "/work/call_read.rs"
+    ));
+    let edit = tool_call(&transcript, "call_edit");
+    let ToolDetail::FileEdits(edits) = &edit.detail else {
+        panic!("edit diff maps to FileEdits: {:?}", edit.detail);
+    };
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].path, "/work/edit.rs");
+    assert_eq!(edits[0].action, FileAction::Update);
+    let delete = tool_call(&transcript, "call_delete");
+    assert!(matches!(
+        &delete.detail,
+        ToolDetail::FileEdits(edits) if edits.len() == 1 && edits[0].action == FileAction::Delete
+    ));
+    let moved = tool_call(&transcript, "call_move");
+    assert!(matches!(
+        &moved.detail,
+        ToolDetail::FileEdits(edits) if edits.len() == 1 && edits[0].action == FileAction::Rename
+    ));
+    let search = tool_call(&transcript, "call_search");
+    assert!(matches!(
+        &search.detail,
+        ToolDetail::Search { query: Some(query), .. } if query == "needle"
+    ));
+    let execute = tool_call(&transcript, "call_execute");
+    assert!(matches!(
+        &execute.detail,
+        ToolDetail::Command { command, cwd: Some(cwd), .. }
+            if command == "cargo test" && cwd == "/work"
+    ));
+    assert_eq!(tool_call(&transcript, "call_fetch").detail, ToolDetail::None);
+    assert_eq!(tool_call(&transcript, "call_think").detail, ToolDetail::Opaque);
+    assert_eq!(tool_call(&transcript, "call_switch").detail, ToolDetail::Opaque);
+    assert_eq!(tool_call(&transcript, "call_other").detail, ToolDetail::Opaque);
+    for (id, _status, expected_status) in &statuses {
+        assert_eq!(&tool_call(&transcript, id).status, expected_status, "{id}");
+    }
+    assert!(tool_call(&transcript, "call_failed").status.is_failure());
+}
+
+#[tokio::test]
+async fn tool_call_update_patches_only_present_fields_and_replaces_content() {
+    let updates = vec![
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_patch",
+            "title": "Original title",
+            "name": "edit_file",
+            "kind": "edit",
+            "status": "pending",
+            "locations": [{ "path": "/work/a.rs", "line": 1 }],
+            "rawInput": { "path": "/work/a.rs", "step": 1 },
+            "content": [{ "type": "content", "content": { "type": "text", "text": "old content" } }],
+        }),
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_patch",
+            "status": "in_progress",
+        }),
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_patch",
+            "status": "completed",
+            "content": [{ "type": "content", "content": { "type": "text", "text": "new content" } }],
+            "rawOutput": "done",
+        }),
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_patch",
+            "title": "Updated title",
+            "name": "read_file",
+            "kind": "read",
+            "locations": [],
+            "rawInput": { "path": "/work/b.rs", "step": 2 },
+        }),
+    ];
+    let (_fake, transcript) = run_updates(&updates).await;
+    let call = tool_call(&transcript, "call_patch");
+    assert_eq!(call.kind, ToolKind::Read);
+    assert_eq!(call.title.as_deref(), Some("Updated title"));
+    assert_eq!(call.identity.name, "read_file");
+    assert_eq!(call.status, ToolStatus::Completed);
+    assert!(
+        call.locations.is_empty(),
+        "empty locations replace the collection"
+    );
+    assert_eq!(call.input, Some(json!({ "path": "/work/b.rs", "step": 2 })));
+    assert_eq!(call.output.raw, Some(json!("done")));
+    assert_eq!(call.output.blocks, vec![ContentBlock::Text("new content".into())]);
+    assert!(matches!(
+        &call.detail,
+        ToolDetail::Read { path: Some(path), .. } if path == "/work/b.rs"
+    ));
+}
+
+#[tokio::test]
+async fn tool_call_update_absent_fields_leave_the_previous_call_unchanged() {
+    let updates = vec![
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_keep",
+            "title": "Keep title",
+            "name": "keep_name",
+            "kind": "search",
+            "status": "in_progress",
+            "locations": [{ "path": "/work/keep.rs", "line": 3 }],
+            "content": [{ "type": "content", "content": { "type": "text", "text": "kept" } }],
+        }),
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_keep",
+            "rawOutput": { "text": "raw" },
+        }),
+    ];
+    let (_fake, transcript) = run_updates(&updates).await;
+    let call = tool_call(&transcript, "call_keep");
+    assert_eq!(call.kind, ToolKind::Search);
+    assert_eq!(call.title.as_deref(), Some("Keep title"));
+    assert_eq!(call.identity.name, "keep_name");
+    assert_eq!(call.status, ToolStatus::Running);
+    assert_eq!(call.locations[0].path, "/work/keep.rs");
+    assert_eq!(call.output.raw, Some(json!({ "text": "raw" })));
+    assert_eq!(call.output.blocks, vec![ContentBlock::Text("kept".into())]);
+}
+
+#[tokio::test]
+async fn tool_call_content_maps_text_diff_terminal_session_reference_and_failure() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let terminal_command = json!({
+        "sessionId": "{{sessionId}}",
+        "command": "cmd",
+        "args": ["/C", "echo terminal-marker"],
+        "cwd": project_text,
+    });
+    #[cfg(unix)]
+    let terminal_command = json!({
+        "sessionId": "{{sessionId}}",
+        "command": "sh",
+        "args": ["-c", "printf 'terminal-marker\\n'"],
+        "cwd": project_text,
+    });
+    let mut args = Vec::new();
+    for (method, params) in [
+        ("terminal/create", terminal_command),
+        (
+            "terminal/wait_for_exit",
+            json!({ "sessionId": "{{sessionId}}", "terminalId": "{{last.terminalId}}" }),
+        ),
+    ] {
+        args.push("--client-request".to_string());
+        args.push(json!({ "method": method, "params": params }).to_string());
+    }
+    args.push("--defer-prompt-updates-until-client-requests".to_string());
+    for update_value in [
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_text",
+            "title": "Read listing",
+            "kind": "read",
+            "status": "completed",
+            "rawInput": { "path": "/work/list.txt" },
+            "content": [{ "type": "content", "content": { "type": "text", "text": "Found 3 configuration files" } }],
+        }),
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_diff",
+            "title": "Edit config",
+            "kind": "edit",
+            "status": "completed",
+            "content": [{
+                "type": "diff",
+                "path": "/work/config.json",
+                "oldText": "debug = false",
+                "newText": "debug = true",
+            }],
+        }),
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_terminal",
+            "title": "Run tests",
+            "kind": "execute",
+            "status": "completed",
+            "rawInput": { "command": "cargo test" },
+            "content": [{ "type": "terminal", "terminalId": "{{last.terminalId}}" }],
+        }),
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_session",
+            "title": "Join children",
+            "kind": "other",
+            "status": "completed",
+            "content": [{ "type": "session", "sessionId": "ses_child_1" }],
+        }),
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_failed",
+            "title": "Failing command",
+            "kind": "execute",
+            "status": "failed",
+            "rawInput": { "command": "false" },
+            "rawOutput": { "error": "exit status 1" },
+            "content": [{ "type": "content", "content": { "type": "text", "text": "command output" } }],
+        }),
+    ] {
+        args.push("--prompt-update".to_string());
+        args.push(update(update_value));
+    }
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session_id = create_session(&client, &project_text).await;
+    prompt(&client, &session_id, "msg_anchor").await;
+    wait_idle(&client, &session_id).await;
+    let transcript = client.transcript(&session_id).await.expect("transcript");
+
+    assert_eq!(
+        tool_call(&transcript, "call_text").output.blocks,
+        vec![ContentBlock::Text("Found 3 configuration files".into())]
+    );
+    let diff = tool_call(&transcript, "call_diff");
+    let ToolDetail::FileEdits(edits) = &diff.detail else {
+        panic!("diff content maps to FileEdits: {:?}", diff.detail);
+    };
+    assert_eq!(edits[0].path, "/work/config.json");
+    let hunk = edits[0].diff.as_deref().unwrap_or_default();
+    assert!(hunk.contains("-debug = false"), "{hunk}");
+    assert!(hunk.contains("+debug = true"), "{hunk}");
+    let terminal = tool_call(&transcript, "call_terminal");
+    assert!(
+        terminal.output.blocks.iter().any(|block| matches!(
+            block,
+            ContentBlock::Terminal { output, truncated: false, .. }
+                if output.contains("terminal-marker")
+        )),
+        "terminal output comes from the host terminal service: {:?}",
+        terminal.output.blocks
+    );
+    let session_ref = tool_call(&transcript, "call_session");
+    assert!(
+        session_ref
+            .output
+            .blocks
+            .iter()
+            .any(|block| matches!(block, ContentBlock::SessionReference(id) if id == "ses_child_1"))
+    );
+    let failed = tool_call(&transcript, "call_failed");
+    assert_eq!(failed.status, ToolStatus::Error);
+    assert_eq!(failed.output.error.as_deref(), Some("exit status 1"));
+    assert_eq!(
+        failed.output.blocks,
+        vec![ContentBlock::Text("command output".into())]
+    );
+    assert_eq!(
+        fake.client_responses()
+            .iter()
+            .filter(|response| response.get("result").is_some())
+            .count(),
+        2,
+        "terminal create and wait were answered"
+    );
+    client.detach(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn classic_plan_entries_map_to_the_turn_todo_list() {
+    let updates = vec![json!({
+        "sessionUpdate": "plan",
+        "entries": [
+            { "content": "Inspect parser", "priority": "high", "status": "completed" },
+            { "content": "Patch decoder", "priority": "medium", "status": "in_progress" },
+            { "content": "Run tests", "priority": "low", "status": "pending" },
+        ],
+    })];
+    let (_fake, transcript) = run_updates(&updates).await;
+    let anchor = transcript
+        .anchor_of_user("msg_anchor")
+        .expect("the user message anchors the turn");
+    let turn = transcript.turn_for_user(&anchor);
+    let todo = turn.todo.expect("the turn carries the todo list");
+    assert_eq!(todo.steps.len(), 3);
+    assert_eq!(todo.steps[0].text, "Inspect parser");
+    assert_eq!(todo.steps[0].status, crate::backend::TodoStatus::Completed);
+    assert_eq!(todo.steps[1].status, crate::backend::TodoStatus::InProgress);
+    assert_eq!(todo.steps[2].status, crate::backend::TodoStatus::Pending);
+}
+
+#[tokio::test]
+async fn plan_update_and_plan_removed_replace_and_remove_identified_plans() {
+    let updates = vec![
+        json!({
+            "sessionUpdate": "plan_update",
+            "plan": {
+                "type": "items",
+                "planId": "plan-1",
+                "entries": [{ "content": "First plan step", "priority": "high", "status": "pending" }],
+            },
+        }),
+        json!({
+            "sessionUpdate": "plan_update",
+            "plan": {
+                "type": "items",
+                "planId": "plan-1",
+                "entries": [{ "content": "Replacement step", "priority": "high", "status": "in_progress" }],
+            },
+        }),
+        json!({
+            "sessionUpdate": "plan_removed",
+            "planId": "unknown-plan",
+        }),
+    ];
+    let (_fake, transcript) = run_updates(&updates).await;
+    let anchor = transcript.anchor_of_user("msg_anchor").expect("anchor");
+    let todo = transcript.turn_for_user(&anchor).todo.expect("todo list");
+    assert_eq!(todo.steps.len(), 1);
+    assert_eq!(todo.steps[0].text, "Replacement step");
+    assert_eq!(todo.steps[0].status, crate::backend::TodoStatus::InProgress);
+
+    let removed_updates = vec![
+        json!({
+            "sessionUpdate": "plan_update",
+            "plan": {
+                "type": "items",
+                "planId": "plan-1",
+                "entries": [{ "content": "Gone step", "priority": "high", "status": "pending" }],
+            },
+        }),
+        json!({ "sessionUpdate": "plan_removed", "planId": "plan-1" }),
+    ];
+    let (_fake, removed) = run_updates(&removed_updates).await;
+    let anchor = removed.anchor_of_user("msg_anchor").expect("anchor");
+    let todo = removed
+        .turn_for_user(&anchor)
+        .todo
+        .expect("empty todo clears the surface");
+    assert!(todo.steps.is_empty(), "plan_removed empties the plan surface");
+}
+
+#[tokio::test]
+async fn compaction_updates_and_summary_chunks_patch_the_neutral_entry() {
+    let updates = vec![
+        json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "cmp-done",
+            "status": "in_progress",
+        }),
+        json!({
+            "sessionUpdate": "compaction_summary_chunk",
+            "compactionId": "cmp-done",
+            "content": { "type": "text", "text": "partial " },
+        }),
+        json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "cmp-done",
+            "status": "completed",
+            "summary": [{ "type": "text", "text": "final summary" }],
+        }),
+        json!({
+            "sessionUpdate": "compaction_summary_chunk",
+            "compactionId": "cmp-chunks",
+            "content": { "type": "text", "text": "first " },
+        }),
+        json!({
+            "sessionUpdate": "compaction_summary_chunk",
+            "compactionId": "cmp-chunks",
+            "content": { "type": "text", "text": "second" },
+        }),
+        json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "cmp-chunks",
+            "status": "completed",
+        }),
+        json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "cmp-failed",
+            "status": "failed",
+            "error": "context overflow",
+        }),
+        json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "cmp-kept",
+            "status": "in_progress",
+            "summary": [{ "type": "text", "text": "kept summary" }],
+        }),
+        json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "cmp-kept",
+            "status": "completed",
+        }),
+    ];
+    let (_fake, transcript) = run_updates(&updates).await;
+    let compactions: Vec<_> = transcript
+        .messages
+        .iter()
+        .filter(|message| message.role == MessageRole::Other("compaction".into()))
+        .filter_map(|message| match message.parts.first() {
+            Some(Part::Compaction(fact)) => Some(fact.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        compactions.len(),
+        4,
+        "each compaction id is one entry, not one per update"
+    );
+    assert_eq!(compactions[0].status, CompactionStatus::Completed);
+    assert_eq!(compactions[0].reason, CompactionReason::Auto);
+    assert_eq!(compactions[0].summary, "final summary");
+    assert_eq!(compactions[0].error, None);
+    assert_eq!(compactions[1].status, CompactionStatus::Completed);
+    assert_eq!(compactions[1].summary, "first second");
+    assert_eq!(compactions[2].status, CompactionStatus::Failed);
+    assert_eq!(compactions[2].error.as_deref(), Some("context overflow"));
+    assert_eq!(compactions[3].status, CompactionStatus::Completed);
+    assert_eq!(compactions[3].summary, "kept summary");
+}
+
+#[test]
+fn decoded_tool_calls_render_each_kind_and_status_on_the_tool_panel() {
+    let kinds = [
+        (
+            "read",
+            "read",
+            "read_tool",
+            json!({ "rawInput": { "path": "/work/a.rs" } }),
+        ),
+        (
+            "edit",
+            "edit",
+            "edit_tool",
+            json!({
+                "content": [{
+                    "type": "diff",
+                    "path": "/work/a.rs",
+                    "oldText": "old",
+                    "newText": "new",
+                }],
+            }),
+        ),
+        ("delete", "delete", "delete_tool", json!({})),
+        ("move", "move", "move_tool", json!({})),
+        (
+            "search",
+            "search",
+            "grep",
+            json!({ "rawInput": { "query": "needle" } }),
+        ),
+        (
+            "execute",
+            "execute",
+            "shell",
+            json!({ "rawInput": { "command": "cargo test" } }),
+        ),
+        ("think", "think", "thinking", json!({})),
+        ("fetch", "fetch", "fetch", json!({})),
+        ("switch_mode", "switch_mode", "switch_mode", json!({})),
+        ("other", "other", "custom", json!({})),
+    ];
+    let tokens = [
+        "read",
+        "edit",
+        "edit",
+        "edit",
+        "grep",
+        "shell",
+        "thinking",
+        "fetch",
+        "switch_mode",
+        "custom",
+    ];
+    for ((kind, _wire_kind, name, extra), token) in kinds.into_iter().zip(tokens) {
+        let mut value = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": format!("call_{kind}"),
+            "title": format!("Tool {kind}"),
+            "name": name,
+            "kind": kind,
+            "status": "completed",
+            "locations": [{ "path": "/work/a.rs", "line": 1 }],
+        });
+        if let Value::Object(extra) = extra {
+            value.as_object_mut().expect("object").extend(extra);
+        }
+        let call = crate::acp::tool::decode_tool_call(&value, 1).expect("decoded tool call");
+        let card = CardBuilder::new()
+            .with_state(CardState::Done)
+            .with_tool(ToolPanel::new(call))
+            .build();
+        let text = crate::bridge::test_support::card_text(&card);
+        assert!(
+            text.contains(&format!("✅ {token}")),
+            "{kind} renders through its neutral token `{token}`: {text}"
+        );
+    }
+
+    let statuses = [
+        ("pending", "⏳"),
+        ("in_progress", "⏳"),
+        ("completed", "✅"),
+        ("failed", "❌"),
+    ];
+    for (wire, icon) in statuses {
+        let call = crate::acp::tool::decode_tool_call(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": format!("call_{wire}"),
+                "title": "Status tool",
+                "name": "tool",
+                "kind": "other",
+                "status": wire,
+                "rawOutput": { "error": "boom" },
+            }),
+            1,
+        )
+        .expect("decoded tool call");
+        let card = CardBuilder::new()
+            .with_state(CardState::Streaming)
+            .with_tool(ToolPanel::new(call))
+            .build();
+        let text = crate::bridge::test_support::card_text(&card);
+        assert!(
+            text.contains(&format!("{icon} tool")),
+            "status `{wire}` renders icon {icon}: {text}"
+        );
+        if wire == "failed" {
+            assert!(text.contains("❌ boom"), "the failure message renders: {text}");
+        }
+    }
+}

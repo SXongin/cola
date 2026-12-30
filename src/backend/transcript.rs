@@ -20,6 +20,8 @@ use serde_json::Value;
 
 use super::file_content::FileContent;
 
+pub use super::output::{ContentBlock, ToolOutput};
+
 /// One Session's normalized read: every message the backend reports, decoded
 /// into typed views, in the order the backend returned them, plus the current
 /// generation's interaction facts.
@@ -2626,43 +2628,6 @@ impl ToolStatus {
     }
 }
 
-/// A tool call's output: the raw payload, its content blocks, and the
-/// failure message when it errored. There is deliberately no `String` output
-/// field — presentation assembles the panel from these typed pieces
-/// (ADR-0042).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ToolOutput {
-    /// The tool's output payload as the server reported it, verbatim.
-    /// `None` when the state carried no output.
-    pub raw: Option<Value>,
-    /// The output's content blocks: one text block with the output text the
-    /// Bridge has always rendered, any `file` block that inlines its payload as
-    /// the typed [`FileContent`], and any other non-text blocks kept raw.
-    /// The decoder owns the source precedence, so a payload that carries more
-    /// than one text source never renders twice.
-    pub blocks: Vec<ContentBlock>,
-    /// The failure message when the call errored. It is output-side data: the
-    /// decoder normalizes the server's error shapes, while how a failure
-    /// renders stays in the Platform.
-    pub error: Option<String>,
-}
-
-impl ToolOutput {
-    /// The plain text this output carries, concatenated in block order — the
-    /// same view the card renders. `None` when it carries no text block.
-    pub fn text(&self) -> Option<String> {
-        let mut out = String::new();
-        let mut has_text = false;
-        for block in &self.blocks {
-            if let ContentBlock::Text(text) = block {
-                has_text = true;
-                out.push_str(text);
-            }
-        }
-        has_text.then_some(out)
-    }
-}
-
 /// V1's `read` output marks a DIRECTORY listing with this tag line in its XML
 /// envelope, where a file's carries `<type>file</type>`.
 pub const V1_DIRECTORY_TYPE_TAG: &str = "<type>directory</type>";
@@ -2693,18 +2658,6 @@ pub fn read_output_is_directory(output: &str) -> bool {
         .lines()
         .next()
         .is_some_and(|first| first.starts_with(V2_DIRECTORY_HEADER_PREFIX))
-}
-
-/// One output content block. Text blocks carry their text; a `file` block that
-/// inlines its payload is decoded into the typed [`FileContent`] view; any
-/// other kind stays raw.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ContentBlock {
-    Text(String),
-    /// A `file` content block's inline payload (ADR-0076).
-    File(FileContent),
-    /// A content block kind this build does not model, kept raw.
-    Other(Value),
 }
 
 #[cfg(test)]

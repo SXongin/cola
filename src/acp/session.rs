@@ -21,10 +21,17 @@ use crate::state_format::STATE_FORMAT_VERSION;
 
 use crate::backend::types::{SessionInfo, SessionStatus, SessionTime};
 use crate::backend::{
-    FinishReason, MessageError, MessageId, MessageRole, MessageTime, Part, ReasoningPart, SessionTranscript,
-    StepFinish, TextPart, TranscriptMessage,
+    ContentBlock, FinishReason, MessageError, MessageId, MessageRole, MessageTime, Part, ReasoningPart,
+    SessionTranscript, StepFinish, TextPart, TodoList, TranscriptMessage,
 };
 use crate::error::{BridgeError, Result as BridgeResult};
+
+use super::compaction::{
+    append_summary_chunk, apply_compaction_update as apply_compaction_patch, in_progress_compaction,
+    summary_chunk_text,
+};
+use super::plan::PlanBook;
+use super::tool::{apply_tool_update, decode_tool_call};
 
 /// The ACP `session/prompt` stop reasons cola models in this slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -555,7 +562,7 @@ impl AcpSessionStore {
         let Some(session) = state.sessions.get_mut(session_id) else {
             return;
         };
-        session.messages.clear();
+        session.reset_transcript();
         session.generation = generation;
         session.status = SessionStatus::Idle;
         session.active_turn = None;
@@ -573,7 +580,7 @@ impl AcpSessionStore {
         if let Some(session) = state.sessions.get_mut(session_id)
             && session.generation == generation
         {
-            session.messages.clear();
+            session.reset_transcript();
             session.generation = 0;
             session.status = SessionStatus::Idle;
             session.active_turn = None;
@@ -868,6 +875,7 @@ impl AcpSessionStore {
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let created = session.next_time();
         session.push_user_message(message_id, text, created);
+        session.plan_anchor = Some(message_id.to_string());
         session.active_turn = Some(ActiveTurn {
             id: turn_id,
             timed_out: false,
@@ -943,6 +951,13 @@ impl AcpSessionStore {
                     session.append_external_user_chunk(&text);
                 }
             }
+            "tool_call" => session.apply_tool_call(update),
+            "tool_call_update" => session.apply_tool_call_update(update),
+            "plan" => session.apply_plan(update),
+            "plan_update" => session.apply_plan_update(update),
+            "plan_removed" => session.apply_plan_removed(update),
+            "compaction_update" => session.apply_compaction_update(update),
+            "compaction_summary_chunk" => session.apply_compaction_summary_chunk(update),
             other => {
                 tracing::debug!(
                     session = %neutral,
@@ -1188,12 +1203,22 @@ impl AcpSessionStore {
         })
     }
 
-    pub(crate) fn transcript(&self, session_id: &str) -> Option<SessionTranscript> {
-        let state = self.state.lock().expect("acp sessions");
-        state
-            .sessions
-            .get(session_id)
-            .map(|session| SessionTranscript::new(session.messages.clone()))
+    /// Build one Session's neutral read, refreshing every embedded terminal
+    /// block from the terminal service while the process generation still owns
+    /// it (or from its retained post-release snapshot).
+    pub(crate) fn transcript_with_terminal(
+        &self,
+        session_id: &str,
+        terminals: &dyn Fn(&str) -> Option<(String, bool)>,
+    ) -> Option<SessionTranscript> {
+        let mut state = self.state.lock().expect("acp sessions");
+        let session = state.sessions.get_mut(session_id)?;
+        refresh_terminal_blocks(&mut session.messages, terminals);
+        let mut transcript = SessionTranscript::new(session.messages.clone());
+        for (message_id, todo) in &session.todo_lists {
+            transcript = transcript.with_todo_list(MessageId::new(message_id.clone()), todo.clone());
+        }
+        Some(transcript)
     }
 
     pub(crate) fn status(&self, session_id: &str) -> Option<SessionStatus> {
@@ -1249,6 +1274,11 @@ struct AcpSession {
     discard_updates: bool,
     next_turn: u64,
     next_seq: u64,
+    tool_parts: HashMap<String, (usize, usize)>,
+    compaction_parts: HashMap<String, usize>,
+    plans: PlanBook,
+    todo_lists: HashMap<String, TodoList>,
+    plan_anchor: Option<String>,
 }
 
 impl AcpSession {
@@ -1274,6 +1304,11 @@ impl AcpSession {
             discard_updates: false,
             next_turn: 0,
             next_seq: 0,
+            tool_parts: HashMap::new(),
+            compaction_parts: HashMap::new(),
+            plans: PlanBook::default(),
+            todo_lists: HashMap::new(),
+            plan_anchor: None,
         }
     }
 
@@ -1299,6 +1334,11 @@ impl AcpSession {
             discard_updates: false,
             next_turn: 0,
             next_seq: 0,
+            tool_parts: HashMap::new(),
+            compaction_parts: HashMap::new(),
+            plans: PlanBook::default(),
+            todo_lists: HashMap::new(),
+            plan_anchor: None,
         }
     }
 
@@ -1325,6 +1365,11 @@ impl AcpSession {
             discard_updates: false,
             next_turn: 0,
             next_seq: 0,
+            tool_parts: HashMap::new(),
+            compaction_parts: HashMap::new(),
+            plans: PlanBook::default(),
+            todo_lists: HashMap::new(),
+            plan_anchor: None,
         }
     }
 
@@ -1452,6 +1497,147 @@ impl AcpSession {
                 started_at: started,
             }));
         }
+        self.plan_anchor = Some(self.messages[index].id.as_str().to_string());
+    }
+
+    fn reset_transcript(&mut self) {
+        self.messages.clear();
+        self.active_assistant = None;
+        self.active_external_user = None;
+        self.tool_parts.clear();
+        self.compaction_parts.clear();
+        self.plans = PlanBook::default();
+        self.todo_lists.clear();
+        self.plan_anchor = None;
+    }
+
+    fn apply_tool_call(&mut self, update: &Value) {
+        let Some(mut call) = decode_tool_call(update, 0) else {
+            return;
+        };
+        let started = self.next_time();
+        call.started_at = Some(started);
+        let call_id = call.identity.call_id.clone();
+        if let Some((message_index, part_index)) = self.tool_parts.get(&call_id).copied()
+            && let Some(Part::Tool(existing)) = self
+                .messages
+                .get_mut(message_index)
+                .and_then(|message| message.parts.get_mut(part_index))
+        {
+            *existing = call;
+            return;
+        }
+        let index = self.ensure_assistant();
+        let part_index = self.messages[index].parts.len();
+        self.messages[index].parts.push(Part::Tool(call));
+        self.tool_parts.insert(call_id, (index, part_index));
+        self.updated_ms = started;
+    }
+
+    fn apply_tool_call_update(&mut self, update: &Value) {
+        let Some(call_id) = update.get("toolCallId").and_then(Value::as_str) else {
+            return;
+        };
+        let Some((message_index, part_index)) = self.tool_parts.get(call_id).copied() else {
+            tracing::debug!(call_id, "ignoring ACP tool_call_update for an unknown call");
+            return;
+        };
+        if let Some(Part::Tool(call)) = self
+            .messages
+            .get_mut(message_index)
+            .and_then(|message| message.parts.get_mut(part_index))
+        {
+            apply_tool_update(call, update);
+        }
+    }
+
+    fn apply_plan(&mut self, update: &Value) {
+        if self.plans.apply_plan(update) {
+            self.refresh_todo();
+        }
+    }
+
+    fn apply_plan_update(&mut self, update: &Value) {
+        if self.plans.apply_plan_update(update) {
+            self.refresh_todo();
+        }
+    }
+
+    fn apply_plan_removed(&mut self, update: &Value) {
+        if self.plans.remove(update) {
+            self.refresh_todo();
+        }
+    }
+
+    fn refresh_todo(&mut self) {
+        let Some(anchor) = self.plan_anchor.clone().or_else(|| self.last_user_message_id()) else {
+            return;
+        };
+        let todo = self.plans.visible().unwrap_or_default();
+        self.todo_lists.insert(anchor, todo);
+    }
+
+    fn last_user_message_id(&self) -> Option<String> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|message| message.role == MessageRole::User)
+            .map(|message| message.id.as_str().to_string())
+    }
+
+    fn ensure_compaction(&mut self, compaction_id: &str) -> usize {
+        if let Some(index) = self.compaction_parts.get(compaction_id) {
+            return *index;
+        }
+        let created = self.next_time();
+        let seq = self.next_seq();
+        let index = self.messages.len();
+        self.messages.push(TranscriptMessage {
+            id: MessageId::new(format!("acp-compaction-{}-{seq}", self.id)),
+            role: MessageRole::Other("compaction".to_string()),
+            time: Some(MessageTime {
+                created,
+                completed: Some(created),
+            }),
+            model: None,
+            tokens: None,
+            error: None,
+            parts: vec![Part::Compaction(in_progress_compaction())],
+        });
+        self.compaction_parts.insert(compaction_id.to_string(), index);
+        self.updated_ms = created;
+        index
+    }
+
+    fn apply_compaction_update(&mut self, update: &Value) {
+        let Some(compaction_id) = update.get("compactionId").and_then(Value::as_str) else {
+            return;
+        };
+        let index = self.ensure_compaction(compaction_id);
+        if let Some(Part::Compaction(fact)) = self
+            .messages
+            .get_mut(index)
+            .and_then(|message| message.parts.first_mut())
+        {
+            apply_compaction_patch(fact, update);
+        }
+    }
+
+    fn apply_compaction_summary_chunk(&mut self, update: &Value) {
+        let Some(compaction_id) = update.get("compactionId").and_then(Value::as_str) else {
+            return;
+        };
+        if summary_chunk_text(update).is_none() {
+            return;
+        }
+        let index = self.ensure_compaction(compaction_id);
+        if let Some(Part::Compaction(fact)) = self
+            .messages
+            .get_mut(index)
+            .and_then(|message| message.parts.first_mut())
+        {
+            append_summary_chunk(fact, update);
+        }
     }
 
     fn record_cancelled_outcome(&mut self, ts: i64) {
@@ -1494,4 +1680,31 @@ fn text_chunk(update: &Value) -> Option<String> {
         return None;
     }
     content.get("text").and_then(Value::as_str).map(str::to_string)
+}
+
+fn refresh_terminal_blocks(
+    messages: &mut [TranscriptMessage],
+    terminals: &dyn Fn(&str) -> Option<(String, bool)>,
+) {
+    for message in messages {
+        for part in &mut message.parts {
+            let Part::Tool(call) = part else {
+                continue;
+            };
+            for block in &mut call.output.blocks {
+                let ContentBlock::Terminal {
+                    terminal_id,
+                    output,
+                    truncated,
+                } = block
+                else {
+                    continue;
+                };
+                if let Some((next, cut)) = terminals(terminal_id) {
+                    *output = next;
+                    *truncated = cut;
+                }
+            }
+        }
+    }
 }
