@@ -416,11 +416,12 @@ impl AcpHost {
                 )));
             }
         };
-        let Some(call) = self.permission_tool_call(&session_id, tool_call, call_id) else {
+        let Some(mut call) = self.permission_tool_call(&session_id, tool_call, call_id) else {
             return StartedPermission::Immediate(Err(RpcError::invalid_params(
                 "`toolCall` must carry a non-empty string `toolCallId`",
             )));
         };
+        self.refresh_permission_terminals(&session_id, &mut call);
         let sequence = self.next_confirmation.fetch_add(1, Ordering::SeqCst) + 1;
         let request_id = format!("acp-permission-{}-{}-{sequence}", self.nonce, self.generation);
         let context = PermissionToolContext::from_tool_call(&call);
@@ -472,6 +473,26 @@ impl AcpHost {
             Some(recorded)
         } else {
             super::tool::decode_tool_call(tool_call, jiff::Timestamp::now().as_millisecond())
+        }
+    }
+
+    /// A terminal content block arrives from the agent carrying only its
+    /// reference id; fill its output from this host's live (or retained)
+    /// terminal snapshot, exactly as the transcript view does.
+    fn refresh_permission_terminals(&self, session_id: &str, call: &mut crate::backend::ToolCall) {
+        for block in &mut call.output.blocks {
+            let crate::backend::ContentBlock::Terminal {
+                terminal_id,
+                output,
+                truncated,
+            } = block
+            else {
+                continue;
+            };
+            if let Some((next, cut)) = self.terminal_snapshot(session_id, terminal_id) {
+                *output = next;
+                *truncated = cut;
+            }
         }
     }
 

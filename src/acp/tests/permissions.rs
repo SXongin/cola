@@ -775,7 +775,7 @@ async fn prompt_timeout_cancels_pending_permission_and_sends_session_cancel() {
 }
 
 #[tokio::test]
-async fn malformed_permission_options_degrade_and_empty_options_fail_the_request() {
+async fn malformed_permission_options_degrade_to_usable_options() {
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join("project");
     std::fs::create_dir_all(&project).expect("project dir");
@@ -805,28 +805,25 @@ async fn malformed_permission_options_degrade_and_empty_options_fail_the_request
         .await
         .expect("clean up the pending request");
     fake.wait_for_client_responses(1).await;
+}
 
-    let empty_fake = FakeAcpAgent::new();
-    let empty_project = empty_fake.dir().join("project");
-    std::fs::create_dir_all(&empty_project).expect("project dir");
-    let empty_params = permission_params(json!([]));
-    let empty_args = script_args(&[("session/request_permission", empty_params)]);
-    let empty_client = AcpClient::new(config_with_args(&empty_fake, &empty_args));
-    let empty_session = create_session(&empty_client, &empty_project.to_string_lossy()).await;
-    trigger(&empty_client, &empty_session, "msg_perm_empty").await;
-    let responses = empty_fake.wait_for_client_responses(1).await;
+#[tokio::test]
+async fn empty_permission_options_are_rejected_as_invalid_params() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let params = permission_params(json!([]));
+    let args = script_args(&[("session/request_permission", params)]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_perm_empty").await;
+    let responses = fake.wait_for_client_responses(1).await;
     assert_eq!(
         responses[0]["error"]["code"],
         json!(-32602),
         "an unusable option list is invalid params: {responses:?}"
     );
-    assert!(
-        empty_client
-            .list_permissions(None)
-            .await
-            .expect("list")
-            .is_empty()
-    );
+    assert!(client.list_permissions(None).await.expect("list").is_empty());
 }
 
 #[tokio::test]
