@@ -558,6 +558,7 @@ mod tests {
                 always: Vec::new(),
                 options: crate::backend::types::default_permission_options(true),
                 decision: Default::default(),
+                tool: None,
             },
             crate::backend::types::PermissionRequest {
                 request_id: "per_long".into(),
@@ -568,6 +569,7 @@ mod tests {
                 always: Vec::new(),
                 options: crate::backend::types::default_permission_options(true),
                 decision: Default::default(),
+                tool: None,
             },
         ]);
 
@@ -759,6 +761,7 @@ mod tests {
                 always: vec![],
                 options: crate::backend::types::default_permission_options(true),
                 decision: Default::default(),
+                tool: None,
             },
             PermissionRequest {
                 request_id: "req_other".into(),
@@ -769,6 +772,7 @@ mod tests {
                 always: vec![],
                 options: crate::backend::types::default_permission_options(true),
                 decision: Default::default(),
+                tool: None,
             },
         ]);
         mock.ask_questions(vec![

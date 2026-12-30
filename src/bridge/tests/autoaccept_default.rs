@@ -35,6 +35,7 @@ async fn configured_default_marks_a_fresh_session_and_answers_permissions() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let perm_calls = mock.reply_permission_calls.clone();
     let (app, platform) = build_app(cfg, mock).await;
@@ -100,6 +101,7 @@ async fn an_explicit_permission_surfaces_a_card_even_with_auto_accept_on() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(false),
         decision: crate::backend::types::PermissionDecision::Explicit,
+        tool: None,
     }]);
     let perm_calls = mock.reply_permission_calls.clone();
     let (app, platform) = build_app(cfg, mock).await;
@@ -159,6 +161,7 @@ async fn auto_accept_answers_an_mcp_tool_call_permission() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(false),
         decision: Default::default(),
+        tool: None,
     }]);
     let perm_calls = mock.reply_permission_calls.clone();
     let (app, _platform) = build_app(cfg, mock).await;
@@ -370,6 +373,7 @@ async fn auto_accept_answers_an_ordinary_request_via_its_allow_once_option() {
             },
         ],
         decision: crate::backend::types::PermissionDecision::Ordinary,
+        tool: None,
     }]);
     let perm_calls = mock.reply_permission_calls.clone();
     let (app, _platform) = build_app(cfg, mock).await;
@@ -432,6 +436,7 @@ async fn auto_accept_never_answers_an_explicit_request_even_with_an_allow_once_o
             },
         ],
         decision: crate::backend::types::PermissionDecision::Explicit,
+        tool: None,
     }]);
     let perm_calls = mock.reply_permission_calls.clone();
     let (app, platform) = build_app(cfg, mock).await;

@@ -1423,6 +1423,7 @@ async fn autoaccept_card_write_failure_approves_nothing() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let perm_calls = backend.reply_permission_calls.clone();
     let (app, _platform) = build_app(cfg, backend).await;

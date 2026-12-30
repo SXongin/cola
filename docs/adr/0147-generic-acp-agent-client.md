@@ -349,3 +349,31 @@ The staged client-capability declaration now also advertises `plan` and
   surface. Manual `/compact` availability is a separate client fact
   (`Backend::compact_supported`), false on ACP, so `/compact` keeps its
   unavailable reply while agents' compaction notifications render.
+
+
+## Update (2026-12-30, ticket #1594): permission requests landed
+
+Agent-driven `session/request_permission` now surfaces through the neutral
+Permission card and Backend permission seams:
+
+- `AcpHost` decodes the request's `toolCall` with the same neutral tool decoder
+  the Tool Panel uses and attaches its `ToolKind`/`ToolDetail`/title/locations
+  as the request's neutral context (`PermissionToolContext`); the card renders
+  that context through the shared tool view while cola's Root Set and
+  high-risk confirmations keep the action-name path and `Explicit` decision,
+  remaining distinct from agent permission requests (`Ordinary`).
+- The agent's ordered `options` map to `PermissionOption` (id, custom name and
+  `allow_once`/`allow_always`/`reject_once`/`reject_always` kind); a card reply
+  sends ACP's `{"outcome":"selected","optionId":…}` and cancel/close sends
+  `{"outcome":"cancelled"}`. `session/cancel` (including `/stop` and timeout
+  cancellation) and `session/close` answer every pending permission request of
+  that Session with the cancelled outcome.
+- Process death drops pending requests and any later reply fails clearly as
+  unanswerable instead of succeeding; a respawn starts a fresh generation with
+  no pending requests. `PendingRequestRecovery::Reattach` is implemented by
+  reattaching the Session on `recover_pending_requests`, so recovery follows
+  the connection-scoped contract and never invents a replay ACP did not send.
+- Fake-agent wire, Backend, bridge-card and autoaccept tests cover every option
+  kind, custom labels, selected/cancelled replies, process death, stale clicks,
+  `/autoaccept` staying limited to ordinary allow-once requests, and the
+  neutral permission context.

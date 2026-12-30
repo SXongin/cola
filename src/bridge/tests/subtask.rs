@@ -23,6 +23,7 @@ async fn subtask_permission_routes_to_mapped_parent_and_reply_carries_directory(
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let parent_id = backend.session_id.clone();
     let reply_sessions = backend.reply_permission_sessions.clone();
@@ -140,6 +141,7 @@ async fn subtask_permission_whose_host_goes_idle_before_insert_surfaces_standalo
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let info_calls = backend.session_info_calls.clone();
     let (app, platform) = build_app(cfg, backend).await;
@@ -249,6 +251,7 @@ async fn subtask_permission_without_streaming_card_sends_card_to_parent_chat() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let (app, platform) = build_app(cfg, backend).await;
 

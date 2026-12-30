@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use tracing::Instrument;
 
+use crate::backend::ToolDetail;
 use crate::backend::{PERMISSION_BODY_MAX_CHARS, PERMISSION_TARGET_MAX_CHARS};
 use crate::bridge::handler::CardActionResult;
 use crate::bridge::handles::{CardsHandle, FlowHandles, RequestsHandle, SessionsHandle};
@@ -19,7 +20,7 @@ use crate::feishu::card::clip;
 use crate::feishu::card::lang::language_for_path;
 use crate::feishu::card::permission::FallbackLoss;
 use crate::feishu::card::tool_render::{DIFF_TRUNCATION_NOTE, diff_from_metadata, parse_edit_diff};
-use crate::feishu::card::tool_view::{PermissionView, permission_view};
+use crate::feishu::card::tool_view::{PermissionView, permission_view, permission_view_for_tool};
 
 use super::companion::{describe_permission_card_body, describe_permission_for, patterns_target_digest};
 use super::delivery::RECEIPT_MAX_CHARS;
@@ -978,12 +979,49 @@ fn summary_object_matches(summary_object: &str, raw: &str) -> bool {
     !raw.contains(['`', '\n', '\r']) && summary_object == raw
 }
 
+/// The permission card's icon/sentence for a request: an agent permission
+/// request's neutral tool-call context when present, else the action-name
+/// table existing adapters project.
+pub(crate) fn permission_request_view(p: &crate::backend::types::PermissionRequest) -> PermissionView {
+    match &p.tool {
+        Some(context) => permission_view_for_tool(context.kind, &context.detail),
+        None => permission_view(p.permission.as_deref().unwrap_or("?")),
+    }
+}
+
+/// A location rendered as the neutral target string `path` or `path:line`.
+fn context_location_text(location: &crate::backend::ToolLocation) -> String {
+    match location.line {
+        Some(line) => format!("{}:{line}", location.path),
+        None => location.path.clone(),
+    }
+}
+
+/// The one-line target object a neutral tool-call context names in its summary:
+/// the shared detail's own subject, else the first location, else the title.
+fn context_object(context: &crate::backend::types::PermissionToolContext) -> Option<String> {
+    let from_detail = match &context.detail {
+        ToolDetail::Command { command, .. } if !command.trim().is_empty() => Some(command.clone()),
+        ToolDetail::Read { path: Some(path), .. } if !path.trim().is_empty() => Some(path.clone()),
+        ToolDetail::FileEdits(edits) => edits
+            .first()
+            .map(|edit| edit.path.clone())
+            .filter(|path| !path.trim().is_empty()),
+        ToolDetail::Search {
+            query: Some(query), ..
+        } if !query.trim().is_empty() => Some(query.clone()),
+        _ => None,
+    };
+    from_detail
+        .or_else(|| context.locations.first().map(context_location_text))
+        .or_else(|| context.title.clone().filter(|title| !title.trim().is_empty()))
+}
+
 /// The card summary's one-line object (pattern, edited file or diff path),
 /// flattened to one line with backticks made safe and clipped to the summary
 /// column. Only embedded line breaks become spaces, so a valid path or command
 /// with consecutive spaces keeps them (and can still match the body exactly).
 fn permission_object(p: &crate::backend::types::PermissionRequest) -> Option<String> {
-    let action = p.permission.as_deref().unwrap_or("?");
     let clip_object = |object: &str| {
         let flattened = object.replace("\r\n", "\n").replace(
             [
@@ -994,6 +1032,10 @@ fn permission_object(p: &crate::backend::types::PermissionRequest) -> Option<Str
         let safe = flattened.trim().replace('`', "'");
         clip::clip(&safe).cut(SurfaceBudget::chars(PERMISSION_TARGET_OBJECT_CHARS))
     };
+    if let Some(context) = &p.tool {
+        return context_object(context).map(|object| clip_object(&object));
+    }
+    let action = p.permission.as_deref().unwrap_or("?");
     let pattern = p
         .patterns
         .first()
@@ -1031,8 +1073,7 @@ fn permission_object(p: &crate::backend::types::PermissionRequest) -> Option<Str
 /// backticks become apostrophes, so server-provided content cannot break the
 /// markdown element or split the card's summary line.
 pub(crate) fn permission_target(p: &crate::backend::types::PermissionRequest) -> String {
-    let action = p.permission.as_deref().unwrap_or("?");
-    let PermissionView { icon, label, .. } = permission_view(action);
+    let PermissionView { icon, label, .. } = permission_request_view(p);
     match permission_object(p) {
         Some(object) => format!("{icon} {label} `{object}`"),
         None => format!("{icon} {label}"),
@@ -1484,13 +1525,12 @@ pub(crate) fn describe_permission_details(p: &crate::backend::types::PermissionR
 }
 
 fn describe_permission_with(p: &crate::backend::types::PermissionRequest, details_only: bool) -> String {
-    let action = p.permission.as_deref().unwrap_or("?");
     let PermissionView {
         icon,
         label,
         renders_diff_body,
         ..
-    } = permission_view(action);
+    } = permission_request_view(p);
     let summary_object = details_only.then(|| permission_object(p)).flatten();
     let mut s = if details_only {
         String::new()
@@ -1513,6 +1553,16 @@ fn describe_permission_with(p: &crate::backend::types::PermissionRequest, detail
             "**原因**: {}\n",
             clip::clip(reason).cut(SurfaceBudget::chars(PERMISSION_REASON_MAX_CHARS))
         ));
+    }
+
+    if let Some(context) = &p.tool {
+        append_tool_context(&mut s, context, details_only, summary_object.as_deref());
+        if details_only {
+            return s.trim_end_matches('\n').to_string();
+        }
+        s.push('\n');
+        s.push_str(crate::feishu::card::vocab::PERMISSION_ASK);
+        return s;
     }
 
     if !p.patterns.is_empty() {
@@ -1578,8 +1628,20 @@ fn append_permission_diff(
         .or_else(|| parsed.as_ref().and_then(|d| d.path.as_deref()))
         .or_else(|| p.patterns.first().map(String::as_str))
         .unwrap_or("?");
+    append_diff_change(s, path, diff, parsed.as_ref());
+    true
+}
+
+/// Append the diff header and fenced hunk body shared by a legacy
+/// metadata-diff permission and a neutral `ToolDetail::FileEdits` context.
+fn append_diff_change(
+    s: &mut String,
+    path: &str,
+    diff: &str,
+    parsed: Option<&crate::feishu::card::tool_render::EditDiff>,
+) {
     let shown_path = clip::clip(path).cut(SurfaceBudget::chars(200));
-    match parsed.as_ref() {
+    match parsed {
         Some(d) => s.push_str(&format!(
             "**改动**: 📄 `{shown_path}` (+{} −{})\n",
             d.additions, d.deletions
@@ -1591,7 +1653,7 @@ fn append_permission_diff(
     // first pattern (#794). No agreement check runs across every touched
     // file, so a multi-file patch fences with the selected file's grammar.
     let language = language_for_path(path);
-    let body = parsed.map(|d| d.body).unwrap_or_else(|| diff.to_string());
+    let body = parsed.map(|d| d.body.clone()).unwrap_or_else(|| diff.to_string());
     // Clip BARE, then say so outside the fence: the `…` a marked cut
     // appends immediately before the closing fence stops Feishu rendering
     // the block as code at all (#788) — and this is the card where a reader
@@ -1609,7 +1671,106 @@ fn append_permission_diff(
         s.push_str(DIFF_TRUNCATION_NOTE);
         s.push('\n');
     }
-    true
+}
+
+/// Render the neutral tool-call context an agent permission request carries:
+/// its title, detail-specific facts, diff when the detail is file edits, and
+/// every location the call named.
+fn append_tool_context(
+    s: &mut String,
+    context: &crate::backend::types::PermissionToolContext,
+    details_only: bool,
+    summary_object: Option<&str>,
+) {
+    let render_value = |s: &mut String, label: &str, value: &str| {
+        let value = value.trim();
+        if value.is_empty() {
+            return;
+        }
+        if details_only && summary_object.is_some_and(|object| summary_object_matches(object, value)) {
+            return;
+        }
+        s.push_str(&format!("**{label}**: `{value}`\n"));
+    };
+    if let Some(title) = &context.title {
+        render_value(s, "标题", title);
+    }
+    let mut rendered_edits = false;
+    match &context.detail {
+        ToolDetail::Command {
+            command,
+            cwd,
+            description,
+            ..
+        } => {
+            render_value(s, "命令", command);
+            if let Some(cwd) = cwd {
+                render_value(s, "目录", cwd);
+            }
+            if let Some(description) = description {
+                render_value(s, "说明", description);
+            }
+        }
+        ToolDetail::FileEdits(edits) => {
+            if let Some(edit) = edits
+                .iter()
+                .find(|edit| edit.diff.as_deref().is_some_and(|diff| !diff.trim().is_empty()))
+            {
+                let path = edit.rename_to.as_deref().unwrap_or(&edit.path);
+                if let Some(diff) = edit.diff.as_deref() {
+                    append_tool_diff(s, path, diff);
+                    rendered_edits = true;
+                }
+            }
+            if !rendered_edits {
+                for edit in edits {
+                    render_value(s, "对象", &edit.path);
+                }
+            }
+        }
+        ToolDetail::Read { path, directory, .. } => {
+            if let Some(path) = path {
+                render_value(s, "路径", path);
+            }
+            if *directory {
+                s.push_str("**类型**: 目录\n");
+            }
+        }
+        ToolDetail::Search { query, scope, .. } => {
+            if let Some(query) = query {
+                render_value(s, "查询", query);
+            }
+            let scope = match scope {
+                crate::backend::SearchScope::FileName => "文件名",
+                crate::backend::SearchScope::Content => "内容",
+                crate::backend::SearchScope::Web => "网页",
+            };
+            s.push_str(&format!("**范围**: {scope}\n"));
+        }
+        _ => {}
+    }
+    if !context.locations.is_empty() {
+        let locations: Vec<String> = context
+            .locations
+            .iter()
+            .map(context_location_text)
+            .filter(|location| {
+                !(details_only
+                    && summary_object.is_some_and(|object| summary_object_matches(object, location)))
+            })
+            .collect();
+        if !locations.is_empty() {
+            s.push_str("**位置**:\n");
+            for location in locations {
+                s.push_str(&format!("- `{location}`\n"));
+            }
+        }
+    }
+}
+
+fn append_tool_diff(s: &mut String, path: &str, diff: &str) {
+    let parsed = parse_edit_diff(diff);
+    append_diff_change(s, path, diff, parsed.as_ref());
 }
 
 /// Append the non-diff metadata block (or its compact fallback), skipping a
@@ -1700,6 +1861,16 @@ impl PermissionOverflow {
 /// the metadata actually carrying a diff, never on the action name alone: an
 /// `edit` with no diff still renders its scaffolding in one element.
 fn renders_diff_body(p: &crate::backend::types::PermissionRequest) -> bool {
+    if let Some(context) = &p.tool {
+        return permission_request_view(p).renders_diff_body
+            && matches!(
+                &context.detail,
+                ToolDetail::FileEdits(edits)
+                    if edits
+                        .iter()
+                        .any(|edit| edit.diff.as_deref().is_some_and(|diff| !diff.is_empty()))
+            );
+    }
     let action = p.permission.as_deref().unwrap_or("?");
     permission_view(action).renders_diff_body && diff_from_metadata(p.metadata.as_ref()).is_some()
 }
@@ -1744,6 +1915,7 @@ mod tests {
             always: vec![],
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            tool: None,
         }
     }
 
@@ -1935,6 +2107,7 @@ Index: /proj/src/main.rs
             always: vec![],
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            tool: None,
         };
         let rendered = describe_permission(&p);
         assert!(
@@ -1974,6 +2147,7 @@ Index: /proj/src/main.rs
             always: vec![],
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            tool: None,
         };
         let bare = rendered_permission_chars(&p);
         assert!(
@@ -2017,6 +2191,7 @@ Index: /proj/src/main.rs
             always: vec![],
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            tool: None,
         };
         assert_eq!(
             rendered_permission_chars(&p),
@@ -2073,6 +2248,7 @@ Index: /proj/src/main.rs
             always: vec![],
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            tool: None,
         };
         assert!(
             rendered_permission_chars(&p) > crate::backend::PERMISSION_BODY_MAX_CHARS,
@@ -2124,6 +2300,7 @@ Index: /proj/src/main.rs
             always: vec![],
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            tool: None,
         };
         assert!(
             p.total_target_len() > crate::backend::PERMISSION_TARGET_MAX_CHARS,
@@ -2281,6 +2458,7 @@ Index: /proj/src/main.rs
             always: Vec::new(),
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            tool: None,
         };
         let target = permission_target(&p);
         assert!(
@@ -2303,6 +2481,7 @@ Index: /proj/src/main.rs
             always: Vec::new(),
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            tool: None,
         };
         assert_eq!(
             permission_target(&p),
@@ -2331,6 +2510,7 @@ Index: /proj/src/main.rs
                 always: Vec::new(),
                 options: crate::backend::types::default_permission_options(true),
                 decision: Default::default(),
+                tool: None,
             };
             let details = describe_permission_details(&p);
             assert!(
@@ -2361,6 +2541,7 @@ Index: /proj/src/main.rs
                 always: Vec::new(),
                 options: crate::backend::types::default_permission_options(true),
                 decision: Default::default(),
+                tool: None,
             };
             assert_eq!(permission_target(&p), expected);
             assert_eq!(
@@ -2385,6 +2566,7 @@ Index: /proj/src/main.rs
                 always: Vec::new(),
                 options: crate::backend::types::default_permission_options(true),
                 decision: Default::default(),
+                tool: None,
             };
             let details = describe_permission_details(&p);
             assert!(
@@ -2430,6 +2612,7 @@ Index: /proj/src/main.rs
             always: Vec::new(),
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            tool: None,
         };
         let details = describe_permission_details(&p);
         assert!(

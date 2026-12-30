@@ -7,12 +7,12 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::acp::client::{AcpClient, AcpTimeouts};
-use crate::backend::types::{CreateSessionInput, Location};
+use crate::backend::types::{CreateSessionInput, Location, SessionListQuery};
 use crate::backend::{Backend, RestartOutcome, ServerLifecycle};
 use crate::bridge::handler::App;
 use crate::bridge::test_support::{
-    ElementTag, HostCardAction, RecordingPlatform, card_header, card_tags, card_text, final_card, incoming,
-    seed_session, send_command, test_config,
+    ElementTag, HostCardAction, RecordingPlatform, card_buttons, card_header, card_tags, card_text,
+    final_card, incoming, seed_session, send_command, test_config,
 };
 use crate::bridge::tests::drain::{wait_for_card_header, wait_for_card_text};
 use crate::config::ThreadKey;
@@ -1108,4 +1108,335 @@ async fn host_confirmation_card_reject_on_execution_controlling_file_keeps_it_ab
         !hook.exists(),
         "the rejected execution-controlling write must not land"
     );
+}
+
+fn acp_permission_args(options: serde_json::Value) -> Vec<String> {
+    let request = json!({
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "{{sessionId}}",
+            "toolCall": {
+                "toolCallId": "call_edit_config",
+                "title": "Update config",
+                "kind": "edit",
+                "status": "pending",
+                "content": [{
+                    "type": "diff",
+                    "path": "/work/config.json",
+                    "oldText": "debug = false",
+                    "newText": "debug = true",
+                }],
+                "locations": [{ "path": "/work/config.json", "line": 3 }],
+            },
+            "options": options,
+        }
+    })
+    .to_string();
+    vec!["--client-request".to_string(), request]
+}
+
+fn acp_custom_options() -> serde_json::Value {
+    json!([
+        { "optionId": "opt_once", "name": "Yes, once", "kind": "allow_once" },
+        { "optionId": "opt_always", "name": "Yes, and auto-accept all actions", "kind": "allow_always" },
+        { "optionId": "opt_no", "name": "No, tell the agent what to do", "kind": "reject_once" },
+        { "optionId": "opt_never", "name": "Never allow", "kind": "reject_always" }
+    ])
+}
+
+fn acp_permission_button<'a>(card: &'a serde_json::Value, label: &str) -> &'a serde_json::Value {
+    card_buttons(card)
+        .into_iter()
+        .find(|button| button["text"]["content"] == json!(label))
+        .unwrap_or_else(|| panic!("permission button `{label}` missing from card: {card}"))
+}
+
+async fn acp_wait_pending(
+    client: &Arc<AcpClient>,
+    count: usize,
+) -> Vec<crate::backend::types::PermissionRequest> {
+    super::wait_until("pending ACP permissions", || async {
+        let permissions = client.list_permissions(None).await.expect("list permissions");
+        (permissions.len() == count).then_some(permissions)
+    })
+    .await
+}
+
+#[tokio::test]
+async fn acp_permission_card_renders_agent_labels_and_kind_styling_and_replies_selected_id() {
+    let args = acp_permission_args(acp_custom_options());
+    let fixture = acp_bridge_app(&args).await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "改一下配置".into(),
+            None,
+        ))
+        .await;
+    let pending = acp_wait_pending(&fixture.client, 1).await;
+    let request_id = pending[0].request_id.clone();
+    let mut seen = std::collections::HashSet::new();
+    fixture
+        .app
+        .permission
+        .sweep(&fixture.app.flow_handles(), &mut seen)
+        .await;
+
+    let cards = fixture.platform.sent_cards().await;
+    let card = cards
+        .iter()
+        .find(|card| card_text(card).contains("Update config"))
+        .expect("the ACP permission card is sent");
+    let text = card_text(card);
+    assert!(text.contains("编辑文件"), "neutral edit label renders: {text}");
+    assert!(text.contains("Update config"), "toolCall title renders: {text}");
+    assert!(
+        text.contains("/work/config.json"),
+        "toolCall location renders: {text}"
+    );
+    assert!(text.contains("+debug = true"), "toolCall diff renders: {text}");
+
+    let once = acp_permission_button(card, "Yes, once");
+    let always = acp_permission_button(card, "Yes, and auto-accept all actions");
+    let no = acp_permission_button(card, "No, tell the agent what to do");
+    let never = acp_permission_button(card, "Never allow");
+    assert_eq!(once["type"], json!("primary"));
+    assert_eq!(always["type"], json!("default"));
+    assert_eq!(no["type"], json!("danger"));
+    assert_eq!(never["type"], json!("danger"));
+    assert_eq!(once["value"]["option_kind"], json!("allow_once"));
+    assert_eq!(always["value"]["option_kind"], json!("allow_always"));
+    assert_eq!(no["value"]["option_kind"], json!("reject_once"));
+    assert_eq!(never["value"]["option_kind"], json!("reject_always"));
+
+    let message_id = fixture
+        .app
+        .permission
+        .sent_cards
+        .lock()
+        .await
+        .get(&request_id)
+        .expect("standalone permission card recorded")
+        .message_id
+        .clone();
+    let result = fixture
+        .app
+        .host_action_on_message(always["value"].clone(), &message_id)
+        .await
+        .expect("click the agent option");
+    assert!(result.card.is_some() || result.toast.is_some());
+    let responses = fixture.fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "outcome": "selected", "optionId": "opt_always" }),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
+async fn autoaccept_answers_ordinary_acp_permission_through_its_allow_once_option_id() {
+    let args = acp_permission_args(acp_custom_options());
+    let fixture = acp_bridge_app(&args).await;
+    send_command(&fixture.app, "/autoaccept on", "msg_autoaccept").await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "改一下配置".into(),
+            None,
+        ))
+        .await;
+    let _ = acp_wait_pending(&fixture.client, 1).await;
+    let mut seen = std::collections::HashSet::new();
+    fixture
+        .app
+        .permission
+        .sweep(&fixture.app.flow_handles(), &mut seen)
+        .await;
+
+    let responses = fixture.fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "outcome": "selected", "optionId": "opt_once" }),
+        "autoaccept answers through the agent's allow-once option id: {responses:?}"
+    );
+    let cards = fixture.platform.sent_cards().await;
+    assert!(
+        !cards
+            .iter()
+            .any(|card| card_text(card).contains("Yes, and auto-accept all actions")),
+        "autoaccepted ACP permission renders no card"
+    );
+}
+
+#[tokio::test]
+async fn autoaccept_leaves_an_acp_permission_without_allow_once_for_the_user() {
+    let args = acp_permission_args(json!([
+        { "optionId": "always_only", "name": "Always allow edits", "kind": "allow_always" },
+        { "optionId": "reject_only", "name": "Never allow", "kind": "reject_once" }
+    ]));
+    let fixture = acp_bridge_app(&args).await;
+    send_command(&fixture.app, "/autoaccept on", "msg_autoaccept").await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "改一下配置".into(),
+            None,
+        ))
+        .await;
+    let pending = acp_wait_pending(&fixture.client, 1).await;
+    assert_eq!(
+        pending[0].decision,
+        crate::backend::types::PermissionDecision::Ordinary
+    );
+    let mut seen = std::collections::HashSet::new();
+    fixture
+        .app
+        .permission
+        .sweep(&fixture.app.flow_handles(), &mut seen)
+        .await;
+    assert!(
+        fixture.fake.client_responses().is_empty(),
+        "a request with no allow-once option is outside autoaccept's scope"
+    );
+    assert_eq!(acp_wait_pending(&fixture.client, 1).await.len(), 1);
+    let cards = fixture.platform.sent_cards().await;
+    assert!(
+        cards
+            .iter()
+            .any(|card| card_text(card).contains("Always allow edits")),
+        "the request still surfaces its agent labels"
+    );
+}
+
+#[tokio::test]
+async fn stale_click_on_a_dead_acp_process_fails_clearly_not_as_handled() {
+    let mut args = acp_permission_args(acp_custom_options());
+    args.push("--session-capability".to_string());
+    args.push("list".to_string());
+    args.push("--die-on-method".to_string());
+    args.push("session/list".to_string());
+    let fixture = acp_bridge_app(&args).await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "改一下配置".into(),
+            None,
+        ))
+        .await;
+    let pending = acp_wait_pending(&fixture.client, 1).await;
+    let request_id = pending[0].request_id.clone();
+    let mut seen = std::collections::HashSet::new();
+    fixture
+        .app
+        .permission
+        .sweep(&fixture.app.flow_handles(), &mut seen)
+        .await;
+    let cards = fixture.platform.sent_cards().await;
+    let card = cards
+        .iter()
+        .find(|card| card_text(card).contains("Update config"))
+        .expect("the ACP permission card is sent");
+    let allow = acp_permission_button(card, "Yes, once")["value"].clone();
+    let message_id = fixture
+        .app
+        .permission
+        .sent_cards
+        .lock()
+        .await
+        .get(&request_id)
+        .expect("standalone permission card recorded")
+        .message_id
+        .clone();
+
+    let _ = fixture
+        .client
+        .list_sessions(SessionListQuery::default())
+        .await
+        .expect_err("the agent dies on session/list");
+    super::wait_until("dead process clears pending permissions", || async {
+        fixture
+            .client
+            .list_permissions(None)
+            .await
+            .expect("list permissions")
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+
+    let result = fixture
+        .app
+        .host_action_on_message(allow, &message_id)
+        .await
+        .expect("the stale click returns a failure result");
+    assert_eq!(result.toast.as_deref(), Some("无法读取选项，请重试"));
+    let text = result.card.as_ref().map(card_text).unwrap_or_default();
+    assert!(
+        !text.contains("已处理") && result.toast.as_deref() != Some("该权限已处理"),
+        "a dead process's card click must not report success: toast={:?} card={text}",
+        result.toast
+    );
+}
+
+#[tokio::test]
+async fn slash_stop_cancels_pending_acp_permission_requests() {
+    let mut args = Vec::new();
+    for _ in 0..2 {
+        args.extend(acp_permission_args(acp_custom_options()));
+    }
+    args.push("--client-requests-parallel".to_string());
+    args.push("--prompt-wait-for-cancel".to_string());
+    let fixture = acp_bridge_app(&args).await;
+    let app_for_turn = Arc::clone(&fixture.app);
+    let message = incoming(
+        "msg_1".into(),
+        "chat_1".into(),
+        "p2p".into(),
+        None,
+        "慢慢来".into(),
+        None,
+    );
+    let turn = tokio::spawn(async move { app_for_turn.handle_message(message).await });
+    fixture.fake.wait_for_requests("session/prompt", 1).await;
+    let _ = acp_wait_pending(&fixture.client, 2).await;
+
+    send_command(&fixture.app, "/stop", "msg_stop").await;
+    tokio::time::timeout(Duration::from_secs(5), turn)
+        .await
+        .expect("the stopped turn finishes")
+        .expect("the prompt task completes");
+    let responses = fixture.fake.wait_for_client_responses(2).await;
+    for response in &responses {
+        assert_eq!(
+            response["result"],
+            json!({ "outcome": "cancelled" }),
+            "/stop says cancelled to every pending permission: {response:?}"
+        );
+    }
+    assert!(
+        fixture
+            .client
+            .list_permissions(None)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    let card = final_card(&fixture.platform).await;
+    assert_eq!(card_header(&card), "⏹ 已停止");
 }

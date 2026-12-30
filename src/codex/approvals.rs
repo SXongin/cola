@@ -1456,6 +1456,7 @@ pub(super) fn permission(
         always: Vec::new(),
         options: default_permission_options(always_supported),
         decision: Default::default(),
+        tool: None,
     }
 }
 

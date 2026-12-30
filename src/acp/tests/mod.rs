@@ -11,6 +11,7 @@ use serde_json::json;
 mod agent;
 mod bridge;
 mod host;
+mod permissions;
 mod session;
 mod tools;
 

@@ -16,6 +16,7 @@ async fn permission_poller_sends_card_and_card_action_replies() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let (app, _platform) = build_app(cfg, backend).await;
 
@@ -402,6 +403,7 @@ async fn inline_permission_click_carries_the_receipt_in_the_ack() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let (app, platform) = build_app(cfg, backend).await;
 
@@ -660,6 +662,7 @@ async fn permission_poller_recovers_when_a_list_call_hangs() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     // The first list call hangs forever, like a request in flight when the
     // server was SIGTERM'd; later calls serve normally.
@@ -711,6 +714,7 @@ async fn autoaccept_toggle_on_permission_card_flips_flag_and_approves() {
             always: Vec::new(),
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            tool: None,
         },
         // A second, already-pending request for the same session — the
         // toggle approves it too and must drop its inline section in the
@@ -726,6 +730,7 @@ async fn autoaccept_toggle_on_permission_card_flips_flag_and_approves() {
             always: Vec::new(),
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            tool: None,
         },
     ]);
     let perm_calls = backend.reply_permission_calls.clone();
@@ -1147,6 +1152,7 @@ async fn autoaccept_skips_an_explicit_pending_permission() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(false),
         decision: crate::backend::types::PermissionDecision::Explicit,
+        tool: None,
     }]);
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());
@@ -1241,6 +1247,7 @@ async fn auto_accept_session_answers_permission_without_card() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let perm_calls = mock.reply_permission_calls.clone();
     let reply_sessions = mock.reply_permission_sessions.clone();
@@ -1325,6 +1332,7 @@ async fn autoaccept_on_approves_already_pending_permission() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let perm_calls = mock.reply_permission_calls.clone();
     let (app, _platform) = build_app(cfg, mock).await;
@@ -1390,6 +1398,7 @@ async fn autoaccept_on_approves_child_session_permission() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     mock.with_session_parent("ses_child", "ses_test");
     let perm_calls = mock.reply_permission_calls.clone();
@@ -1445,6 +1454,7 @@ async fn a_childs_approval_still_rehomes_to_the_parents_card() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     });
     backend.with_session_parent("ses_child", "ses_test");
     // The parent's read names the child as a launched run: the run's identity
@@ -1664,6 +1674,7 @@ async fn separate_permission_card_sent_into_topic_for_topic_session() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let (app, platform) = build_app(cfg, backend).await;
 
@@ -1736,6 +1747,7 @@ fn perm_req(id: &str, session: &str, pattern: &str) -> crate::backend::types::Pe
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }
 }
 
@@ -3800,6 +3812,7 @@ async fn an_over_budget_permission_surfaces_with_a_post_companion_and_approves()
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -3926,6 +3939,7 @@ async fn a_body_overflow_summary_allow_is_proven_by_the_delivered_description() 
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     };
     assert_eq!(
         crate::bridge::request::kind::permission_overflow(&request),
@@ -4007,6 +4021,7 @@ async fn an_over_budget_diff_permission_takes_the_body_companion() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     };
     assert_eq!(
         crate::bridge::request::kind::permission_overflow(&request),
@@ -4066,6 +4081,7 @@ async fn a_normal_diff_permission_stays_on_the_card_and_needs_no_companion() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     };
     assert_eq!(
         crate::bridge::request::kind::permission_overflow(&request),
@@ -4131,6 +4147,7 @@ async fn a_stale_companion_digest_is_refused_at_the_click() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, _platform) = build_app(cfg, backend).await;
@@ -4205,6 +4222,7 @@ async fn a_sweep_replaces_a_stale_companion_record_before_surfacing() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     };
     let mut backend = MockBackend::new(realistic_parts());
     backend.ask_permissions(vec![request.clone()]);
@@ -4347,6 +4365,7 @@ async fn an_over_budget_permission_without_a_reply_target_sends_the_companion_in
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -4490,6 +4509,7 @@ async fn an_over_budget_permission_without_a_card_target_is_refused() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -4529,6 +4549,7 @@ async fn a_definitely_failed_post_falls_to_a_file_companion() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -4592,6 +4613,7 @@ async fn an_ambiguous_companion_send_surfaces_the_fallback_card_and_is_not_retri
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -4696,6 +4718,7 @@ async fn an_allow_click_on_an_uncertain_companion_is_refused() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -4774,6 +4797,7 @@ async fn an_ambiguous_file_after_a_definite_post_failure_is_uncertain() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -4855,6 +4879,7 @@ async fn an_empty_companion_message_id_is_not_a_delivery() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     backend
         .fail_reply_permission_count
@@ -4902,6 +4927,7 @@ async fn an_over_budget_allow_result_card_names_the_target() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let (app, _platform) = build_app(cfg, backend).await;
     seed_live_card(&app, "ses_test", "om_live").await;
@@ -4968,6 +4994,7 @@ async fn an_over_budget_post_body_falls_to_a_file_companion() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -5194,6 +5221,7 @@ async fn an_over_summed_permission_surfaces_with_a_companion() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -5254,6 +5282,7 @@ async fn a_body_overflow_also_takes_the_companion_lane() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -5322,6 +5351,7 @@ async fn a_failed_companion_and_failed_fallback_send_keep_the_request_retryable(
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -5402,6 +5432,7 @@ async fn auto_accept_approves_an_unshowable_permission() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -5497,6 +5528,7 @@ async fn autoaccept_on_approves_an_already_pending_unshowable_permission() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, _platform) = build_app(cfg, backend).await;
@@ -5540,6 +5572,7 @@ async fn autoaccept_on_with_an_unwritable_store_approves_nothing() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, _platform) = build_app(cfg, backend).await;
@@ -5586,6 +5619,7 @@ async fn a_failed_auto_accept_of_an_unshowable_permission_is_retried() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     backend
         .fail_reply_permission_count
@@ -5669,6 +5703,7 @@ async fn an_unknown_auto_accept_flag_never_declines_an_unshowable_permission() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     backend.fail_session_infos(1);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -5733,6 +5768,7 @@ async fn an_unknown_auto_accept_flag_retries_a_showable_permission() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     backend.fail_session_infos(1);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -5853,6 +5889,7 @@ async fn a_permission_toggle_whose_flag_write_fails_approves_nothing() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let perm_calls = backend.reply_permission_calls.clone();
     let (app, _platform) = build_app(cfg, backend).await;
@@ -5928,6 +5965,7 @@ async fn a_failing_auto_accept_warns_once_then_debugs_and_reports_recovery() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     backend.fail_permission_replies(2);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -6302,6 +6340,7 @@ async fn a_custom_permission_option_renders_and_replies_with_its_option_id() {
             },
         ],
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, _platform) = build_app(cfg, backend).await;
@@ -6367,6 +6406,7 @@ async fn a_custom_reject_option_replies_with_its_option_id() {
             },
         ],
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, _platform) = build_app(cfg, backend).await;
@@ -6439,6 +6479,7 @@ async fn autoaccept_on_approves_a_pending_request_via_its_allow_once_option() {
             },
         ],
         decision: crate::backend::types::PermissionDecision::Ordinary,
+        tool: None,
     }]);
     let perm_calls = mock.reply_permission_calls.clone();
     let (app, _platform) = build_app(cfg, mock).await;
@@ -6490,6 +6531,7 @@ async fn agent_option_ids_colliding_with_control_verbs_are_replied_as_options() 
                 },
             ],
             decision: Default::default(),
+            tool: None,
         }]);
         let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
         let (app, platform) = build_app(cfg, backend).await;
@@ -6578,6 +6620,7 @@ async fn a_blocked_proof_refusal_uses_reject_once_when_reject_always_comes_first
             },
         ],
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, _platform) = build_app(cfg, backend).await;
@@ -6657,6 +6700,7 @@ async fn autoaccept_toggle_on_permission_card_uses_custom_allow_once_option() {
             },
         ],
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, _platform) = build_app(cfg, backend).await;
@@ -6716,6 +6760,7 @@ async fn ordinary_request_without_allow_once_hides_toggle_and_keeps_its_card() {
             },
         ],
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, _platform) = build_app(cfg, backend).await;
@@ -6802,6 +6847,7 @@ async fn a_reject_always_option_click_keeps_refusal_receipt_and_toast() {
             },
         ],
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, _platform) = build_app(cfg, backend).await;
@@ -7086,6 +7132,7 @@ async fn a_200_option_ordinary_card_pages_to_the_last_option_and_replies_its_id(
         always: Vec::new(),
         options: options.clone(),
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -7165,6 +7212,7 @@ async fn a_200_option_inline_permission_pages_within_budget_and_replies_its_id()
         always: Vec::new(),
         options: options.clone(),
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, _platform) = build_app(cfg, backend).await;
@@ -7353,6 +7401,7 @@ async fn page_click_keeps_the_card_when_pending_read_fails_or_request_vanishes()
             })
             .collect(),
         decision: Default::default(),
+        tool: None,
     };
     let mut backend = MockBackend::new(realistic_parts());
     backend.ask_permissions(vec![request.clone()]);
@@ -7441,6 +7490,7 @@ async fn standalone_page_click_falls_through_when_a_live_card_has_no_block() {
             })
             .collect(),
         decision: Default::default(),
+        tool: None,
     };
     let mut backend = MockBackend::new(realistic_parts());
     backend.ask_permissions(vec![request]);
@@ -7510,6 +7560,7 @@ async fn an_allow_only_overflow_refuses_through_the_cancel_seam() {
             },
         ],
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let cancels = std::sync::Arc::clone(&backend.cancel_permission_calls);
@@ -7559,6 +7610,7 @@ async fn an_allow_only_blocked_proof_refuses_through_the_cancel_seam() {
             },
         ],
         decision: Default::default(),
+        tool: None,
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let cancels = std::sync::Arc::clone(&backend.cancel_permission_calls);
@@ -7642,6 +7694,7 @@ async fn a_very_long_option_name_is_clipped_on_ordinary_and_inline_cards() {
                 kind: PermissionOptionKind::AllowOnce,
             }],
             decision: Default::default(),
+            tool: None,
         }]);
         let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
         let (app, platform) = build_app(cfg, backend).await;
@@ -7789,6 +7842,7 @@ async fn a_long_reject_option_id_stays_within_ordinary_and_inline_cards() {
                 },
             ],
             decision: Default::default(),
+            tool: None,
         }]);
         let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
         let (app, platform) = build_app(cfg, backend).await;
@@ -7948,6 +8002,7 @@ async fn a_full_page_of_long_option_ids_pages_within_budget_and_replies_exact_id
             always: Vec::new(),
             options: long_options.clone(),
             decision: Default::default(),
+            tool: None,
         }]);
         let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
         let (app, platform) = build_app(cfg, backend).await;
@@ -8050,6 +8105,7 @@ async fn a_long_allow_option_id_stays_within_cards_and_confirms_exact_id() {
                 },
             ],
             decision: Default::default(),
+            tool: None,
         }]);
         let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
         let (app, platform) = build_app(cfg, backend).await;
@@ -8199,6 +8255,7 @@ async fn reused_request_id_stale_ordinary_and_inline_long_option_cards_do_not_re
             always: Vec::new(),
             options: old_options.clone(),
             decision: Default::default(),
+            tool: None,
         }]);
         let pending = std::sync::Arc::clone(&backend.permissions);
         let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -8514,6 +8571,7 @@ async fn reused_request_id_stale_paging_cards_do_not_page_or_reply() {
             always: Vec::new(),
             options: old_options.clone(),
             decision: Default::default(),
+            tool: None,
         }]);
         let pending = std::sync::Arc::clone(&backend.permissions);
         let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -8657,6 +8715,7 @@ async fn reused_request_id_stale_autoaccept_and_blocked_proof_do_not_act() {
         always: Vec::new(),
         options: old_options.clone(),
         decision: Default::default(),
+        tool: None,
     }]);
     let pending = std::sync::Arc::clone(&backend.permissions);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -8781,6 +8840,7 @@ async fn legacy_cards_without_options_fingerprint_keep_working() {
                 },
             ],
             decision: Default::default(),
+            tool: None,
         }]);
         let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
         let (app, platform) = build_app(cfg, backend).await;

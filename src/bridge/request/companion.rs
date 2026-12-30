@@ -10,9 +10,9 @@ use crate::bridge::surfaces::{CompanionDelivery, CompanionLane, Surfaces};
 
 use super::kind::{
     PermissionOverflow, describe_permission, describe_permission_details, permission_overflow,
-    permission_target,
+    permission_request_view, permission_target,
 };
-use crate::feishu::card::tool_view::{PermissionView, permission_view};
+use crate::feishu::card::tool_view::PermissionView;
 
 /// The exact content a companion carries and the digest covers.
 ///
@@ -277,8 +277,7 @@ pub(crate) async fn ensure_permission_companion(
     };
 
     let body = companion_text(p);
-    let action = p.permission.as_deref().unwrap_or("?");
-    let PermissionView { icon, label, .. } = permission_view(action);
+    let PermissionView { icon, label, .. } = permission_request_view(p);
     // A TARGET overflow is raw text, so it gets the action header and a fenced
     // block. A BODY overflow is already the renderer's markdown (action,
     // metadata, footer); send it as-is — fencing it would show the markdown
@@ -511,6 +510,7 @@ mod tests {
             always: Vec::new(),
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            tool: None,
         }
     }
 

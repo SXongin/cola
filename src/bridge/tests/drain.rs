@@ -1538,6 +1538,7 @@ async fn pending_permission_app() -> (
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());

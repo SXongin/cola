@@ -42,6 +42,7 @@ fn permission_without_session(request_id: &str) -> crate::backend::types::Permis
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }
 }
 

@@ -4,8 +4,9 @@
 //! This slice owns the process lifecycle, the `initialize` negotiation,
 //! diagnostics/restart, `session/new`, text Turn streaming, the Session
 //! surfaces (`list`/`set_title`/`delete`/`close`), restore after an ACP
-//! process or cola restart (#1591), and the host fs/terminal callbacks
-//! (#1592). Session-keyed operations
+//! process or cola restart (#1591), the host fs/terminal callbacks (#1592),
+//! and agent permission requests with their ordered options (#1594).
+//! Session-keyed operations
 //! and pending requests stay bound to their process generation; the ACP
 //! `sessionId` is the durable identity used for restore and `session/list`.
 //! Control waits are timeout-bounded; a timed-out Turn gets a bounded cancel
@@ -236,6 +237,30 @@ impl AcpClient {
 
     fn command_line(&self) -> String {
         self.settings.command_line()
+    }
+
+    /// The live generation's host when the agent process can still answer a
+    /// permission; process death makes every pending permission unanswerable
+    /// with a clear error instead of a false success.
+    async fn answerable_permission_host(&self, request_id: &str) -> BridgeResult<Arc<AcpHost>> {
+        let slot = self.attached.lock().await;
+        let Some(attached) = slot.as_ref() else {
+            return Err(BridgeError::Client {
+                client: "acp",
+                detail: format!(
+                    "ACP agent process is not running; permission `{request_id}` is not answerable"
+                ),
+            });
+        };
+        if !attached.process.is_alive().await {
+            return Err(BridgeError::Client {
+                client: "acp",
+                detail: format!(
+                    "ACP agent process exited; pending permission `{request_id}` is no longer answerable"
+                ),
+            });
+        }
+        Ok(Arc::clone(&attached.host))
     }
 
     fn client_error(error: AcpError) -> BridgeError {
@@ -581,7 +606,7 @@ impl AcpClient {
         {
             return Ok(());
         }
-        let process = {
+        let (process, host) = {
             let slot = self.attached.lock().await;
             let Some(attached) = slot.as_ref() else {
                 return Err(lost_session_error(session_id, "is not running"));
@@ -595,8 +620,9 @@ impl AcpClient {
             if snapshot.active_turn.is_none() {
                 return Ok(());
             }
-            Arc::clone(&attached.process)
+            (Arc::clone(&attached.process), Arc::clone(&attached.host))
         };
+        host.cancel_session_permissions(session_id);
         process
             .notify(
                 "session/cancel",
@@ -657,7 +683,7 @@ async fn close_idle_session_owned(
     timeouts: AcpTimeouts,
 ) -> BridgeResult<bool> {
     let _operation = session_lock.lock().await;
-    let (process, generation, wire_session_id) = {
+    let (process, host, generation, wire_session_id) = {
         let slot = attached.lock().await;
         let Some(attached) = slot.as_ref() else {
             return Ok(false);
@@ -673,6 +699,7 @@ async fn close_idle_session_owned(
         };
         (
             Arc::clone(&attached.process),
+            Arc::clone(&attached.host),
             attached.generation,
             wire_session_id,
         )
@@ -691,6 +718,7 @@ async fn close_idle_session_owned(
             code: Some(-32002), ..
         })) => {}
         Err(RpcFailure::Ambiguous(error)) => {
+            host.cancel_session_permissions(&session_id);
             let detail = format!("session/close outcome is unknown: {error}");
             let persisted = sessions.mark_lost(&session_id, &detail);
             let bridge = AcpClient::client_error(error);
@@ -704,6 +732,7 @@ async fn close_idle_session_owned(
             return Err(with_note(bridge, &note));
         }
     }
+    host.cancel_session_permissions(&session_id);
     sessions.mark_detached(&session_id, generation);
     Ok(true)
 }
@@ -1113,6 +1142,7 @@ struct PromptWaiter {
     turn_id: u64,
     wire_session_id: String,
     process: Arc<AcpProcess>,
+    host: Option<Arc<AcpHost>>,
     timeouts: AcpTimeouts,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
 }
@@ -1221,6 +1251,7 @@ impl PromptWaiter {
             turn_id,
             wire_session_id,
             process,
+            host,
             timeouts,
             ..
         } = self;
@@ -1233,19 +1264,23 @@ impl PromptWaiter {
                 turn_id,
                 MessageError::unclassified(timeout_error.to_string()),
             );
-            if outcome == PromptTimeoutOutcome::MarkedTimeout
-                && let Err(error) = process
+            if outcome == PromptTimeoutOutcome::MarkedTimeout {
+                if let Some(host) = &host {
+                    host.cancel_session_permissions(&session);
+                }
+                if let Err(error) = process
                     .notify(
                         "session/cancel",
                         json!({ "sessionId": &wire_session_id }),
                         timeouts.request,
                     )
                     .await
-            {
-                tracing::warn!(
-                    session = %session,
-                    "ACP timed-out prompt cancel failed: {error}"
-                );
+                {
+                    tracing::warn!(
+                        session = %session,
+                        "ACP timed-out prompt cancel failed: {error}"
+                    );
+                }
             }
             outcome
         };
@@ -1370,6 +1405,19 @@ impl Backend for AcpClient {
 
     fn pending_request_recovery(&self) -> PendingRequestRecovery {
         PendingRequestRecovery::Reattach
+    }
+
+    /// Connection-scoped: a pending agent permission belongs to the process
+    /// generation that received it. Reattaching the Session gives the agent
+    /// its one chance to replay on resume/load; a respawn starts a fresh
+    /// generation whose pending list is empty.
+    async fn recover_pending_requests(
+        &self,
+        session_id: &str,
+        _directory: Option<&str>,
+    ) -> BridgeResult<bool> {
+        self.ensure_session_live(session_id).await?;
+        Ok(true)
     }
 
     fn new_session_input(&self, directory: Option<&str>) -> CreateSessionInput {
@@ -1598,6 +1646,12 @@ impl Backend for AcpClient {
         let session_lock = self.session_lock(session_id);
         let _operation = session_lock.lock().await;
         let (process, generation) = self.ensure_session_live(session_id).await?;
+        let host = {
+            let slot = self.attached.lock().await;
+            slot.as_ref()
+                .filter(|attached| attached.generation == generation)
+                .map(|attached| Arc::clone(&attached.host))
+        };
         let chosen_id = message_id
             .map(str::to_string)
             .unwrap_or_else(crate::backend::parsing::cola_message_id);
@@ -1646,6 +1700,7 @@ impl Backend for AcpClient {
             turn_id,
             wire_session_id: cancel_wire_session_id,
             process,
+            host,
             timeouts: self.timeouts,
             cancel_rx,
         };
@@ -1660,22 +1715,27 @@ impl Backend for AcpClient {
         reply: &str,
         _directory: Option<&str>,
     ) -> BridgeResult<()> {
-        let host = {
-            let slot = self.attached.lock().await;
-            slot.as_ref().map(|attached| Arc::clone(&attached.host))
-        };
-        let Some(host) = host else {
-            return Err(BridgeError::NotFound(format!(
-                "ACP host confirmation `{request_id}` is not pending"
-            )));
-        };
+        let host = self.answerable_permission_host(request_id).await?;
         host.reply_permission(session_id, request_id, reply)
+    }
+
+    async fn cancel_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        _directory: Option<&str>,
+    ) -> BridgeResult<()> {
+        let host = self.answerable_permission_host(request_id).await?;
+        host.cancel_permission(session_id, request_id)
     }
 
     async fn list_permissions(&self, directory: Option<&str>) -> BridgeResult<Vec<PermissionRequest>> {
         let host = {
             let slot = self.attached.lock().await;
-            slot.as_ref().map(|attached| Arc::clone(&attached.host))
+            match slot.as_ref() {
+                Some(attached) if attached.process.is_alive().await => Some(Arc::clone(&attached.host)),
+                _ => None,
+            }
         };
         Ok(host
             .map(|host| host.list_permissions(directory))

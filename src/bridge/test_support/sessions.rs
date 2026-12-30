@@ -391,5 +391,6 @@ pub(crate) fn perm_request(
         always: vec![],
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }
 }

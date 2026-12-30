@@ -2102,6 +2102,7 @@ async fn a_delayed_autoaccept_keeps_a_recorded_model() {
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }]);
     let gate = backend.hold_reply_permission();
     let entered = backend.reply_permission_gate_entered.clone();

@@ -19,6 +19,7 @@ fn permission(request_id: &str, session_id: &str) -> crate::backend::types::Perm
         always: Vec::new(),
         options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
+        tool: None,
     }
 }
 

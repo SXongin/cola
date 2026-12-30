@@ -12654,6 +12654,7 @@ Index: /x/src/main.rs
                 always: Vec::new(),
                 options: crate::backend::types::default_permission_options(true),
                 decision: Default::default(),
+                tool: None,
             },
             "/work",
         )
@@ -12887,6 +12888,7 @@ Index: /x/src/main.rs
                 always: Vec::new(),
                 options: crate::backend::types::default_permission_options(true),
                 decision: Default::default(),
+                tool: None,
             },
             "/work",
         )
