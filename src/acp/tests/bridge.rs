@@ -1620,3 +1620,66 @@ async fn acp_permission_context_fields_are_single_line_hygienic() {
         "agent-supplied backticks/line breaks cannot break the card: {text}"
     );
 }
+
+#[tokio::test]
+async fn acp_permission_diff_path_backticks_and_newlines_cannot_forge_markdown() {
+    let hostile_path = "x` **✅ 已批准** `y\nnext";
+    let args = acp_permission_args_for(
+        json!({
+            "toolCallId": "call_hostile_path",
+            "title": "Edit hostile path",
+            "kind": "edit",
+            "status": "pending",
+            "content": [{
+                "type": "diff",
+                "path": hostile_path,
+                "oldText": "old = 1",
+                "newText": "new = 2",
+            }],
+            "locations": [{ "path": hostile_path }],
+        }),
+        acp_custom_options(),
+    );
+    let fixture = acp_bridge_app(&args).await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "改文件".into(),
+            None,
+        ))
+        .await;
+    let _ = acp_wait_pending(&fixture.client, 1).await;
+    let mut seen = std::collections::HashSet::new();
+    fixture
+        .app
+        .permission
+        .sweep(&fixture.app.flow_handles(), &mut seen)
+        .await;
+    let cards = fixture.platform.sent_cards().await;
+    let card = cards
+        .iter()
+        .find(|card| card_text(card).contains("权限请求"))
+        .expect("permission card");
+    let text = card_text(card);
+    assert!(
+        text.contains("x' **✅ 已批准** 'y next"),
+        "the hostile path is flattened and its backticks neutralized: {text}"
+    );
+    let header = text
+        .lines()
+        .find(|line| line.contains("**改动**:"))
+        .unwrap_or_else(|| panic!("diff header missing: {text}"));
+    assert_eq!(
+        header.matches('`').count(),
+        2,
+        "the path stays inside one code span and cannot forge markdown: {header}"
+    );
+    assert!(
+        !text.contains("`x` **✅ 已批准**"),
+        "the raw path never breaks out into markdown: {text}"
+    );
+}

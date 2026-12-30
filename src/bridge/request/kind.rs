@@ -1629,7 +1629,7 @@ fn append_diff_change(
     diff: &str,
     parsed: Option<&crate::feishu::card::tool_render::EditDiff>,
 ) {
-    let shown_path = clip::clip(path).cut(SurfaceBudget::chars(200));
+    let shown_path = sanitize_inline_field(path, 200).unwrap_or_else(|| "?".to_string());
     match parsed {
         Some(d) => s.push_str(&format!(
             "**改动**: 📄 `{shown_path}` (+{} −{})\n",
@@ -1665,7 +1665,7 @@ fn append_diff_change(
 /// Sanitize one agent-supplied inline field: flatten line breaks, replace
 /// backticks so a value cannot break its code span, and clip per field. The
 /// raw value stays in the context targets for the card budget and companion.
-fn inline_context_value(value: &str) -> Option<String> {
+fn sanitize_inline_field(value: &str, max_chars: usize) -> Option<String> {
     let flattened = value.replace("\r\n", "\n").replace(
         [
             '\r', '\n', '\u{000b}', '\u{000c}', '\u{0085}', '\u{2028}', '\u{2029}',
@@ -1673,7 +1673,11 @@ fn inline_context_value(value: &str) -> Option<String> {
         " ",
     );
     let safe = flattened.trim().replace('`', "'");
-    (!safe.is_empty()).then(|| clip::clip(&safe).cut(SurfaceBudget::chars(PERMISSION_TARGET_MAX_CHARS)))
+    (!safe.is_empty()).then(|| clip::clip(&safe).cut(SurfaceBudget::chars(max_chars)))
+}
+
+fn inline_context_value(value: &str) -> Option<String> {
+    sanitize_inline_field(value, PERMISSION_TARGET_MAX_CHARS)
 }
 
 /// Render the neutral tool-call context an agent permission request carries:

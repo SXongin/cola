@@ -101,19 +101,12 @@ impl AcpHost {
     /// frame receipt. The atomic clock is read FIRST, before any Session
     /// lookup or lock, so a concurrent cancellation can never be overtaken by
     /// a lookup between the arrival stamp and the cancellation epoch.
-    pub(crate) fn request_arrival_epoch(&self, method: &str, params: &Value) -> RequestArrival {
+    pub(crate) fn request_arrival_epoch(&self, method: &str, _params: &Value) -> RequestArrival {
         if method != "session/request_permission" {
             return RequestArrival::default();
         }
-        let epoch = self.cancel_clock.load(Ordering::SeqCst);
-        let wire_session_id = params
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .map(str::to_string);
         RequestArrival {
-            epoch,
-            wire_session_id,
+            epoch: self.cancel_clock.load(Ordering::SeqCst),
         }
     }
 
