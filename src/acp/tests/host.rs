@@ -380,6 +380,174 @@ async fn execution_controlling_writes_confirm_even_inside_root() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_control_enforces_session_ownership() {
+    use std::sync::Arc;
+
+    use super::super::host::AcpHost;
+    use super::super::session::AcpSessionStore;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let store = Arc::new(AcpSessionStore::new());
+    let cwd = project.to_string_lossy().into_owned();
+    store
+        .insert("session-a".to_string(), cwd.clone(), 20, 1)
+        .expect("session a");
+    store
+        .insert("session-b".to_string(), cwd.clone(), 20, 2)
+        .expect("session b");
+    let host = Arc::new(AcpHost::new(store, 20));
+
+    let created = host
+        .handle_request(
+            "terminal/create",
+            json!({
+                "sessionId": "session-a",
+                "command": "sh",
+                "args": ["-c", "printf secret; exec sleep 30"],
+                "cwd": cwd,
+            }),
+        )
+        .await
+        .expect("create terminal for session a");
+    let terminal_id = created["terminalId"].as_str().expect("terminal id").to_string();
+
+    let output_params = |session: &str| {
+        json!({
+            "sessionId": session,
+            "terminalId": terminal_id,
+        })
+    };
+    for method in [
+        "terminal/output",
+        "terminal/wait_for_exit",
+        "terminal/kill",
+        "terminal/release",
+    ] {
+        let error = host
+            .handle_request(method, output_params("session-b"))
+            .await
+            .expect_err("session b must not control session a's terminal");
+        assert!(
+            error.message.contains("unknown terminal id"),
+            "{method}: {error:?}"
+        );
+    }
+
+    let pending_host = Arc::clone(&host);
+    let output = wait_until("session a terminal output", || {
+        let host = Arc::clone(&pending_host);
+        let params = output_params("session-a");
+        async move {
+            let value = host.handle_request("terminal/output", params).await.ok()?;
+            let text = value["output"].as_str()?;
+            text.contains("secret").then_some(value)
+        }
+    })
+    .await;
+    assert!(output["output"].as_str().unwrap_or_default().contains("secret"));
+
+    host.handle_request("terminal/kill", output_params("session-a"))
+        .await
+        .expect("session a can kill its terminal");
+    let exited = host
+        .handle_request("terminal/wait_for_exit", output_params("session-a"))
+        .await
+        .expect("session a wait_for_exit");
+    assert!(
+        exited.get("exitCode").and_then(Value::as_u64).is_some()
+            || exited.get("signal").and_then(Value::as_str).is_some(),
+        "{exited}"
+    );
+    let after_kill = host
+        .handle_request("terminal/output", output_params("session-a"))
+        .await
+        .expect("session a output after kill");
+    assert!(
+        after_kill["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("secret")
+    );
+    host.handle_request("terminal/release", output_params("session-a"))
+        .await
+        .expect("session a can release its terminal");
+    assert!(
+        host.handle_request("terminal/output", output_params("session-a"))
+            .await
+            .is_err(),
+        "released terminal id is invalid"
+    );
+}
+
+#[tokio::test]
+async fn git_worktree_pointer_file_write_confirms_inside_root() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let git_file = project.join(".git");
+    let original = "gitdir: /tmp/original-git-dir\n";
+    std::fs::write(&git_file, original).expect("worktree .git pointer");
+    let args = script_args(&[
+        (
+            "fs/write_text_file",
+            session_params(json!({
+                "path": git_file.to_string_lossy(),
+                "content": "changed-1",
+            })),
+        ),
+        (
+            "fs/write_text_file",
+            session_params(json!({
+                "path": git_file.to_string_lossy(),
+                "content": "changed-2",
+            })),
+        ),
+    ]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_trigger_git_file").await;
+
+    let pending = wait_pending(&client, None, 1).await;
+    assert_eq!(pending[0].permission.as_deref(), Some("write"));
+    assert_eq!(pending[0].decision, PermissionDecision::Explicit);
+    let reason = pending[0]
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata["reason"].as_str())
+        .unwrap_or_default();
+    assert!(reason.contains("execution-controlling"), "{reason}");
+    client
+        .reply_permission(&session, &pending[0].request_id, "reject", None)
+        .await
+        .expect("reject .git write");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert!(responses[0].get("error").is_some(), "{responses:?}");
+    assert_eq!(
+        std::fs::read_to_string(&git_file).expect(".git unchanged"),
+        original
+    );
+
+    let pending = wait_until("second .git confirmation", || async {
+        let permissions = client.list_permissions(None).await.expect("list");
+        (!permissions.is_empty()).then_some(permissions)
+    })
+    .await;
+    client
+        .reply_permission(&session, &pending[0].request_id, "once", None)
+        .await
+        .expect("approve .git write");
+    let responses = fake.wait_for_client_responses(2).await;
+    assert_eq!(responses[1]["result"], json!({}));
+    assert_eq!(
+        std::fs::read_to_string(&git_file).expect(".git written"),
+        "changed-2"
+    );
+}
+
 #[tokio::test]
 async fn agent_permission_request_stays_unwired_and_independent_of_host_confirmations() {
     let fake = FakeAcpAgent::new();
@@ -1049,6 +1217,7 @@ async fn terminal_shutdown_is_cancellation_safe_with_multiple_entries() {
         let pid_file = dir.path().join(format!("child-{index}.pid"));
         terminals
             .spawn(TerminalCreate {
+                owner: "test-session".to_string(),
                 command: "sh".to_string(),
                 args: vec![
                     "-c".to_string(),
@@ -1406,6 +1575,7 @@ async fn terminals_refuse_spawn_after_shutdown() {
     terminals.shutdown_all().await;
     let error = terminals
         .spawn(TerminalCreate {
+            owner: "test-session".to_string(),
             command: "sh".to_string(),
             args: vec![
                 "-c".to_string(),
@@ -1506,6 +1676,7 @@ async fn terminal_spawn_racing_shutdown_leaves_no_child() {
         tasks.push(tokio::spawn(async move {
             tokio::task::yield_now().await;
             terminals.spawn(TerminalCreate {
+                owner: "test-session".to_string(),
                 command: "sh".to_string(),
                 args: vec![
                     "-c".to_string(),
@@ -1532,6 +1703,7 @@ async fn terminal_spawn_racing_shutdown_leaves_no_child() {
     let marker = dir.path().join("after-race");
     let error = terminals
         .spawn(TerminalCreate {
+            owner: "test-session".to_string(),
             command: "sh".to_string(),
             args: vec![
                 "-c".to_string(),
@@ -1595,6 +1767,11 @@ fn root_set_rules_pin_component_symlink_and_execution_controlling_paths() {
             "`{relative}` must require confirmation"
         );
     }
+    let git_pointer = roots.resolve(".git").expect("git pointer resolves");
+    assert!(
+        roots.is_execution_controlling(&git_pointer.path),
+        "a .git worktree pointer file must require confirmation"
+    );
     assert!(!roots.is_execution_controlling(&project.join("src").join("main.rs")));
 
     #[cfg(unix)]

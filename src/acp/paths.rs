@@ -152,11 +152,12 @@ fn execution_controlling_relative(relative: &Path) -> bool {
     };
     let has_pair =
         |first: &str, second: &str| parts.windows(2).any(|pair| pair[0] == first && pair[1] == second);
-    // Version-control hooks and configuration.
+    // Version-control hooks, configuration and worktree/submodule pointers.
     if has_pair(".git", "hooks")
         || has_pair(".hg", "hooks")
         || has_pair(".svn", "hooks")
         || parts.iter().any(|part| part == ".githooks" || part == ".husky")
+        || last == ".git"
     {
         return true;
     }
