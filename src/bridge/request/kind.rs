@@ -1570,7 +1570,7 @@ fn describe_permission_with(p: &crate::backend::types::PermissionRequest, detail
                         .as_deref()
                         .is_some_and(|object| summary_object_matches(object, pattern)))
             })
-            .map(|pattern| clip::clip(pattern).cut(SurfaceBudget::chars(budget)))
+            .filter_map(|pattern| sanitize_inline_field(pattern, budget))
             .collect();
         if !targets.is_empty() {
             s.push_str("**对象**:\n");
@@ -1834,11 +1834,10 @@ fn append_permission_metadata(
             if details_only && summary_object.is_some_and(|object| summary_object_matches(object, &val)) {
                 continue;
             }
-            s.push_str(&format!(
-                "**{}**: `{}`\n",
-                label,
-                clip::clip(&val).cut(SurfaceBudget::chars(200))
-            ));
+            let Some(display) = sanitize_inline_field(&val, 200) else {
+                continue;
+            };
+            s.push_str(&format!("**{}**: `{display}`\n", label));
             shown += 1;
             if shown >= 3 {
                 break;
@@ -1847,13 +1846,11 @@ fn append_permission_metadata(
     }
     if present == 0 {
         let compact = serde_json::to_string(meta).unwrap_or_default();
-        if compact.len() > 300 {
-            s.push_str(&format!(
-                "**详情**: `{}`",
-                clip::clip(&compact).cut(SurfaceBudget::chars(300))
-            ));
-        } else if !compact.is_empty() && compact != "{}" {
-            s.push_str(&format!("**详情**: `{}`", compact));
+        let Some(display) = sanitize_inline_field(&compact, 300) else {
+            return;
+        };
+        if !compact.is_empty() && compact != "{}" {
+            s.push_str(&format!("**详情**: `{display}`"));
         }
     }
 }
@@ -2220,8 +2217,8 @@ Index: /proj/src/main.rs
             request_id: "n:1".into(),
             session_id: Some("thread-1".into()),
             permission: Some("bash".into()),
-            patterns: vec!["x".repeat(crate::backend::PERMISSION_TARGET_MAX_CHARS)],
-            metadata: Some(serde_json::json!({ "cwd": "" })),
+            patterns: vec!["x".repeat(crate::backend::PERMISSION_TARGET_MAX_CHARS - 1)],
+            metadata: Some(serde_json::json!({ "cwd": "x" })),
             always: vec![],
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
@@ -2234,7 +2231,7 @@ Index: /proj/src/main.rs
         );
         assert_eq!(permission_overflow(&p), None, "exactly the ceiling fits");
 
-        p.metadata = Some(serde_json::json!({ "cwd": "x" }));
+        p.metadata = Some(serde_json::json!({ "cwd": "xx" }));
         assert_eq!(
             rendered_permission_chars(&p),
             crate::backend::PERMISSION_BODY_MAX_CHARS + 1,
@@ -2529,12 +2526,17 @@ Index: /proj/src/main.rs
     }
 
     /// A clipped, multiline or backtick-bearing target is not represented
-    /// wholly by the one-line summary, so the detail still carries it verbatim
-    /// below the controls (without repeating the action heading).
+    /// wholly by the one-line summary, so the detail still carries it below the
+    /// controls (without repeating the action heading), sanitized into one
+    /// safe inline code span.
     #[test]
     fn permission_card_details_keep_long_multiline_and_backtick_targets() {
         let long = "echo ".to_owned() + &"x".repeat(100);
-        for target in [long.as_str(), "echo ok\nrm -rf /", "echo `x`"] {
+        for (target, expected) in [
+            (long.as_str(), long.clone()),
+            ("echo ok\nrm -rf /", "echo ok rm -rf /".to_owned()),
+            ("echo `x`", "echo 'x'".to_owned()),
+        ] {
             let p = crate::backend::types::PermissionRequest {
                 request_id: "per_long".into(),
                 session_id: Some("ses_1".into()),
@@ -2548,8 +2550,8 @@ Index: /proj/src/main.rs
             };
             let details = describe_permission_details(&p);
             assert!(
-                details.contains(&format!("- `{target}`")),
-                "the unclipped target stays below: {details}"
+                details.contains(&format!("- `{expected}`")),
+                "the sanitized target stays below: {details}"
             );
             assert!(
                 !details.contains("**执行 Shell 命令**"),
@@ -2586,10 +2588,11 @@ Index: /proj/src/main.rs
         }
     }
 
-    /// Edge whitespace is part of the exact target: a target that only trims
-    /// to the summary stays verbatim in the detail below the controls.
+    /// Edge whitespace is trimmed and line breaks flattened: a target that
+    /// trims to the summary stays a one-line sanitized inline span in the
+    /// detail below the controls.
     #[test]
-    fn permission_card_details_keep_targets_with_edge_whitespace() {
+    fn permission_card_details_sanitize_targets_with_edge_whitespace() {
         for raw in ["foo ", " foo", "foo\n"] {
             let p = crate::backend::types::PermissionRequest {
                 request_id: "per_edge".into(),
@@ -2604,8 +2607,12 @@ Index: /proj/src/main.rs
             };
             let details = describe_permission_details(&p);
             assert!(
-                details.contains(&format!("- `{raw}`")),
-                "the exact target with edge whitespace stays below: {details:?}"
+                details.contains("- `foo`"),
+                "the target with edge whitespace is sanitized below: {details:?}"
+            );
+            assert!(
+                !details.contains("foo\n"),
+                "the target stays one line: {details:?}"
             );
         }
     }

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 pub(crate) mod budget;
 pub(crate) mod capability;
 pub(crate) mod client_switch;
@@ -430,15 +432,47 @@ pub struct CardActionButton {
 pub(crate) use vocab::{AWAITING_BOTH_TITLE, AWAITING_PERMISSION_TITLE, AWAITING_QUESTION_TITLE};
 
 /// Wrap `text` in a fenced code block so long lines render without wrapping.
-/// The fence is sized longer than any backtick run in the content, so an
-/// embedded ``` can't break out of the block.
+/// The fence is sized longer than any backtick run in the content, capped at
+/// [`sanitize::FENCE_RUN_CAP`]; over-cap runs in the content are neutralized
+/// in place so the fence can never be clamped into an empty block that leaves
+/// the content as live Markdown.
 pub(crate) fn fenced_code(text: &str, lang: Option<&str>) -> String {
-    let fence = "`".repeat(fenced_run(text).max(MIN_FENCE_LEN));
+    let body = neutralize_overcap_backtick_runs(text);
+    let fence = "`".repeat(fenced_run(&body).max(MIN_FENCE_LEN));
     let head = match lang {
         Some(l) if !l.is_empty() => format!("{fence}{l}"),
         _ => fence.clone(),
     };
-    format!("{head}\n{text}\n{fence}")
+    format!("{head}\n{body}\n{fence}")
+}
+
+/// The longest backtick run fenced content may keep: one shorter than the
+/// capped fence so it can never close the block.
+const MAX_FENCED_CONTENT_TICKS: usize = sanitize::FENCE_RUN_CAP - 1;
+
+/// Leave at most [`MAX_FENCED_CONTENT_TICKS`] backticks per run, replacing the
+/// excess with apostrophes at the same byte length so an over-cap run stays
+/// inside the fence and the size charge stays exact.
+fn neutralize_overcap_backtick_runs(text: &str) -> Cow<'_, str> {
+    if longest_backtick_run(text) <= MAX_FENCED_CONTENT_TICKS {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            if run < MAX_FENCED_CONTENT_TICKS {
+                out.push('`');
+            } else {
+                out.push('\'');
+            }
+            run += 1;
+        } else {
+            run = 0;
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// The shortest fence [`fenced_code`] ever emits, in backticks.
@@ -460,11 +494,13 @@ fn longest_backtick_run(text: &str) -> usize {
 }
 
 /// The fence length [`fenced_code`] needs for `text`: one backtick longer than
-/// the text's longest backtick run, so a run inside the content can never close
-/// the block. The one place the rule lives — the fence and the size charge that
-/// must cover it both read it.
+/// the text's longest backtick run, capped at [`sanitize::FENCE_RUN_CAP`].
+/// [`fenced_code`] neutralizes runs wider than the cap before sizing, so the
+/// capped fence still encloses them; [`fenced_table`](sanitize::fenced_table)
+/// relies on table rows never starting with backticks. The one place the rule
+/// lives — the fence and the size charge that must cover it both read it.
 fn fenced_run(text: &str) -> usize {
-    longest_backtick_run(text) + 1
+    (longest_backtick_run(text) + 1).min(sanitize::FENCE_RUN_CAP)
 }
 
 /// The bytes [`fenced_code`] adds around a body whose longest backtick run is
@@ -475,7 +511,7 @@ fn fenced_run(text: &str) -> usize {
 /// time — [`fenced_block_overhead`] is the same rule over a finished text, so
 /// the two cannot disagree.
 pub(crate) fn fenced_block_bytes(longest_run: usize) -> usize {
-    let fence = (longest_run + 1).max(MIN_FENCE_LEN);
+    let fence = (longest_run + 1).clamp(MIN_FENCE_LEN, sanitize::FENCE_RUN_CAP);
     2 * fence + 2
 }
 

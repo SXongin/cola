@@ -2611,7 +2611,7 @@ async fn viewer_markdown_view_toggle_rebuilds_the_card_from_its_payload() {
 async fn viewer_markdown_source_pages_and_the_flip_stays_on_it() {
     let _wd = test_work_dir();
     let proj = tempfile::tempdir().unwrap();
-    let body = format!("{}\n{}\n", "`".repeat(500), "x".repeat(20_000));
+    let body = format!("{}\n{}\n", "`".repeat(500), "x".repeat(20_500));
     std::fs::write(proj.path().join("paged.md"), body).unwrap();
 
     let dir = tempfile::tempdir().unwrap();
