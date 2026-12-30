@@ -1791,6 +1791,7 @@ fn question_from_tool_input(input: &ToolInput) -> std::result::Result<QuestionRe
                 // protocol's own "the user may type something else".
                 custom: Some(question.is_other || question.options.as_deref().is_none_or(|o| o.is_empty())),
                 required: false,
+                min_length: None,
                 url: None,
                 default_value: None,
                 accept_blank_submit: false,

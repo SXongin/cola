@@ -467,6 +467,152 @@ async fn primitive_one_of_constraints_validate_answers_and_defaults() {
 }
 
 #[tokio::test]
+async fn fractional_numeric_bounds_validate_answers_and_defaults() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "小数边界",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer",
+                    "title": "数量",
+                    "minimum": 1.5,
+                    "maximum": 4.5,
+                    "default": 2
+                },
+                "negative": {
+                    "type": "integer",
+                    "title": "负数量",
+                    "minimum": -2.5,
+                    "maximum": -1.5,
+                    "default": -2
+                },
+                "ratio": {
+                    "type": "number",
+                    "title": "比例",
+                    "minimum": 1.5,
+                    "maximum": 2.5,
+                    "default": 2.5
+                }
+            }
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project_text).await;
+    trigger(&client, &session, "msg_fractional_bounds").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    let request_id = &pending[0].id;
+    let directory = Some(project_text.as_str());
+    let answers = |count: i64, negative: i64, ratio: f64| {
+        vec![
+            answer("count", FormValue::Integer(count)),
+            answer("negative", FormValue::Integer(negative)),
+            answer("ratio", FormValue::Number(ratio)),
+        ]
+    };
+    for (label, invalid) in [
+        ("integer below fractional minimum", answers(1, -2, 2.0)),
+        ("integer above fractional maximum", answers(5, -2, 2.0)),
+        ("negative integer below fractional minimum", answers(2, -3, 2.0)),
+        ("negative integer above fractional maximum", answers(2, -1, 2.0)),
+        ("number below fractional minimum", answers(2, -2, 1.4)),
+        ("number above fractional maximum", answers(2, -2, 2.6)),
+    ] {
+        let error = client
+            .reply_question(&session, request_id, &invalid, directory)
+            .await
+            .expect_err("fractional bounds reject out-of-range answers");
+        let text = error.to_string();
+        assert!(
+            text.contains("below the minimum") || text.contains("above the maximum"),
+            "{label}: {text}"
+        );
+    }
+    assert_eq!(
+        client.list_questions(None).await.expect("list").len(),
+        1,
+        "invalid fractional-bound answers leave the elicitation pending"
+    );
+    client
+        .reply_question(&session, request_id, &answers(4, -2, 2.5), directory)
+        .await
+        .expect("fractional bounds accept in-range integers and numbers");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({
+            "action": "accept",
+            "content": { "count": 4, "negative": -2, "ratio": 2.5 }
+        }),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
+async fn fractional_numeric_bounds_validate_defaults_when_blank() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "小数默认",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer",
+                    "title": "数量",
+                    "minimum": 1.5,
+                    "maximum": 4.5,
+                    "default": 2
+                },
+                "negative": {
+                    "type": "integer",
+                    "title": "负数量",
+                    "minimum": -2.5,
+                    "maximum": -1.5,
+                    "default": -2
+                },
+                "ratio": {
+                    "type": "number",
+                    "title": "比例",
+                    "minimum": 1.5,
+                    "maximum": 2.5,
+                    "default": 2.5
+                }
+            }
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project_text).await;
+    trigger(&client, &session, "msg_fractional_defaults").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    client
+        .reply_question(&session, &pending[0].id, &[], Some(&project_text))
+        .await
+        .expect("fractional-bound defaults are valid");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({
+            "action": "accept",
+            "content": { "count": 2, "negative": -2, "ratio": 2.5 }
+        }),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
 async fn form_elicitation_decline_and_cancel_reply_matching_actions() {
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join("project");
@@ -834,6 +980,36 @@ fn form_submit_callback(card: &Value, form_value: Value) -> Value {
     });
     crate::feishu::ws::extract_card_action_value(payload.to_string().as_bytes())
         .expect("the name-routed form submit decodes")
+}
+
+/// The REAL callback for the single-question typed-input submit (`reply:
+/// answer`, routing name `submit|...`) with an explicit empty `form_value`.
+fn custom_answer_submit_callback(card: &Value, form_value: Value) -> Value {
+    let button = card_buttons(card)
+        .into_iter()
+        .find(|button| {
+            button["form_action_type"] == json!("submit")
+                && button["value"]["reply"] == json!("answer")
+                && button["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("submit|"))
+        })
+        .unwrap_or_else(|| panic!("custom answer submit button missing: {card}"));
+    let name = button["name"]
+        .as_str()
+        .unwrap_or_else(|| panic!("custom answer submit has no routing name: {button}"));
+    let payload = json!({
+        "schema": "2.0",
+        "event": {
+            "action": {
+                "tag": "button",
+                "name": name,
+                "form_value": form_value,
+            }
+        }
+    });
+    crate::feishu::ws::extract_card_action_value(payload.to_string().as_bytes())
+        .expect("the name-routed custom submit decodes")
 }
 
 #[tokio::test]
@@ -2328,6 +2504,39 @@ async fn malformed_elicitation_requests_refused_with_invalid_params() {
                 }
             }
         }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "integer default below fractional minimum",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "count": { "type": "integer", "minimum": 1.5, "default": 1 }
+                }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "integer default above fractional maximum",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "count": { "type": "integer", "maximum": 1.5, "default": 2 }
+                }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "number default below fractional minimum",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "ratio": { "type": "number", "minimum": 1.5, "default": 1 }
+                }
+            }
+        }),
     ];
     let scripted = requests
         .iter()
@@ -2402,6 +2611,16 @@ async fn required_string_accepts_explicit_empty_without_min_length() {
     let session = create_session(&client, &project.to_string_lossy()).await;
     trigger(&client, &session, "msg_empty_required").await;
     let pending = wait_questions(&client, None, 1).await;
+    let missing = client
+        .reply_question(&session, &pending[0].id, &[], None)
+        .await
+        .expect_err("a required field omitted from answers is still refused");
+    assert!(missing.to_string().contains("required"), "{missing}");
+    assert_eq!(
+        client.list_questions(None).await.expect("list").len(),
+        1,
+        "missing required field leaves the elicitation pending"
+    );
     client
         .reply_question(
             &session,
@@ -2451,6 +2670,119 @@ async fn required_string_min_length_still_rejects_empty() {
         .await
         .expect_err("minLength rejects empty");
     assert!(error.to_string().contains("shorter"), "{error}");
+}
+
+#[tokio::test]
+async fn required_string_card_submits_explicit_empty_without_min_length() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "姓名",
+        "requestedSchema": {
+            "type": "object",
+            "properties": { "name": { "type": "string", "title": "姓名" } },
+            "required": ["name"]
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[("chat_own", &session, &project_text)],
+    )
+    .await;
+    trigger(&client, &session, "msg_required_empty_card").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_own").await;
+    let submit = custom_answer_submit_callback(&cards[0], json!({ "custom_0": "" }));
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("standalone required form record")
+        .message_id
+        .clone();
+    app.host_action_on_message(submit, &message_id)
+        .await
+        .expect("empty required string card submit");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "accept", "content": { "name": "" } }),
+        "the card submits an explicit empty required string: {responses:?}"
+    );
+    assert!(client.list_questions(None).await.expect("list").is_empty());
+}
+
+#[tokio::test]
+async fn required_string_card_min_length_rejects_empty_before_reply() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "姓名",
+        "requestedSchema": {
+            "type": "object",
+            "properties": { "name": { "type": "string", "title": "姓名", "minLength": 1 } },
+            "required": ["name"]
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[("chat_own", &session, &project_text)],
+    )
+    .await;
+    trigger(&client, &session, "msg_required_min_card").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_own").await;
+    let submit = custom_answer_submit_callback(&cards[0], json!({ "custom_0": "" }));
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("standalone required minLength form record")
+        .message_id
+        .clone();
+    let result = app
+        .host_action_on_message(submit, &message_id)
+        .await
+        .expect("minLength validation toast");
+    assert!(
+        result
+            .toast
+            .as_deref()
+            .is_some_and(|toast| toast.contains("必填") || toast.contains("至少")),
+        "the user sees the minLength validation error: {:?}",
+        result.toast
+    );
+    assert!(
+        fake.client_responses().is_empty(),
+        "minLength rejects empty before replying accept"
+    );
+    assert_eq!(
+        client.list_questions(None).await.expect("list").len(),
+        1,
+        "the elicitation remains pending after the rejected empty submit"
+    );
 }
 
 #[tokio::test]

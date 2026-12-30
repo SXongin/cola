@@ -578,6 +578,10 @@ pub struct QuestionInfo {
     /// Whether a free-text answer is allowed (default true, V1's `custom`).
     pub custom: Option<bool>,
     pub required: bool,
+    /// Minimum character count for a string field when known (`minLength`).
+    /// A required string with no minimum accepts an explicit empty value; the
+    /// required rule is presence, enforced when the key is omitted.
+    pub min_length: Option<usize>,
     /// The link of an `external` field (not answerable; acknowledged).
     pub url: Option<String>,
     /// The schema's declared default value for the field, when it carries one.
@@ -753,18 +757,28 @@ pub fn validate_form_answer(field: &QuestionInfo, values: &[String]) -> Result<F
             .map(|number| FormValue::Integer(number as i64))
             .ok_or_else(|| "请输入有效的整数".to_string()),
         FormFieldKind::String => {
-            let text = values.first().cloned().unwrap_or_default();
+            let Some(text) = values.first().cloned() else {
+                return if field.required {
+                    Err("此项为必填项".to_string())
+                } else {
+                    Ok(FormValue::Text(String::new()))
+                };
+            };
             if !field.custom_allowed()
                 && !field.options.is_empty()
                 && !field.options.iter().any(|option| option.answer_value() == text)
             {
                 return Err("请选择列表中的选项".to_string());
             }
-            if text.is_empty() && field.required {
-                Err("此项为必填项".to_string())
-            } else {
-                Ok(FormValue::Text(text))
+            if text.is_empty() && field.required && field.min_length.is_some_and(|min| min > 0) {
+                return Err("此项为必填项".to_string());
             }
+            if let Some(min) = field.min_length
+                && text.chars().count() < min
+            {
+                return Err(format!("此项至少需要 {min} 个字符"));
+            }
+            Ok(FormValue::Text(text))
         }
     }
 }
@@ -2152,7 +2166,7 @@ mod tests {
 
     /// The typed answer decode: a whole value in an `integer` field narrows to
     /// an `Integer` (never a float), a fractional one is invalid and leaves the
-    /// field unanswered, and a required empty string is omitted.
+    /// field unanswered, and a required string with no value list is omitted.
     #[test]
     fn form_answers_decode_integers_and_reject_invalid_numbers() {
         let questions = vec![
@@ -2173,7 +2187,24 @@ mod tests {
         let decoded = build_form_answers(&questions, &slots);
         assert_eq!(decoded[0].value, Some(FormValue::Integer(3)));
         assert_eq!(decoded[1].value, Some(FormValue::Number(2.5)));
-        assert_eq!(decoded[2].value, None, "a required empty string is omitted");
+        assert_eq!(decoded[2].value, None, "a missing required value is omitted");
+        assert_eq!(
+            field_answer(&questions[2], &[String::new()]),
+            Some(FormValue::Text(String::new())),
+            "an explicit empty string is a present required string"
+        );
+        let minimum_one = QuestionInfo {
+            key: "required_min".into(),
+            kind: FormFieldKind::String,
+            required: true,
+            min_length: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            field_answer(&minimum_one, &[String::new()]),
+            None,
+            "minLength:1 still rejects an explicit empty string"
+        );
         // The positional wire form keeps the integer integral.
         assert_eq!(decoded[0].value.as_ref().unwrap().to_strings(), vec!["3"]);
 
@@ -2241,7 +2272,7 @@ mod tests {
 
     /// Invalid typed values are reported, not silently dropped into a default:
     /// number/integer parse failures, invalid booleans/external acknowledgements
-    /// and required empty strings all surface a field error.
+    /// and a required string violating minLength all surface a field error.
     #[test]
     fn invalid_form_answers_are_reported_not_dropped() {
         let questions = vec![
@@ -2253,6 +2284,7 @@ mod tests {
                 key: "required".into(),
                 kind: FormFieldKind::String,
                 required: true,
+                min_length: Some(1),
                 ..Default::default()
             },
         ];
