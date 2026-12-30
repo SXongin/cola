@@ -122,6 +122,25 @@ pub enum CardTarget {
     ReplyTo(String),
     /// Send into a chat (fallback when no replyable message is known).
     Chat(String),
+    /// Send directly to a Feishu user open_id (the Host's p2p conversation
+    /// fallback when no Session is mapped yet).
+    OpenId(String),
+}
+
+impl CardTarget {
+    /// The `(receive_id_type, receive_id)` pair for a top-level card send.
+    pub(super) fn send_card_params(&self) -> Option<(&'static str, &str)> {
+        match self {
+            Self::Chat(id) => Some(("chat_id", id)),
+            Self::OpenId(id) => Some(("open_id", id)),
+            Self::ReplyTo(_) => None,
+        }
+    }
+
+    /// The `(receive_id_type, receive_id)` pair for a top-level message send.
+    pub(super) fn send_message_params(&self) -> Option<(&'static str, &str)> {
+        self.send_card_params()
+    }
 }
 
 /// Walk up a session's parent chain (sub-task children carry their own id and
@@ -392,25 +411,45 @@ pub(crate) async fn resolve_inline_host(
 /// Resolve the standalone card target for one question: a request-scoped
 /// elicitation tries its initiating Session's Chat first when known, else the
 /// Host's main conversation; every other request resolves its own Session.
+pub(crate) struct QuestionTargetRequest<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) request_scoped: bool,
+    pub(crate) directory: &'a str,
+    pub(crate) host_open_id: Option<&'a str>,
+}
+
 pub(crate) async fn resolve_question_target(
     sessions: &SessionsHandle,
     cards: &CardsHandle,
     backend: &Arc<dyn crate::backend::Backend>,
     platform: &Arc<dyn crate::feishu::Platform>,
-    session_id: &str,
-    request_scoped: bool,
-    directory: &str,
+    request: QuestionTargetRequest<'_>,
 ) -> Option<CardTarget> {
-    if !request_scoped {
-        return resolve_card_target(sessions, cards, backend, platform, session_id, directory).await;
+    if !request.request_scoped {
+        return resolve_card_target(
+            sessions,
+            cards,
+            backend,
+            platform,
+            request.session_id,
+            request.directory,
+        )
+        .await;
     }
-    if !session_id.is_empty()
-        && let Some(target) =
-            resolve_card_target(sessions, cards, backend, platform, session_id, directory).await
+    if !request.session_id.is_empty()
+        && let Some(target) = resolve_card_target(
+            sessions,
+            cards,
+            backend,
+            platform,
+            request.session_id,
+            request.directory,
+        )
+        .await
     {
         return Some(target);
     }
-    resolve_host_main_target(sessions, platform).await
+    resolve_host_main_target(sessions, platform, request.host_open_id).await
 }
 
 /// Resolve the Host's main conversation target for a request-scoped ACP
@@ -420,6 +459,7 @@ pub(crate) async fn resolve_question_target(
 pub(crate) async fn resolve_host_main_target(
     sessions: &SessionsHandle,
     platform: &Arc<dyn crate::feishu::Platform>,
+    host_open_id: Option<&str>,
 ) -> Option<CardTarget> {
     let mapped = {
         let store = sessions.store.lock().await;
@@ -436,13 +476,16 @@ pub(crate) async fn resolve_host_main_target(
             })
             .or_else(|| entries.last())
             .map(|entry| entry.thread_key.clone())
-    }?;
-    match target_for_thread(sessions, platform, &mapped).await {
-        ThreadTarget::ReplyTo(anchor) => Some(CardTarget::ReplyTo(anchor)),
-        ThreadTarget::Chat(chat_id) | ThreadTarget::UnresolvedTopic(chat_id) => {
-            Some(CardTarget::Chat(chat_id))
-        }
+    };
+    if let Some(mapped) = mapped {
+        return Some(match target_for_thread(sessions, platform, &mapped).await {
+            ThreadTarget::ReplyTo(anchor) => CardTarget::ReplyTo(anchor),
+            ThreadTarget::Chat(chat_id) | ThreadTarget::UnresolvedTopic(chat_id) => CardTarget::Chat(chat_id),
+        });
     }
+    host_open_id
+        .filter(|id| !id.is_empty())
+        .map(|id| CardTarget::OpenId(id.to_string()))
 }
 
 /// Find the session whose streaming card an inline permission/question should

@@ -698,55 +698,107 @@ const INTEGER_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
 /// than represents.
 const INTEGER_LIMIT_F64: f64 = 9_223_372_036_854_775_808.0;
 
-/// Decode one finalized field's typed answer, or `None` to leave the field
-/// unanswered (V2 omits the key; V1 keeps an empty positional slot).
-fn field_answer(field: &QuestionInfo, values: &[String]) -> Option<FormValue> {
+/// Validate and decode one finalized field's typed answer, with a clear error
+/// when the text cannot satisfy the field's primitive. The card submit paths
+/// reject invalid edits with this message instead of letting a dropped value
+/// fall back to the schema default.
+pub fn validate_form_answer(field: &QuestionInfo, values: &[String]) -> Result<FormValue, String> {
     match field.kind {
         // External fields are acknowledged (not answered): a `true` answer
         // records the acknowledgement.
         FormFieldKind::External => values
             .iter()
             .any(|value| value == "true")
-            .then_some(FormValue::Bool(true)),
-        FormFieldKind::Multiselect => Some(FormValue::List(values.to_vec())),
-        FormFieldKind::Boolean => Some(FormValue::Bool(values.first().is_some_and(|v| v == "true"))),
+            .then_some(FormValue::Bool(true))
+            .ok_or_else(|| "请先确认此链接".to_string()),
+        FormFieldKind::Multiselect => {
+            if !field.custom_allowed()
+                && !field.options.is_empty()
+                && values
+                    .iter()
+                    .any(|value| !field.options.iter().any(|option| option.answer_value() == value))
+            {
+                return Err("请选择列表中的选项".to_string());
+            }
+            Ok(FormValue::List(values.to_vec()))
+        }
+        FormFieldKind::Boolean => match values.first().map(String::as_str) {
+            Some("true") => Ok(FormValue::Bool(true)),
+            Some("false") => Ok(FormValue::Bool(false)),
+            _ => Err("请选择「是」或「否」".to_string()),
+        },
         // A numeric answer must be a finite JSON number; `NaN`/`inf` parse as
         // f64 but cannot be represented on the wire.
         FormFieldKind::Number => values
-            .first()?
-            .trim()
-            .parse::<f64>()
-            .ok()
+            .first()
+            .map(|value| value.trim())
+            .and_then(|text| text.parse::<f64>().ok())
             .filter(|number| number.is_finite())
-            .map(FormValue::Number),
+            .map(FormValue::Number)
+            .ok_or_else(|| "请输入有效的数字".to_string()),
         // An integer answer must also be whole: `3.0` is accepted and narrowed
-        // to `3`, a fractional value is invalid and leaves the field open.
+        // to `3`, a fractional value is invalid and rejected.
         FormFieldKind::Integer => values
-            .first()?
-            .trim()
-            .parse::<f64>()
-            .ok()
+            .first()
+            .map(|value| value.trim())
+            .and_then(|text| text.parse::<f64>().ok())
             .filter(|number| {
                 number.is_finite()
                     && number.fract() == 0.0
                     // Reject anything outside the i64 range: an `as i64` cast
                     // SATURATES (`1e30` would become `i64::MAX`), which would
-                    // submit a wrong answer instead of reporting the field as
-                    // unanswered.
+                    // submit a wrong answer instead of rejecting the text.
                     && (INTEGER_MIN_F64..INTEGER_LIMIT_F64).contains(number)
             })
-            .map(|number| FormValue::Integer(number as i64)),
+            .map(|number| FormValue::Integer(number as i64))
+            .ok_or_else(|| "请输入有效的整数".to_string()),
         FormFieldKind::String => {
             let text = values.first().cloned().unwrap_or_default();
+            if !field.custom_allowed()
+                && !field.options.is_empty()
+                && !field.options.iter().any(|option| option.answer_value() == text)
+            {
+                return Err("请选择列表中的选项".to_string());
+            }
             if text.is_empty() && field.required {
-                // A required string must not be submitted empty; leave it
-                // unanswered so the server reports the missing field.
-                None
+                Err("此项为必填项".to_string())
             } else {
-                Some(FormValue::Text(text))
+                Ok(FormValue::Text(text))
             }
         }
     }
+}
+
+/// The user-facing validation error for one field slot, when its typed value
+/// is present but cannot satisfy the field's primitive.
+pub fn form_answer_field_error(index: usize, field: &QuestionInfo, values: &[String]) -> Option<String> {
+    validate_form_answer(field, values).err().map(|error| {
+        let title = field.title();
+        if title.is_empty() {
+            format!("第 {} 题：{error}", index + 1)
+        } else {
+            format!("第 {} 题「{}」：{error}", index + 1, title)
+        }
+    })
+}
+
+/// The first invalid finalized answer in slot order, if any. Used before a
+/// backend reply so an invalid typed edit is rejected rather than dropped from
+/// the keyed answers and silently replaced by the schema default.
+pub fn form_answers_validation_error(
+    questions: &[QuestionInfo],
+    answers: &[Option<Vec<String>>],
+) -> Option<String> {
+    questions.iter().enumerate().find_map(|(index, field)| {
+        let values = answers.get(index)?.as_ref()?;
+        form_answer_field_error(index, field, values)
+    })
+}
+
+/// Decode one finalized field's typed answer, or `None` to leave the field
+/// unanswered (V2 omits the key; V1 keeps an empty positional slot).
+fn field_answer(field: &QuestionInfo, values: &[String]) -> Option<FormValue> {
+    validate_form_answer(field, values).ok()
 }
 
 /// Why a question request cannot be collected on a card at all. The neutral
@@ -2185,6 +2237,47 @@ mod tests {
         let unanswered = build_form_answers(&questions, &[None, None, None]);
         assert_eq!(unanswered.len(), 3);
         assert!(unanswered.iter().all(|answer| answer.value.is_none()));
+    }
+
+    /// Invalid typed values are reported, not silently dropped into a default:
+    /// number/integer parse failures, invalid booleans/external acknowledgements
+    /// and required empty strings all surface a field error.
+    #[test]
+    fn invalid_form_answers_are_reported_not_dropped() {
+        let questions = vec![
+            field("number", FormFieldKind::Number),
+            field("integer", FormFieldKind::Integer),
+            field("boolean", FormFieldKind::Boolean),
+            field("external", FormFieldKind::External),
+            QuestionInfo {
+                key: "required".into(),
+                kind: FormFieldKind::String,
+                required: true,
+                ..Default::default()
+            },
+        ];
+        let slots = vec![
+            Some(vec!["not-a-number".into()]),
+            Some(vec!["1.5".into()]),
+            Some(vec!["maybe".into()]),
+            Some(vec!["false".into()]),
+            Some(vec![String::new()]),
+        ];
+        let errors: Vec<String> = questions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| {
+                let values = slots[index].as_ref().unwrap();
+                form_answer_field_error(index, field, values)
+            })
+            .collect();
+        assert_eq!(errors.len(), questions.len(), "{errors:?}");
+        assert!(errors[0].contains("数字"), "{errors:?}");
+        assert!(errors[1].contains("整数"), "{errors:?}");
+        assert!(errors[2].contains("是"), "{errors:?}");
+        assert!(errors[3].contains("确认"), "{errors:?}");
+        assert!(errors[4].contains("必填"), "{errors:?}");
+        assert!(form_answers_validation_error(&questions, &slots).is_some());
     }
 
     /// V1 questions carry no key: the neutral decode synthesizes the positional

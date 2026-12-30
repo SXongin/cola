@@ -91,14 +91,26 @@ pub(super) async fn answer_question_click(
     // The state must still be live: a gone entry means the card is
     // stale (raced a sweep or a settle). Never a silent no-op.
     let fetched = flow
-        .with_question_state(click.req_id, |state| (state.len(), state.is_multi(index)))
+        .with_question_state(click.req_id, |state| {
+            (
+                state.len(),
+                state.is_multi(index),
+                state.request().questions.get(index).cloned(),
+            )
+        })
         .await;
-    let Some((n, multi)) = fetched else {
+    let Some((n, multi, field)) = fetched else {
         return Some(flow.missing_question_result(click.directory, click.inline).await);
     };
     // "custom"/"confirm" only exist on multi-select questions.
     if (click.reply == "custom" || click.reply == "confirm") && !multi {
         return None;
+    }
+    if let Some(error) = answer_validation_error(index, field.as_ref(), multi, &answer) {
+        return Some(CardActionResult {
+            card: None,
+            toast: Some(error),
+        });
     }
     // Multi-select answers compose in the SEPARATE toggles slot;
     // the answers slot holds only FINAL answers (single-select
@@ -162,6 +174,19 @@ pub(super) async fn answer_question_click(
     render_question_progress(flow, handles, click, n - answered_count, mutated, &paint, outcome).await
 }
 
+fn answer_validation_error(
+    index: usize,
+    field: Option<&crate::backend::types::QuestionInfo>,
+    multi: bool,
+    answer: &str,
+) -> Option<String> {
+    if multi {
+        return None;
+    }
+    let field = field?;
+    crate::backend::types::form_answer_field_error(index, field, &[answer.to_string()])
+}
+
 pub(super) async fn submit_answered_question(
     flow: &RequestFlow,
     handles: &FlowHandles,
@@ -185,6 +210,15 @@ pub(super) async fn submit_answered_question(
                 .await,
         );
     };
+    if let Some(error) =
+        crate::backend::types::form_answers_validation_error(&snapshot.fields, &snapshot.answers)
+    {
+        flow.unmark_answered(&handles.requests, click.req_id).await;
+        return Some(CardActionResult {
+            card: None,
+            toast: Some(error),
+        });
+    }
     let answers = crate::backend::types::build_form_answers(&snapshot.fields, &snapshot.answers);
     // A resolving click reserves its receipt's position BEFORE the
     // backend reply (issue #1023): content a render delivers while the
@@ -654,7 +688,13 @@ pub(super) async fn submit_question_click(
                 .unwrap_or_else(|| question_replay_card(click.inline)),
         );
     }
-    absorb_submit_edits(flow, click).await;
+    if let Err(error) = absorb_submit_edits(flow, click).await {
+        flow.unmark_answered(&handles.requests, click.req_id).await;
+        return Some(CardActionResult {
+            card: None,
+            toast: Some(error),
+        });
+    }
     // The claim does not pin the state: re-validate so a sweep
     // racing the claim cannot turn this into a blind reply.
     let Some(snapshot) = flow.question_snapshot(click.req_id).await else {
@@ -663,6 +703,15 @@ pub(super) async fn submit_question_click(
                 .await,
         );
     };
+    if let Some(error) =
+        crate::backend::types::form_answers_validation_error(&snapshot.fields, &snapshot.answers)
+    {
+        flow.unmark_answered(&handles.requests, click.req_id).await;
+        return Some(CardActionResult {
+            card: None,
+            toast: Some(error),
+        });
+    }
     let answers = crate::backend::types::build_form_answers(&snapshot.fields, &snapshot.answers);
     // A resolving click reserves its receipt's position BEFORE the
     // backend reply (issue #1023): content a render delivers while the
@@ -706,8 +755,9 @@ pub(super) async fn submit_question_click(
 /// A bottom-submit click can carry typed text for the open question's input.
 /// Absorb it into the snapshot before replying, so a blank submit never
 /// silently discards an edit (or a cleared prefilled default) and falls back to
-/// the schema default.
-async fn absorb_submit_edits(flow: &RequestFlow, click: &QuestionClick<'_>) {
+/// the schema default. Invalid typed edits are rejected with a clear error and
+/// leave the pending state unchanged so the user can correct them.
+async fn absorb_submit_edits(flow: &RequestFlow, click: &QuestionClick<'_>) -> Result<(), String> {
     let inputs = draft_inputs(click.value);
     let from = click
         .value
@@ -716,42 +766,72 @@ async fn absorb_submit_edits(flow: &RequestFlow, click: &QuestionClick<'_>) {
         .map(|index| index as usize);
     let carries_form = click.value.get("form_value").is_some();
     let answer = click.value.get("answer").and_then(|v| v.as_str());
-    flow.with_question_state(click.req_id, |state| {
-        let mut applied = false;
-        for (index, text) in inputs {
-            if state
-                .request()
-                .questions
-                .get(index)
-                .is_some_and(crate::feishu::card::question::renders_typed_input)
-            {
-                state.record_answer(index, text);
-                applied = true;
+    let outcome = flow
+        .with_question_state(click.req_id, |state| {
+            let mut edits: Vec<(usize, String)> = Vec::new();
+            for (index, text) in inputs {
+                if state
+                    .request()
+                    .questions
+                    .get(index)
+                    .is_some_and(crate::feishu::card::question::renders_typed_input)
+                {
+                    edits.push((index, text.to_string()));
+                }
             }
-        }
-        if applied {
-            return;
-        }
-        let open = from.or_else(|| state.open());
-        let Some(index) = open.filter(|index| {
-            state
-                .request()
-                .questions
-                .get(*index)
-                .is_some_and(crate::feishu::card::question::renders_typed_input)
-        }) else {
-            return;
-        };
-        if carries_form {
-            // The form payload omitted the open box: the user cleared it (a
-            // prefilled default included), so answer empty rather than letting
-            // the schema default silently return.
-            state.record_answer(index, "");
-        } else if let Some(answer) = answer {
-            state.record_answer(index, answer);
-        }
-    })
-    .await;
+            if edits.is_empty() {
+                let open = from.or_else(|| state.open());
+                if let Some(index) = open.filter(|index| {
+                    state
+                        .request()
+                        .questions
+                        .get(*index)
+                        .is_some_and(crate::feishu::card::question::renders_typed_input)
+                }) {
+                    if carries_form {
+                        // The form payload omitted the open box: the user
+                        // cleared it (a prefilled default included).
+                        edits.push((index, String::new()));
+                    } else if let Some(answer) = answer {
+                        edits.push((index, answer.to_string()));
+                    }
+                }
+            }
+            let mut to_record: Vec<(usize, String)> = Vec::with_capacity(edits.len());
+            for (index, text) in edits {
+                let Some(field) = state.request().questions.get(index) else {
+                    continue;
+                };
+                if text.trim().is_empty()
+                    && matches!(
+                        field.kind,
+                        crate::backend::types::FormFieldKind::Number
+                            | crate::backend::types::FormFieldKind::Integer
+                    )
+                    && !field.required
+                    && field.default_value.is_none()
+                {
+                    // An untouched optional numeric field with no default is
+                    // omitted rather than parsed as an invalid empty number.
+                    continue;
+                }
+                if let Some(error) =
+                    crate::backend::types::form_answer_field_error(index, field, std::slice::from_ref(&text))
+                {
+                    return Err(error);
+                }
+                to_record.push((index, text));
+            }
+            for (index, text) in to_record {
+                state.record_answer(index, &text);
+            }
+            Ok(())
+        })
+        .await;
+    match outcome {
+        Some(result) => result,
+        None => Ok(()),
+    }
 }
 
 /// 「稍后」: withdraw the card WITHOUT declining (ADR-0103). The form

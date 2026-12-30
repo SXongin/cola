@@ -2999,6 +2999,9 @@ pub(crate) struct TurnHandles {
     /// The one owner of the on-disk layout (ADR-0090 §6). A Turn's flows reach
     /// the pid record, the restart notice and the Terminal Log root through it.
     pub(crate) layout: crate::state::StateLayout,
+    /// The configured Access List path, used by the Host open_id fallback for
+    /// session-less request-scoped elicitations.
+    pub(crate) access_file: std::path::PathBuf,
     /// The per-session model/thinking-level serialization points (issue #910):
     /// the pre-flight takes its session's gate before deciding the selection
     /// the prompt will run with.
@@ -3021,6 +3024,7 @@ impl TurnHandles {
             platform: Arc::clone(&self.platform),
             runtime_reconcile: Arc::clone(&self.runtime_reconcile),
             layout: self.layout.clone(),
+            access_file: self.access_file.clone(),
             platform_context: Arc::clone(&self.platform_context),
         }
     }
@@ -3046,11 +3050,23 @@ pub(crate) struct FlowHandles {
     pub(crate) runtime_reconcile: Arc<crate::bridge::runtime::RuntimeReconcile>,
     /// The one owner of the on-disk layout (ADR-0090 §6).
     pub(crate) layout: crate::state::StateLayout,
+    /// The configured Access List path, so a session-less request-scoped
+    /// elicitation can fall back to the Host's p2p conversation by open_id.
+    pub(crate) access_file: std::path::PathBuf,
     /// Sessions and user messages that carried the Platform Context (issue #1306).
     pub(crate) platform_context: crate::bridge::platform_context::PlatformContextHandle,
 }
 
 impl FlowHandles {
+    /// The Host's open_id from the Access List, when claimed. Used only as the
+    /// fallback delivery target for a request-scoped elicitation with no
+    /// mapped Session and no initiating Chat.
+    pub(crate) fn host_open_id(&self) -> Option<String> {
+        crate::bridge::access::AccessList::load_read_only(&self.access_file)
+            .host()
+            .map(str::to_string)
+    }
+
     /// How long a mapping change waits for the client's best-effort release of
     /// the session it no longer mirrors. The client's unsubscribe is one round
     /// trip; a stalled server must not hold the user's command, so past this

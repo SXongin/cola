@@ -1235,6 +1235,17 @@ pub(crate) const FILE_SEND_UNKNOWN_TEXT: &str = "发送结果未知，为避免�
 pub(crate) enum MessageTarget<'a> {
     ReplyTo(&'a str),
     Chat(&'a str),
+    OpenId(&'a str),
+}
+
+impl MessageTarget<'_> {
+    fn top_level_receive_type(&self) -> Option<&'static str> {
+        match self {
+            Self::Chat(_) => Some("chat_id"),
+            Self::OpenId(_) => Some("open_id"),
+            Self::ReplyTo(_) => None,
+        }
+    }
 }
 
 /// Upload `content` once (content-hash cached) and post exactly ONE File Message
@@ -1313,10 +1324,13 @@ pub(crate) async fn send_file_message_with_outcome(
             )
             .await
         }
-        MessageTarget::Chat(chat_id) => {
+        MessageTarget::Chat(receive_id) | MessageTarget::OpenId(receive_id) => {
+            let receive_id_type = target
+                .top_level_receive_type()
+                .expect("chat/open_id target has a top-level receive type");
             crate::bridge::bounded_call("viewer file message", timeout_ms, async {
                 platform
-                    .send_message("chat_id", chat_id, "file", &payload)
+                    .send_message(receive_id_type, receive_id, "file", &payload)
                     .await
                     .map(|message_id| (message_id, None))
             })
@@ -1337,13 +1351,16 @@ pub(crate) async fn send_file_message_with_outcome(
                         )
                         .await
                     }
-                    MessageTarget::Chat(chat_id) => {
+                    MessageTarget::Chat(receive_id) | MessageTarget::OpenId(receive_id) => {
+                        let receive_id_type = target
+                            .top_level_receive_type()
+                            .expect("chat/open_id target has a top-level receive type");
                         crate::bridge::bounded_call(
                             "viewer file caption",
                             timeout_ms,
                             platform.send_message(
-                                "chat_id",
-                                chat_id,
+                                receive_id_type,
+                                receive_id,
                                 "text",
                                 &serde_json::json!({ "text": caption }),
                             ),
