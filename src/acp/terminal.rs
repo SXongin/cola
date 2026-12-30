@@ -75,6 +75,7 @@ fn signal_name(signal: i32) -> String {
 }
 
 pub(crate) struct TerminalCreate {
+    pub(crate) owner: String,
     pub(crate) command: String,
     pub(crate) args: Vec<String>,
     pub(crate) env: Vec<(String, String)>,
@@ -92,6 +93,7 @@ struct OutputState {
 }
 
 struct TerminalEntry {
+    owner: String,
     child: Mutex<Option<Child>>,
     /// Process/group id captured at spawn (on Unix the child is its own group).
     group_pid: Option<u32>,
@@ -324,6 +326,7 @@ impl HostTerminals {
             .take()
             .ok_or_else(|| "terminal stderr pipe missing".to_string())?;
         let entry = Arc::new(TerminalEntry {
+            owner: create.owner.clone(),
             child: Mutex::new(Some(child)),
             group_pid,
             output: Mutex::new(OutputState {
@@ -346,18 +349,20 @@ impl HostTerminals {
         Ok(id)
     }
 
-    fn entry(&self, id: &str) -> Result<Arc<TerminalEntry>, String> {
-        self.entries
-            .lock()
-            .expect("acp terminals")
+    fn owned_entry(&self, id: &str, owner: &str) -> Result<Arc<TerminalEntry>, String> {
+        let ledger = self.entries.lock().expect("acp terminals");
+        let entry = ledger
             .entries
             .get(id)
-            .cloned()
-            .ok_or_else(|| format!("unknown terminal id `{id}`"))
+            .ok_or_else(|| format!("unknown terminal id `{id}`"))?;
+        if entry.owner != owner {
+            return Err(format!("unknown terminal id `{id}`"));
+        }
+        Ok(Arc::clone(entry))
     }
 
-    pub(crate) async fn output(&self, id: &str) -> Result<Value, String> {
-        let entry = self.entry(id)?;
+    pub(crate) async fn output(&self, id: &str, owner: &str) -> Result<Value, String> {
+        let entry = self.owned_entry(id, owner)?;
         let (output, truncated) = entry.output_snapshot();
         let mut result = json!({
             "output": output,
@@ -369,28 +374,35 @@ impl HostTerminals {
         Ok(result)
     }
 
-    pub(crate) async fn wait_for_exit(&self, id: &str) -> Result<Value, String> {
-        let entry = self.entry(id)?;
+    pub(crate) async fn wait_for_exit(&self, id: &str, owner: &str) -> Result<Value, String> {
+        let entry = self.owned_entry(id, owner)?;
         let exit = entry.wait_exit().await;
         let _ = tokio::time::timeout(READER_DRAIN_TIMEOUT, entry.wait_readers()).await;
         Ok(exit.to_json())
     }
 
-    pub(crate) async fn kill(&self, id: &str) -> Result<Value, String> {
-        let entry = self.entry(id)?;
+    pub(crate) async fn kill(&self, id: &str, owner: &str) -> Result<Value, String> {
+        let entry = self.owned_entry(id, owner)?;
         terminate_entry(&entry).await;
         let _ = tokio::time::timeout(READER_DRAIN_TIMEOUT, entry.wait_readers()).await;
         Ok(json!({}))
     }
 
-    pub(crate) async fn release(&self, id: &str) -> Result<Value, String> {
-        let entry = self
-            .entries
-            .lock()
-            .expect("acp terminals")
-            .entries
-            .remove(id)
-            .ok_or_else(|| format!("unknown terminal id `{id}`"))?;
+    pub(crate) async fn release(&self, id: &str, owner: &str) -> Result<Value, String> {
+        let entry = {
+            let mut ledger = self.entries.lock().expect("acp terminals");
+            let entry = ledger
+                .entries
+                .get(id)
+                .ok_or_else(|| format!("unknown terminal id `{id}`"))?;
+            if entry.owner != owner {
+                return Err(format!("unknown terminal id `{id}`"));
+            }
+            ledger
+                .entries
+                .remove(id)
+                .ok_or_else(|| format!("unknown terminal id `{id}`"))?
+        };
         terminate_entry(&entry).await;
         let _ = tokio::time::timeout(READER_DRAIN_TIMEOUT, entry.wait_readers()).await;
         Ok(json!({}))

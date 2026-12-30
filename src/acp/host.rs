@@ -331,6 +331,7 @@ impl AcpHost {
         let terminal_id = self
             .terminals
             .spawn(TerminalCreate {
+                owner: session_id,
                 command,
                 args,
                 env,
@@ -341,38 +342,45 @@ impl AcpHost {
         Ok(json!({ "terminalId": terminal_id }))
     }
 
-    fn terminal_id<'a>(&self, params: &'a Value) -> Result<&'a str, RpcError> {
+    fn terminal_id<'a>(&self, params: &'a Value) -> Result<(&'a str, String), RpcError> {
         let object = params
             .as_object()
             .ok_or_else(|| RpcError::invalid_params("params must be a JSON object"))?;
         // Terminal control only validates the session route; the Session cwd
         // may have been removed by the terminal command itself.
-        let _ = self.session_context(params)?;
-        required_string(object, "terminalId")
+        let (session_id, _cwd) = self.session_context(params)?;
+        let terminal_id = required_string(object, "terminalId")?;
+        Ok((terminal_id, session_id))
     }
 
     async fn terminal_output(&self, params: &Value) -> Result<Value, RpcError> {
-        let terminal_id = self.terminal_id(params)?;
-        self.terminals.output(terminal_id).await.map_err(RpcError::failed)
+        let (terminal_id, session_id) = self.terminal_id(params)?;
+        self.terminals
+            .output(terminal_id, &session_id)
+            .await
+            .map_err(RpcError::failed)
     }
 
     async fn terminal_wait_for_exit(&self, params: &Value) -> Result<Value, RpcError> {
-        let terminal_id = self.terminal_id(params)?;
+        let (terminal_id, session_id) = self.terminal_id(params)?;
         self.terminals
-            .wait_for_exit(terminal_id)
+            .wait_for_exit(terminal_id, &session_id)
             .await
             .map_err(RpcError::failed)
     }
 
     async fn terminal_kill(&self, params: &Value) -> Result<Value, RpcError> {
-        let terminal_id = self.terminal_id(params)?;
-        self.terminals.kill(terminal_id).await.map_err(RpcError::failed)
+        let (terminal_id, session_id) = self.terminal_id(params)?;
+        self.terminals
+            .kill(terminal_id, &session_id)
+            .await
+            .map_err(RpcError::failed)
     }
 
     async fn terminal_release(&self, params: &Value) -> Result<Value, RpcError> {
-        let terminal_id = self.terminal_id(params)?;
+        let (terminal_id, session_id) = self.terminal_id(params)?;
         self.terminals
-            .release(terminal_id)
+            .release(terminal_id, &session_id)
             .await
             .map_err(RpcError::failed)
     }
