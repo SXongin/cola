@@ -119,6 +119,69 @@ fn response_for<'a>(responses: &'a [Value], request_id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no client response for {request_id}: {responses:?}"))
 }
 
+fn cancelled_response_indices(fake: &FakeAcpAgent) -> Vec<usize> {
+    fake.events()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, (event, payload))| {
+            if event != "client_response" {
+                return None;
+            }
+            let response: Value = serde_json::from_str(&payload).ok()?;
+            (response["result"]["outcome"] == json!("cancelled")).then_some(index)
+        })
+        .collect()
+}
+
+fn request_event_index(fake: &FakeAcpAgent, method: &str) -> usize {
+    fake.events()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, (event, payload))| {
+            if event != "request" {
+                return None;
+            }
+            let request: Value = serde_json::from_str(&payload).ok()?;
+            (request["method"] == json!(method)).then_some(index)
+        })
+        .max()
+        .unwrap_or_else(|| panic!("no `{method}` request in trace: {:?}", fake.events()))
+}
+
+fn assert_cancelled_responses_before_request(fake: &FakeAcpAgent, count: usize, method: &str) {
+    let cancelled = cancelled_response_indices(fake);
+    assert_eq!(
+        cancelled.len(),
+        count,
+        "expected {count} cancelled permission response(s): {:?}",
+        fake.events()
+    );
+    let request_at = request_event_index(fake, method);
+    for response_at in cancelled {
+        assert!(
+            response_at < request_at,
+            "cancelled response at {response_at} must precede `{method}` at {request_at}: {:?}",
+            fake.events()
+        );
+    }
+}
+
+async fn arm_permission_gate(
+    client: &AcpClient,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    {
+        let slot = client.attached.lock().await;
+        let host = &slot.as_ref().expect("attached ACP agent").host;
+        *host.permission_gate.lock().expect("permission gate") = Some((reached_tx, release_rx));
+    }
+    (reached_rx, release_tx)
+}
+
 #[tokio::test]
 async fn agent_permission_request_maps_options_context_and_replies_selected_for_each_option() {
     let fake = FakeAcpAgent::new();
@@ -279,8 +342,17 @@ async fn session_cancel_cancels_every_pending_agent_permission() {
             .iter()
             .all(|request| request.session_id.as_deref() == Some(session.as_str()))
     );
-
-    client.interrupt(&session).await.expect("cancel the session");
+    let (reached, release) = arm_permission_gate(&client).await;
+    let interrupt = client.interrupt(&session);
+    tokio::pin!(interrupt);
+    tokio::select! {
+        result = &mut interrupt => {
+            panic!("interrupt completed while the permission handler was still gated: {result:?}")
+        }
+        reached = reached => reached.expect("permission handler reached the gate"),
+    }
+    release.send(()).expect("release the permission handler gate");
+    interrupt.await.expect("cancel the session");
 
     let responses = fake.wait_for_client_responses(2).await;
     for response in &responses {
@@ -293,6 +365,7 @@ async fn session_cancel_cancels_every_pending_agent_permission() {
     }
     assert!(client.list_permissions(None).await.expect("list").is_empty());
     fake.wait_for_requests("session/cancel", 1).await;
+    assert_cancelled_responses_before_request(&fake, 2, "session/cancel");
 }
 
 #[tokio::test]
@@ -320,9 +393,18 @@ async fn session_close_cancels_every_pending_agent_permission() {
         .expect("title request");
     let pending = wait_pending(&client, 2).await;
     assert_eq!(pending.len(), 2);
-
+    let (reached, release) = arm_permission_gate(&client).await;
+    let close = client.release_idle_session(&session);
+    tokio::pin!(close);
+    tokio::select! {
+        result = &mut close => {
+            panic!("close completed while the permission handler was still gated: {result:?}")
+        }
+        reached = reached => reached.expect("permission handler reached the gate"),
+    }
+    release.send(()).expect("release the permission handler gate");
     assert!(
-        client.release_idle_session(&session).await.expect("idle close"),
+        close.await.expect("idle close"),
         "the idle session with pending permissions still closes"
     );
     let responses = fake.wait_for_client_responses(2).await;
@@ -335,6 +417,7 @@ async fn session_close_cancels_every_pending_agent_permission() {
     }
     assert!(client.list_permissions(None).await.expect("list").is_empty());
     fake.wait_for_requests("session/close", 1).await;
+    assert_cancelled_responses_before_request(&fake, 2, "session/close");
 }
 
 #[tokio::test]
@@ -450,7 +533,7 @@ async fn process_death_between_liveness_check_and_reply_send_fails_clearly() {
     {
         let slot = client.attached.lock().await;
         let host = Arc::clone(&slot.as_ref().expect("attached ACP agent").host);
-        *host.reply_gate.lock().expect("reply gate") = Some((reached_tx, release_rx));
+        *host.permission_gate.lock().expect("permission gate") = Some((reached_tx, release_rx));
     }
 
     let reply = client.reply_permission(&session, &request_id, "yes_once", None);
@@ -672,8 +755,14 @@ async fn prompt_timeout_cancels_pending_permission_and_sends_session_cancel() {
         cancel_grace: Duration::from_millis(500),
     });
     let session = create_session(&client, &project.to_string_lossy()).await;
+    let (reached, release) = arm_permission_gate(&client).await;
     trigger(&client, &session, "msg_perm_timeout").await;
     let _ = wait_pending(&client, 1).await;
+    tokio::time::timeout(Duration::from_secs(5), reached)
+        .await
+        .expect("timed out waiting for the permission handler gate")
+        .expect("permission handler reached the gate");
+    release.send(()).expect("release the permission handler gate");
 
     let responses = fake.wait_for_client_responses(1).await;
     assert_eq!(
@@ -682,6 +771,7 @@ async fn prompt_timeout_cancels_pending_permission_and_sends_session_cancel() {
         "a prompt timeout cancels its pending permission: {responses:?}"
     );
     fake.wait_for_requests("session/cancel", 1).await;
+    assert_cancelled_responses_before_request(&fake, 1, "session/cancel");
 }
 
 #[tokio::test]
@@ -802,6 +892,70 @@ async fn permission_ids_are_unique_across_connections_and_stale_ids_are_not_not_
     assert!(cancel_again.is_not_found(), "{cancel_again}");
 }
 
+/// A cancelled permission whose transport delivery is already lost fails fast
+/// with a clear error instead of hanging `cancel_session_permissions`.
+#[tokio::test]
+async fn cancel_session_permissions_fails_fast_when_transport_delivery_is_lost() {
+    use std::sync::Arc;
+
+    use super::super::host::{AcpHost, request_handler};
+    use super::super::session::AcpSessionStore;
+    use super::super::transport::ResponseDelivery;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = Arc::new(AcpSessionStore::new());
+    let session_id = store
+        .insert(
+            "wire".into(),
+            dir.path().to_string_lossy().into_owned(),
+            20,
+            1_000,
+        )
+        .expect("insert session");
+    let host = Arc::new(AcpHost::with_nonce(Arc::clone(&store), 20, "test-nonce"));
+    let handler = request_handler(Arc::clone(&host));
+    let params = json!({
+        "sessionId": "wire",
+        "toolCall": { "toolCallId": "call_lost_delivery", "title": "Lost delivery", "kind": "execute" },
+        "options": [
+            { "optionId": "yes_once", "name": "Yes", "kind": "allow_once" }
+        ]
+    });
+    let arrival = (handler.arrival)("session/request_permission", &params);
+    let (delivery, ack) = ResponseDelivery::channel();
+    let response = (handler.handle)(
+        json!("acp-client-lost"),
+        "session/request_permission".to_string(),
+        params,
+        arrival,
+        delivery,
+    );
+    let responder = tokio::spawn(async move {
+        let result = response.await;
+        let _ = ack.send(Err("agent stdout closed".to_string()));
+        result
+    });
+    assert_eq!(host.list_permissions(None).len(), 1);
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(1),
+        host.cancel_session_permissions(&session_id),
+    )
+    .await
+    .expect("cancel must not hang after connection loss")
+    .expect_err("lost delivery must fail the cancellation");
+    let message = error.to_string();
+    assert!(
+        message.contains("not delivered") && message.contains("stdout closed"),
+        "{message}"
+    );
+    let result = responder
+        .await
+        .expect("permission handler task")
+        .expect("cancelled result");
+    assert_eq!(result, json!({ "outcome": "cancelled" }));
+}
+
 /// A `session/request_permission` frame is stamped at transport arrival. If
 /// `/stop`, timeout or close cancels the Session before the spawned handler is
 /// polled/registers, the handler still answers cancelled and leaves nothing
@@ -843,7 +997,9 @@ async fn cancel_before_permission_handler_registration_answers_cancelled() {
     // Drive the real transport seam: arrival stamps synchronously when the
     // frame is received, before the spawned handler has registered anything.
     let arrival = (handler.arrival)("session/request_permission", &params);
-    host.cancel_session_permissions(&session_id);
+    host.cancel_session_permissions(&session_id)
+        .await
+        .expect("cancel session permissions");
 
     let result = (handler.handle)(
         json!("acp-client-1"),
@@ -914,7 +1070,9 @@ async fn cancelled_late_permission_after_route_loss_answers_cancelled() {
         ]
     });
     let arrival = (handler.arrival)("session/request_permission", &params);
-    host.cancel_session_permissions(&session_id);
+    host.cancel_session_permissions(&session_id)
+        .await
+        .expect("cancel session permissions");
     store.mark_detached(&session_id, 20);
 
     let result = (handler.handle)(
