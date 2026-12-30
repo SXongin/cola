@@ -551,6 +551,10 @@ async fn reap_terminal(entry: Arc<TerminalEntry>) {
         match status {
             Some(Some(status)) => {
                 entry.set_exit(TerminalExit::from_status(status));
+                // Without waitid(WNOWAIT) the leader is now reaped, so its
+                // pid/pgid may be reused: never signal the saved group later.
+                #[cfg(unix)]
+                entry.group_active.store(false, Ordering::SeqCst);
                 break;
             }
             Some(None) => {}
