@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::acp::client::{AcpClient, AcpTimeouts};
 use crate::backend::types::{CreateSessionInput, Location, SessionListQuery};
-use crate::backend::{Backend, RestartOutcome, ServerLifecycle};
+use crate::backend::{Backend, ContentBlock, RestartOutcome, ServerLifecycle};
 use crate::bridge::handler::App;
 use crate::bridge::test_support::{
     ElementTag, HostCardAction, RecordingPlatform, card_buttons, card_header, card_tags, card_text,
@@ -1532,6 +1532,98 @@ async fn acp_permission_card_surfaces_every_edit_and_mixed_content_block() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn acp_permission_card_surfaces_live_terminal_output() {
+    let fixture = acp_bridge_app_with_builder(AcpTimeouts::default(), "project", |fake| {
+        let project = fake.dir().join("project");
+        #[cfg(windows)]
+        let terminal_command = json!({
+            "sessionId": "{{sessionId}}",
+            "command": "cmd",
+            "args": ["/C", "echo terminal-permission-marker"],
+            "cwd": project.to_string_lossy(),
+        });
+        #[cfg(unix)]
+        let terminal_command = json!({
+            "sessionId": "{{sessionId}}",
+            "command": "sh",
+            "args": ["-c", "printf 'terminal-permission-marker\\n'"],
+            "cwd": project.to_string_lossy(),
+        });
+        let permission = json!({
+            "sessionId": "{{sessionId}}",
+            "toolCall": {
+                "toolCallId": "call_terminal_permission",
+                "title": "Inspect terminal output",
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": { "command": "cargo test" },
+                "content": [{
+                    "type": "terminal",
+                    "terminalId": "{{last.terminalId}}"
+                }]
+            },
+            "options": acp_custom_options(),
+        });
+        let mut args = Vec::new();
+        for (method, params) in [
+            ("terminal/create", terminal_command),
+            (
+                "terminal/wait_for_exit",
+                json!({ "sessionId": "{{sessionId}}", "terminalId": "{{last.terminalId}}" }),
+            ),
+            ("session/request_permission", permission),
+        ] {
+            args.push("--client-request".to_string());
+            args.push(json!({ "method": method, "params": params }).to_string());
+        }
+        args
+    })
+    .await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "查看终端".into(),
+            None,
+        ))
+        .await;
+    let pending = acp_wait_pending(&fixture.client, 1).await;
+    let context = pending[0].tool.as_ref().expect("neutral tool context");
+    let output = context
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Terminal { output, .. } => Some(output.clone()),
+            _ => None,
+        })
+        .expect("terminal content block survives the permission context");
+    assert!(
+        output.contains("terminal-permission-marker"),
+        "terminal snapshot fills the permission context: {output:?}"
+    );
+
+    let mut seen = std::collections::HashSet::new();
+    fixture
+        .app
+        .permission
+        .sweep(&fixture.app.flow_handles(), &mut seen)
+        .await;
+    let cards = fixture.platform.sent_cards().await;
+    let card = cards
+        .iter()
+        .find(|card| card_text(card).contains("权限请求"))
+        .expect("permission card missing");
+    let text = card_text(card);
+    assert!(
+        text.contains("terminal-permission-marker"),
+        "permission card renders terminal output: {text}"
+    );
 }
 
 #[tokio::test]
