@@ -23,7 +23,7 @@ use crate::feishu::card::tool_render::{DIFF_TRUNCATION_NOTE, diff_from_metadata,
 use crate::feishu::card::tool_view::{PermissionView, permission_view, permission_view_for_tool};
 
 use super::companion::{describe_permission_card_body, describe_permission_for, patterns_target_digest};
-use super::delivery::RECEIPT_MAX_CHARS;
+use super::delivery::{RECEIPT_MAX_CHARS, question_pending_requests};
 
 use super::flow::{RequestFlow, session_belongs_to};
 use super::permission_click::{
@@ -1253,9 +1253,8 @@ impl RequestKind for QuestionKind {
         if mode.is_absent() {
             return Ok(Vec::new());
         }
-        let mut questions = backend.list_questions().await?;
-        questions.retain(|question| mode.accepts(question));
-        Ok(questions.into_iter().map(PendingRequest::Question).collect())
+        let questions = backend.list_questions().await?;
+        Ok(question_pending_requests(mode, questions, false))
     }
 
     async fn reject(

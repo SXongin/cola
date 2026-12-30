@@ -254,7 +254,7 @@ async fn a_client_authored_message_never_notifies_the_chat() {
         .await
         .iter()
         .filter_map(|call| match call {
-            PlatformCall::SendCard { card, receive_id } if card_text(card).contains("有新消息") => {
+            PlatformCall::SendCard { card, receive_id, .. } if card_text(card).contains("有新消息") => {
                 if receive_id == "oc_own" {
                     panic!("cola's own message was notified as external: {card}");
                 }
@@ -1205,7 +1205,7 @@ async fn external_message_reply_renders_into_notification_card() {
 
     let calls = platform.calls.lock().await.clone();
     let sent_card = calls.iter().find_map(|c| match c {
-        PlatformCall::SendCard { receive_id, card } if receive_id == "oc_group_1" => Some(card.clone()),
+        PlatformCall::SendCard { receive_id, card, .. } if receive_id == "oc_group_1" => Some(card.clone()),
         _ => None,
     });
     let sent_card = sent_card.expect("notification card should be sent");

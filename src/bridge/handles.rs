@@ -3058,15 +3058,6 @@ pub(crate) struct FlowHandles {
 }
 
 impl FlowHandles {
-    /// The Host's open_id from the Access List, when claimed. Used only as the
-    /// fallback delivery target for a request-scoped elicitation with no
-    /// mapped Session and no initiating Chat.
-    pub(crate) fn host_open_id(&self) -> Option<String> {
-        crate::bridge::access::AccessList::load_read_only(&self.access_file)
-            .host()
-            .map(str::to_string)
-    }
-
     /// How long a mapping change waits for the client's best-effort release of
     /// the session it no longer mirrors. The client's unsubscribe is one round
     /// trip; a stalled server must not hold the user's command, so past this

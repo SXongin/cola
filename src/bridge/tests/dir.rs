@@ -339,7 +339,9 @@ async fn dir_card_topic_opens_a_pending_topic() {
     let cover = calls
         .iter()
         .find_map(|c| match c {
-            PlatformCall::SendCard { receive_id, card } if receive_id == "chat_1" => Some(card.to_string()),
+            PlatformCall::SendCard { receive_id, card, .. } if receive_id == "chat_1" => {
+                Some(card.to_string())
+            }
             _ => None,
         })
         .expect("cover card sent to the chat");

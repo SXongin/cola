@@ -293,7 +293,7 @@ async fn subtask_permission_without_streaming_card_sends_card_to_parent_chat() {
     // the parent's chat (the child has no card of its own to host it).
     let calls = platform.calls.lock().await.clone();
     let perm_card = calls.iter().find_map(|c| match c {
-        PlatformCall::SendCard { receive_id, card }
+        PlatformCall::SendCard { receive_id, card, .. }
             if receive_id == "chat_1" && card_text(card).contains("git status") =>
         {
             Some(card.clone())

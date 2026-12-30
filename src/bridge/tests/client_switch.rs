@@ -1871,7 +1871,7 @@ async fn client_switch_announcement_topic_failure_falls_back_to_chat() {
     let calls = env.platform.calls.lock().await.clone();
     assert_eq!(calls.len(), 1, "{calls:?}");
     match &calls[0] {
-        PlatformCall::SendCard { receive_id, card } => {
+        PlatformCall::SendCard { receive_id, card, .. } => {
             assert_eq!(receive_id, "oc_1");
             assert!(card_text(card).contains("Agent Client 已切换为 `bob`"));
         }

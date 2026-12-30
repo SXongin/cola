@@ -3319,7 +3319,7 @@ async fn sent_cards_with_targets(platform: &RecordingPlatform) -> Vec<(String, V
         .await
         .iter()
         .filter_map(|call| match call {
-            PlatformCall::SendCard { receive_id, card } => Some((receive_id.clone(), card.clone())),
+            PlatformCall::SendCard { receive_id, card, .. } => Some((receive_id.clone(), card.clone())),
             _ => None,
         })
         .collect()
