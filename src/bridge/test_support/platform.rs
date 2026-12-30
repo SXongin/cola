@@ -75,6 +75,7 @@ pub enum PlatformCall {
         card: serde_json::Value,
     },
     SendCard {
+        receive_id_type: String,
         receive_id: String,
         card: serde_json::Value,
     },

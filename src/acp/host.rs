@@ -304,13 +304,15 @@ impl AcpHost {
         if self.elicitations.lock().expect("acp elicitations").closed {
             return StartedElicitation::Immediate(Err(RpcError::failed("ACP host is shutting down")));
         }
-        if self.take_early_completed_url(params) {
-            return StartedElicitation::Immediate(Ok(json!({ "action": "cancel" })));
-        }
+        // Validate the request before consuming an early completion tombstone:
+        // a malformed URL remains Invalid params (-32602), never a cancel.
         let parsed = match elicitation::decode(params) {
             Ok(parsed) => parsed,
             Err(error) => return StartedElicitation::Immediate(Err(error)),
         };
+        if self.take_early_completed_url(params) {
+            return StartedElicitation::Immediate(Ok(json!({ "action": "cancel" })));
+        }
         let (scope, session_id, wire_session_id) = match self.route_elicitation(parsed.scope, arrival) {
             Ok(ElicitationRoute::Cancelled) => {
                 return StartedElicitation::Immediate(Ok(json!({ "action": "cancel" })));

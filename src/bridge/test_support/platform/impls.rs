@@ -173,7 +173,7 @@ impl feishu::Platform for RecordingPlatform {
 
     async fn send_card(
         &self,
-        _receive_id_type: &str,
+        receive_id_type: &str,
         receive_id: &str,
         card: &serde_json::Value,
     ) -> crate::error::Result<String> {
@@ -191,6 +191,7 @@ impl feishu::Platform for RecordingPlatform {
             ));
         }
         self.calls.lock().await.push(PlatformCall::SendCard {
+            receive_id_type: receive_id_type.into(),
             receive_id: receive_id.into(),
             card: card.clone(),
         });

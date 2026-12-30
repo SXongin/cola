@@ -1302,20 +1302,20 @@ impl RequestFlow {
     }
 
     /// The standalone cards whose request has provably left the pending list:
-    /// not pending, not answered by cola, and owned by a directory that listed
-    /// **successfully this sweep**. A card whose directory is mapped but whose
-    /// list failed, or whose directory is no longer mapped at all, said
-    /// nothing: it must stay live (and keep its Location Form record/partial
-    /// state) until a sweep that can actually speak for it. The sweep
-    /// classifies these cards' sessions together with the inline candidates —
-    /// one status read per session per pass — and then hands the list to
-    /// [`mark_stale_cards`] to repaint.
+    /// not pending, not answered by cola, and owned by a scope that listed
+    /// **successfully this sweep** (including the empty unscoped lane for a
+    /// zero-mapping Host-main card). A card whose directory listed failed, or
+    /// whose directory is no longer mapped at all, said nothing: it must stay
+    /// live (and keep its Location Form record/partial state) until a sweep
+    /// that can actually speak for it. The sweep classifies these cards'
+    /// sessions together with the inline candidates — one status read per
+    /// session per pass — and then hands the list to [`mark_stale_cards`] to
+    /// repaint.
     async fn stale_standalone_cards(
         &self,
         requests: &RequestsHandle,
         pending: &std::collections::HashSet<String>,
-        directories: &[String],
-        failed_dirs: &std::collections::HashSet<String>,
+        listed_dirs: &std::collections::HashSet<String>,
     ) -> Vec<(String, SentCard)> {
         let answered = requests.answered_requests.lock().await;
         self.sent_cards
@@ -1323,10 +1323,7 @@ impl RequestFlow {
             .await
             .iter()
             .filter(|(rid, card)| {
-                !pending.contains(*rid)
-                    && !answered.contains(*rid)
-                    && directories.iter().any(|dir| dir == &card.directory)
-                    && !failed_dirs.contains(&card.directory)
+                !pending.contains(*rid) && !answered.contains(*rid) && listed_dirs.contains(&card.directory)
             })
             .map(|(rid, card)| (rid.clone(), card.clone()))
             .collect()
@@ -1574,8 +1571,19 @@ impl RequestFlow {
         // known session directory.
         let directories = { handles.sessions.store.lock().await.directories() };
         // A request-scoped elicitation with no mapped Session still needs one
-        // unscoped list so it can reach the Host main conversation.
-        let (list_dirs, unscoped_list) = list_scopes(&directories);
+        // unscoped list so it can reach the Host main conversation; keep it
+        // while an empty-directory card is tracked so a later mapping cannot
+        // strand that card's stale reconciliation.
+        let unscoped_cards = self.kind.interaction_kind() == InteractionKind::Question
+            && self
+                .sent_cards
+                .lock()
+                .await
+                .values()
+                .any(|card| card.directory.is_empty());
+        let include_unscoped = self.kind.interaction_kind() == InteractionKind::Question
+            && (directories.is_empty() || unscoped_cards);
+        let list_dirs = list_scopes(&directories, include_unscoped);
         let mut pending: std::collections::HashSet<String> = std::collections::HashSet::new();
         // (request id, session id) pairs for the liveness record (ADR-0054);
         // auto-resolved requests are filtered out when the record is written.
@@ -1620,7 +1628,7 @@ impl RequestFlow {
             let listed = match crate::bridge::bounded_call(
                 &format!("poll {} ({}) list", self.kind.label(), dir),
                 self.list_timeout_ms.load(std::sync::atomic::Ordering::Relaxed),
-                list_pending_requests(self.kind.as_ref(), handles, dir, unscoped_list),
+                list_pending_requests(self.kind.as_ref(), handles, dir),
             )
             .await
             {
@@ -1802,7 +1810,7 @@ impl RequestFlow {
         // surfaces first, so one sweep reads each session's status at most
         // once, and a sweep with nothing vanished makes no status call at all.
         let stale_cards = self
-            .stale_standalone_cards(&handles.requests, &pending, &directories, &failed_dirs)
+            .stale_standalone_cards(&handles.requests, &pending, &listed_now)
             .await;
         let mut candidates: HashMap<String, String> = HashMap::new();
         for (_, card) in &stale_cards {
@@ -2331,7 +2339,6 @@ impl RequestFlow {
         // last-resort decline — so the request stays pending and unmarked for
         // the next sweep.
         let walk_timeout_ms = self.list_timeout_ms.load(std::sync::atomic::Ordering::Relaxed);
-        let host_open_id = handles.host_open_id();
         let resolved_target = crate::bridge::bounded_call_quiet(walk_timeout_ms, async {
             Ok::<_, crate::error::BridgeError>(
                 resolve_question_target(
@@ -2343,7 +2350,7 @@ impl RequestFlow {
                         session_id: req.session_id(),
                         request_scoped: req.is_request(),
                         directory: dir,
-                        host_open_id: host_open_id.as_deref(),
+                        access_file: &handles.access_file,
                     },
                 )
                 .await,

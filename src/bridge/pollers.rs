@@ -415,7 +415,7 @@ pub(crate) struct QuestionTargetRequest<'a> {
     pub(crate) session_id: &'a str,
     pub(crate) request_scoped: bool,
     pub(crate) directory: &'a str,
-    pub(crate) host_open_id: Option<&'a str>,
+    pub(crate) access_file: &'a std::path::Path,
 }
 
 pub(crate) async fn resolve_question_target(
@@ -449,7 +449,7 @@ pub(crate) async fn resolve_question_target(
     {
         return Some(target);
     }
-    resolve_host_main_target(sessions, platform, request.host_open_id).await
+    resolve_host_main_target(sessions, platform, request.access_file).await
 }
 
 /// Resolve the Host's main conversation target for a request-scoped ACP
@@ -459,7 +459,7 @@ pub(crate) async fn resolve_question_target(
 pub(crate) async fn resolve_host_main_target(
     sessions: &SessionsHandle,
     platform: &Arc<dyn crate::feishu::Platform>,
-    host_open_id: Option<&str>,
+    access_file: &std::path::Path,
 ) -> Option<CardTarget> {
     let mapped = {
         let store = sessions.store.lock().await;
@@ -483,7 +483,8 @@ pub(crate) async fn resolve_host_main_target(
             ThreadTarget::Chat(chat_id) | ThreadTarget::UnresolvedTopic(chat_id) => CardTarget::Chat(chat_id),
         });
     }
-    host_open_id
+    crate::bridge::access::AccessList::load_read_only(access_file)
+        .host()
         .filter(|id| !id.is_empty())
         .map(|id| CardTarget::OpenId(id.to_string()))
 }

@@ -1403,7 +1403,7 @@ async fn restart_announce_lobby_sends_to_the_chat() {
     let calls = platform.calls.lock().await.clone();
     assert_eq!(calls.len(), 1, "expected exactly one card: {calls:?}");
     match &calls[0] {
-        PlatformCall::SendCard { receive_id, card } => {
+        PlatformCall::SendCard { receive_id, card, .. } => {
             assert_eq!(receive_id, "oc_1");
             // A lobby restart's announcement is the exact shell card, byte for
             // byte: title, template and one markdown body (the body text

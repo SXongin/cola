@@ -135,27 +135,41 @@ pub(super) async fn send_standalone_card(
     }
 }
 
-/// The listing scopes for one sweep: mapped session directories, or one
-/// empty unscoped lane when no Session is mapped yet so a session-less
-/// request-scoped elicitation can still reach the Host main conversation.
-pub(super) fn list_scopes(directories: &[String]) -> (Vec<String>, bool) {
-    if directories.is_empty() {
-        (vec![String::new()], true)
-    } else {
-        (directories.to_vec(), false)
-    }
+/// Apply one capability gate to a question list: the poll listing and the
+/// unscoped session-less listing share the same acceptance rule.
+pub(super) fn question_pending_requests(
+    mode: crate::backend::QuestionMode,
+    questions: Vec<crate::backend::types::QuestionRequest>,
+    request_only: bool,
+) -> Vec<PendingRequest> {
+    questions
+        .into_iter()
+        .filter(|question| mode.accepts(question) && (!request_only || question.is_request()))
+        .map(PendingRequest::Question)
+        .collect()
 }
 
-/// List one scope's pending requests. The unscoped lane exists only for
-/// request-scoped questions (session-less ACP elicitations) when no directory
-/// is mapped; other kinds have no unscoped pending surface.
+/// The listing scopes for one sweep: mapped session directories, plus the
+/// empty unscoped lane when needed so a session-less request-scoped
+/// elicitation can surface and later be reconciled through the Host main
+/// conversation.
+pub(super) fn list_scopes(directories: &[String], include_unscoped: bool) -> Vec<String> {
+    let mut scopes = directories.to_vec();
+    if include_unscoped {
+        scopes.push(String::new());
+    }
+    scopes
+}
+
+/// List one scope's pending requests. The empty scope is the unscoped lane for
+/// session-less request-scoped questions; other kinds have no unscoped pending
+/// surface.
 pub(super) async fn list_pending_requests(
     kind: &dyn RequestKind,
     handles: &crate::bridge::handles::FlowHandles,
     dir: &str,
-    unscoped: bool,
 ) -> crate::error::Result<Vec<PendingRequest>> {
-    if !unscoped {
+    if !dir.is_empty() {
         let backend = handles.backend.clone().for_directory(dir);
         return kind.list(&backend).await;
     }
@@ -166,9 +180,8 @@ pub(super) async fn list_pending_requests(
     if mode.is_absent() {
         return Ok(Vec::new());
     }
-    let mut questions = handles.backend.list_questions(None).await?;
-    questions.retain(|question| question.is_request() && mode.accepts(question));
-    Ok(questions.into_iter().map(PendingRequest::Question).collect())
+    let questions = handles.backend.list_questions(None).await?;
+    Ok(question_pending_requests(mode, questions, true))
 }
 
 /// The error-result block, shared by every kind: a red "处理失败" card (kept in

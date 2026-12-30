@@ -753,6 +753,23 @@ async fn all_card_targets(platform: &Arc<RecordingPlatform>) -> Vec<String> {
         .collect()
 }
 
+async fn send_card_calls(platform: &Arc<RecordingPlatform>) -> Vec<(String, String)> {
+    platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter_map(|call| match call {
+            PlatformCall::SendCard {
+                receive_id_type,
+                receive_id,
+                ..
+            } => Some((receive_id_type.clone(), receive_id.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 async fn sent_cards_to(platform: &Arc<RecordingPlatform>, chat: &str) -> Vec<Value> {
     platform
         .calls
@@ -760,7 +777,7 @@ async fn sent_cards_to(platform: &Arc<RecordingPlatform>, chat: &str) -> Vec<Val
         .await
         .iter()
         .filter_map(|call| match call {
-            PlatformCall::SendCard { receive_id, card } if receive_id == chat => Some(card.clone()),
+            PlatformCall::SendCard { receive_id, card, .. } if receive_id == chat => Some(card.clone()),
             _ => None,
         })
         .collect()
@@ -1264,6 +1281,11 @@ async fn request_scoped_elicitation_with_no_mapped_sessions_reaches_host_main_dm
         vec![TEST_HOST.to_string()],
         "zero mapped Sessions still delivers exactly one card to the Host main conversation"
     );
+    assert_eq!(
+        send_card_calls(&platform).await,
+        vec![("open_id".to_string(), TEST_HOST.to_string())],
+        "the Host main fallback sends with receive_id_type=open_id, never a chat broadcast"
+    );
     let cards = sent_cards_to(&platform, TEST_HOST).await;
     assert_eq!(cards.len(), 1);
     let message_id = app
@@ -1281,6 +1303,113 @@ async fn request_scoped_elicitation_with_no_mapped_sessions_reaches_host_main_dm
     let responses = fake.wait_for_client_responses(1).await;
     assert_eq!(responses[0]["result"], json!({ "action": "cancel" }));
     assert!(client.list_questions(None).await.expect("list").is_empty());
+}
+
+#[tokio::test]
+async fn zero_mapping_request_card_is_marked_stale_when_completed_server_side() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "requestId": 424_243,
+        "mode": "url",
+        "elicitationId": "unmapped-complete",
+        "url": "https://auth.example.test/connect",
+        "message": "未映射完成"
+    });
+    let mut args = script_args(&[("elicitation/create", request)]);
+    args.push("--session-capability".to_string());
+    args.push("list".to_string());
+    args.push("--notify-on-method".to_string());
+    args.push("session/list".to_string());
+    args.push(
+        json!({
+            "method": "elicitation/complete",
+            "params": { "elicitationId": "unmapped-complete" }
+        })
+        .to_string(),
+    );
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(&fake, Arc::clone(&client), &[]).await;
+    trigger(&client, &session, "msg_unmapped_complete").await;
+    let pending = wait_questions(&client, None, 1).await;
+    assert_eq!(pending[0].scope, RequestScope::Request);
+    assert!(pending[0].session_id.is_empty());
+    let request_id = pending[0].id.clone();
+
+    sweep_questions(&app).await;
+    assert_eq!(
+        send_card_calls(&platform).await,
+        vec![("open_id".to_string(), TEST_HOST.to_string())],
+        "the zero-mapping card lands once in the Host p2p conversation"
+    );
+    let cards = sent_cards_to(&platform, TEST_HOST).await;
+    assert_eq!(cards.len(), 1);
+    assert!(
+        !card_buttons(&cards[0]).is_empty(),
+        "the surfaced consent card is live before completion: {}",
+        cards[0]
+    );
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&request_id)
+        .expect("host-main request-scoped card record")
+        .message_id
+        .clone();
+    assert!(
+        app.question.surfaces.standalone(&request_id).is_some(),
+        "the surfaced card has a persisted standalone surface"
+    );
+
+    // The agent completes the elicitation server-side (no card click).
+    client
+        .list_sessions(SessionListQuery::default())
+        .await
+        .expect("session/list emits elicitation/complete");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "cancel" }),
+        "the completed elicitation resolves with cancel: {responses:?}"
+    );
+    assert!(client.list_questions(None).await.expect("list").is_empty());
+
+    // The next sweep must reconcile the zero-mapping card through the unscoped
+    // lane and repaint it stale, dropping both the sent-card and persisted
+    // standalone records instead of leaving a live-looking card forever.
+    sweep_questions(&app).await;
+    assert!(
+        !app.question.sent_cards.lock().await.contains_key(&request_id),
+        "the stale card record is removed"
+    );
+    assert!(
+        app.question.surfaces.standalone(&request_id).is_none(),
+        "the persisted standalone surface is pruned"
+    );
+    let updates: Vec<Value> = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter_map(|call| match call {
+            PlatformCall::UpdateMessage { message_id: id, card } if id == &message_id => Some(card.clone()),
+            _ => None,
+        })
+        .collect();
+    let stale = updates.last().expect("the stale card is repainted in place");
+    assert!(
+        card_text(stale).contains("已在其他端处理"),
+        "stale card missing resolved-elsewhere copy: {stale}"
+    );
+    assert!(
+        card_buttons(stale).is_empty(),
+        "no live-looking controls remain on the stale card: {stale}"
+    );
 }
 
 #[tokio::test]
@@ -1505,6 +1634,51 @@ async fn elicitation_complete_before_delayed_create_registration_leaves_no_pendi
         .expect("cancel later URL elicitation");
     let result = later.await.expect("cancelled later create result");
     assert_eq!(result, json!({ "action": "cancel" }));
+}
+
+/// A delayed handler for a malformed URL must validate the schema before it
+/// consumes the early-completion tombstone: the agent sees Invalid params
+/// (-32602), not a false cancel.
+#[tokio::test]
+async fn malformed_url_with_matching_early_completion_is_invalid_params_not_cancel() {
+    use super::super::host::{AcpHost, request_handler};
+    use super::super::session::AcpSessionStore;
+    use super::super::transport::ResponseDelivery;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = Arc::new(AcpSessionStore::new());
+    let _session_id = store
+        .insert(
+            "wire".into(),
+            dir.path().to_string_lossy().into_owned(),
+            21,
+            1_000,
+        )
+        .expect("insert session");
+    let host = Arc::new(AcpHost::with_nonce(Arc::clone(&store), 21, "test-nonce-bad"));
+    let handler = request_handler(Arc::clone(&host));
+    let params = json!({
+        "sessionId": "wire",
+        "mode": "url",
+        "elicitationId": "bad-early",
+        "url": "file:///etc/passwd",
+        "message": "无效竞态"
+    });
+    let arrival = (handler.arrival)("elicitation/create", &params);
+    host.handle_notification("elicitation/complete", &json!({ "elicitationId": "bad-early" }));
+    let (delivery, ack) = ResponseDelivery::channel();
+    let _ = ack.send(Ok(()));
+    let error = (handler.handle)(
+        json!("acp-bad-early"),
+        "elicitation/create".to_string(),
+        params,
+        arrival,
+        delivery,
+    )
+    .await
+    .expect_err("malformed URL must remain Invalid params, not cancel");
+    assert_eq!(error.code, -32602, "{error:?}");
+    assert!(host.list_questions(None).is_empty());
 }
 
 /// A handler that registers after session cancel/close/timeout drained the
