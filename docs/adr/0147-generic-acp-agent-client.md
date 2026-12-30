@@ -289,9 +289,10 @@ existing stdio JSON-RPC transport:
   missing file; `terminal/create` spawns without a shell with `args`, `env`,
   `cwd` and `outputByteLimit`, and `terminal/output`, `terminal/wait_for_exit`,
   `terminal/kill` and `terminal/release` own the child lifecycle, reaping it on
-  release and on process shutdown/detach. Returned terminal output has control
-  sequences neutralized; byte-limit truncation happens at a character boundary
-  from the beginning and reports `truncated`.
+  release and on process shutdown/death/detach. Returned terminal output has
+  control sequences neutralized while preserving line breaks; byte-limit
+  truncation drops from the beginning, retaining a tail that starts at a
+  character boundary, and reports `truncated`.
 - Host paths and terminal cwds resolve at time of use through symlinks and `..`
   from the longest existing ancestor, compared by path component against the
   Session Root Set and failing closed on resolution errors. An out-of-root

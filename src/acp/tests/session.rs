@@ -17,24 +17,7 @@ use crate::backend::{
 use crate::codex::Authorship;
 
 use super::agent::{FakeAcpAgent, config_with_args, update};
-
-async fn wait_until<T, F, Fut>(label: &str, mut probe: F) -> T
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Option<T>>,
-{
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(value) = probe().await {
-            return value;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for {label}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
+use super::wait_until;
 
 fn session_input(directory: &str) -> CreateSessionInput {
     CreateSessionInput {

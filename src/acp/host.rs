@@ -3,7 +3,6 @@
 //! routed through the neutral Permission model.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -79,7 +78,7 @@ impl AcpHost {
                     .session_id
                     .as_deref()
                     .and_then(|session_id| self.sessions.session_info(session_id))
-                    .is_some_and(|info| directories_match(&info.directory, directory))
+                    .is_some_and(|info| crate::bridge::session::same_directory(&info.directory, directory))
             })
             .collect()
     }
@@ -97,7 +96,6 @@ impl AcpHost {
             )));
         };
         if let Some(expected) = pending.request.session_id.as_deref()
-            && !session_id.is_empty()
             && expected != session_id
         {
             return Err(BridgeError::NotFound(format!(
@@ -110,11 +108,6 @@ impl AcpHost {
             .iter()
             .find(|option| option.option_id == reply)
             .map(|option| option.kind.is_allow())
-            .or(match reply {
-                "once" | "allow_once" | "always" | "allow_always" => Some(true),
-                "reject" | "reject_once" | "reject_always" => Some(false),
-                _ => None,
-            })
             .ok_or_else(|| BridgeError::Client {
                 client: "acp",
                 detail: format!("unknown permission reply `{reply}` for ACP host confirmation"),
@@ -138,7 +131,7 @@ impl AcpHost {
         self.terminals.shutdown_all().await;
     }
 
-    fn resolve_session(&self, params: &Value) -> Result<(String, RootSet), RpcError> {
+    fn session_context(&self, params: &Value) -> Result<(String, String), RpcError> {
         let object = params
             .as_object()
             .ok_or_else(|| RpcError::invalid_params("params must be a JSON object"))?;
@@ -151,7 +144,12 @@ impl AcpHost {
             .sessions
             .neutral_for_wire(self.generation, wire_id)
             .ok_or_else(|| RpcError::failed(format!("unknown ACP session `{wire_id}`")))?;
-        let roots = RootSet::new(&cwd, &[]).map_err(RpcError::failed)?;
+        Ok((neutral, cwd))
+    }
+
+    fn resolve_session(&self, params: &Value) -> Result<(String, RootSet), RpcError> {
+        let (neutral, cwd) = self.session_context(params)?;
+        let roots = RootSet::new(&cwd).map_err(RpcError::failed)?;
         Ok((neutral, roots))
     }
 
@@ -195,10 +193,11 @@ impl AcpHost {
             .ok_or_else(|| RpcError::invalid_params("params must be a JSON object"))?;
         let (session_id, roots) = self.resolve_session(params)?;
         let raw_path = required_string(object, "path")?;
-        let line = optional_u32(object, "line")?;
-        let limit = optional_u32(object, "limit")?;
+        let line = optional_usize(object, "line")?;
+        let limit = optional_usize(object, "limit")?;
         let resolved = roots.resolve(raw_path).map_err(RpcError::failed)?;
         let display = resolved.path.to_string_lossy().into_owned();
+        let mut target = resolved.path.clone();
         if !resolved.in_root {
             self.confirm(
                 &session_id,
@@ -211,8 +210,15 @@ impl AcpHost {
                 format!("read `{display}`"),
             )
             .await?;
+            let rechecked = roots.resolve(raw_path).map_err(RpcError::failed)?;
+            if rechecked.path != resolved.path || rechecked.in_root != resolved.in_root {
+                return Err(RpcError::failed(format!(
+                    "path `{display}` changed after confirmation"
+                )));
+            }
+            target = rechecked.path;
         }
-        let content = std::fs::read_to_string(&resolved.path)
+        let content = std::fs::read_to_string(&target)
             .map_err(|error| RpcError::failed(format!("could not read `{display}`: {error}")))?;
         Ok(json!({ "content": slice_lines(&content, line, limit) }))
     }
@@ -227,6 +233,7 @@ impl AcpHost {
         let resolved = roots.resolve(raw_path).map_err(RpcError::failed)?;
         let display = resolved.path.to_string_lossy().into_owned();
         let controlling = roots.is_execution_controlling(&resolved.path);
+        let mut target = resolved.path.clone();
         if !resolved.in_root || controlling {
             let reason = if !resolved.in_root {
                 "path is outside the session root set"
@@ -244,13 +251,23 @@ impl AcpHost {
                 format!("write `{display}`"),
             )
             .await?;
+            let rechecked = roots.resolve(raw_path).map_err(RpcError::failed)?;
+            if rechecked.path != resolved.path
+                || rechecked.in_root != resolved.in_root
+                || roots.is_execution_controlling(&rechecked.path) != controlling
+            {
+                return Err(RpcError::failed(format!(
+                    "path `{display}` changed after confirmation"
+                )));
+            }
+            target = rechecked.path;
         }
-        if let Some(parent) = resolved.path.parent() {
+        if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|error| {
                 RpcError::failed(format!("could not create `{}`: {error}", parent.display()))
             })?;
         }
-        std::fs::write(&resolved.path, content)
+        std::fs::write(&target, content)
             .map_err(|error| RpcError::failed(format!("could not write `{display}`: {error}")))?;
         Ok(json!({}))
     }
@@ -302,22 +319,23 @@ impl AcpHost {
         Ok(json!({ "terminalId": terminal_id }))
     }
 
-    fn terminal_id<'a>(&self, params: &'a Value) -> Result<(&'a str, String), RpcError> {
+    fn terminal_id<'a>(&self, params: &'a Value) -> Result<&'a str, RpcError> {
         let object = params
             .as_object()
             .ok_or_else(|| RpcError::invalid_params("params must be a JSON object"))?;
-        let (session_id, _roots) = self.resolve_session(params)?;
-        let terminal_id = required_string(object, "terminalId")?;
-        Ok((terminal_id, session_id))
+        // Terminal control only validates the session route; the Session cwd
+        // may have been removed by the terminal command itself.
+        let _ = self.session_context(params)?;
+        required_string(object, "terminalId")
     }
 
     async fn terminal_output(&self, params: &Value) -> Result<Value, RpcError> {
-        let (terminal_id, _session) = self.terminal_id(params)?;
+        let terminal_id = self.terminal_id(params)?;
         self.terminals.output(terminal_id).await.map_err(RpcError::failed)
     }
 
     async fn terminal_wait_for_exit(&self, params: &Value) -> Result<Value, RpcError> {
-        let (terminal_id, _session) = self.terminal_id(params)?;
+        let terminal_id = self.terminal_id(params)?;
         self.terminals
             .wait_for_exit(terminal_id)
             .await
@@ -325,27 +343,17 @@ impl AcpHost {
     }
 
     async fn terminal_kill(&self, params: &Value) -> Result<Value, RpcError> {
-        let (terminal_id, _session) = self.terminal_id(params)?;
+        let terminal_id = self.terminal_id(params)?;
         self.terminals.kill(terminal_id).await.map_err(RpcError::failed)
     }
 
     async fn terminal_release(&self, params: &Value) -> Result<Value, RpcError> {
-        let (terminal_id, _session) = self.terminal_id(params)?;
+        let terminal_id = self.terminal_id(params)?;
         self.terminals
             .release(terminal_id)
             .await
             .map_err(RpcError::failed)
     }
-}
-
-fn directories_match(left: &str, right: &str) -> bool {
-    if left == right {
-        return true;
-    }
-    let (left, right) = (Path::new(left), Path::new(right));
-    let left = std::fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
-    let right = std::fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
-    left == right
 }
 
 fn required_string<'a>(object: &'a serde_json::Map<String, Value>, key: &str) -> Result<&'a str, RpcError> {
@@ -376,7 +384,7 @@ fn optional_u64(object: &serde_json::Map<String, Value>, key: &str) -> Result<Op
     }
 }
 
-fn optional_u32(object: &serde_json::Map<String, Value>, key: &str) -> Result<Option<usize>, RpcError> {
+fn optional_usize(object: &serde_json::Map<String, Value>, key: &str) -> Result<Option<usize>, RpcError> {
     match optional_u64(object, key)? {
         None => Ok(None),
         Some(value) => usize::try_from(value)
@@ -417,15 +425,6 @@ fn parse_env(value: Option<&Value>) -> Result<Vec<(String, String)>, RpcError> {
                 let name = required_string(object, "name")?.to_string();
                 let value = required_string(object, "value")?.to_string();
                 Ok((name, value))
-            })
-            .collect(),
-        Some(Value::Object(map)) => map
-            .iter()
-            .map(|(name, value)| {
-                let value = value
-                    .as_str()
-                    .ok_or_else(|| RpcError::invalid_params("`env` values must be strings"))?;
-                Ok((name.clone(), value.to_string()))
             })
             .collect(),
         Some(_) => Err(RpcError::invalid_params(

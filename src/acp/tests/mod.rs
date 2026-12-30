@@ -17,6 +17,24 @@ use super::client::AcpClient;
 use crate::backend::{AttachOutcome, EnsureAttached, RestartOutcome, RestartPlan, ServerLifecycle};
 use agent::FakeAcpAgent;
 
+pub(super) async fn wait_until<T, F, Fut>(label: &str, mut probe: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(value) = probe().await {
+            return value;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {label}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 fn never_busy() -> impl Fn() -> bool {
     || false
 }

@@ -3,8 +3,9 @@
 //!
 //! This slice owns the process lifecycle, the `initialize` negotiation,
 //! diagnostics/restart, `session/new`, text Turn streaming, the Session
-//! surfaces (`list`/`set_title`/`delete`/`close`), and restore after an ACP
-//! process or cola restart (ADR-0147, ticket #1591). Session-keyed operations
+//! surfaces (`list`/`set_title`/`delete`/`close`), restore after an ACP
+//! process or cola restart (#1591), and the host fs/terminal callbacks
+//! (#1592). Session-keyed operations
 //! and pending requests stay bound to their process generation; the ACP
 //! `sessionId` is the durable identity used for restore and `session/list`.
 //! Control waits are timeout-bounded; a timed-out Turn gets a bounded cancel
@@ -78,10 +79,12 @@ pub(crate) struct AttachedAgent {
     pub(crate) initialize: AcpInitialize,
     pub(crate) generation: u64,
     pub(super) host: Arc<AcpHost>,
+    cleanup: tokio::task::JoinHandle<()>,
 }
 
 impl AttachedAgent {
     async fn shutdown(self) {
+        self.cleanup.abort();
         self.host.shutdown().await;
         self.process.shutdown().await;
     }
@@ -302,12 +305,21 @@ impl AcpClient {
             }
         };
         match parse_initialize(&command, response) {
-            Ok(initialize) => Ok(AttachedAgent {
-                process,
-                initialize,
-                generation,
-                host,
-            }),
+            Ok(initialize) => {
+                let cleanup_host = Arc::clone(&host);
+                let watcher = process.close_watcher();
+                let cleanup = tokio::spawn(async move {
+                    watcher.wait_closed().await;
+                    cleanup_host.shutdown().await;
+                });
+                Ok(AttachedAgent {
+                    process,
+                    initialize,
+                    generation,
+                    host,
+                    cleanup,
+                })
+            }
             Err(error) => {
                 host.shutdown().await;
                 process.shutdown().await;
@@ -713,7 +725,8 @@ pub(crate) fn initialize_params() -> Value {
 }
 
 /// Only what this build handles is advertised; see ADR-0147's `## Update
-/// (2026-12-29, ticket #1602)` for the per-ticket staging of decision 4.
+/// (2026-12-30, ticket #1592)` (following #1602's staged foundation) for the
+/// per-ticket capability declaration.
 pub(crate) fn client_capabilities() -> Value {
     json!({
         "fs": {

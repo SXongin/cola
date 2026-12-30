@@ -22,20 +22,16 @@ pub(crate) struct RootSet {
 }
 
 impl RootSet {
-    /// Build a root set from a Session's `cwd` (plus any additional roots cola
-    /// sent) and resolve every root now. A missing or unreadable root fails
-    /// closed rather than widening the scope.
-    pub(crate) fn new(cwd: &str, additional: &[String]) -> Result<Self, String> {
+    /// Build a root set from a Session's `cwd` and resolve it now. A missing
+    /// or unreadable root fails closed rather than widening the scope. Child
+    /// session roots (`additionalDirectories`) are deferred to subagent work.
+    pub(crate) fn new(cwd: &str) -> Result<Self, String> {
         let base = absolute_path(Path::new(cwd))?;
-        let mut roots = vec![canonical_root(&base)?];
-        for extra in additional {
-            let extra_path = absolute_path(Path::new(extra))?;
-            let canonical = canonical_root(&extra_path)?;
-            if !roots.contains(&canonical) {
-                roots.push(canonical);
-            }
-        }
-        Ok(Self { base, roots })
+        let root = canonical_root(&base)?;
+        Ok(Self {
+            base,
+            roots: vec![root],
+        })
     }
 
     /// Resolve `raw` against the Session `cwd` (relative paths only) and

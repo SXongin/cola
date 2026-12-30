@@ -86,6 +86,7 @@ struct ProcessShared {
     pending: Mutex<HashMap<u64, Pending>>,
     close_detail: Mutex<String>,
     closed: AtomicBool,
+    closed_notify: tokio::sync::Notify,
     next_id: AtomicU64,
     outgoing: mpsc::Sender<Value>,
     notifications: NotificationHandler,
@@ -110,6 +111,7 @@ impl ProcessShared {
                 detail: detail.to_string(),
             }));
         }
+        self.closed_notify.notify_waiters();
     }
 
     fn current_close_detail(&self) -> String {
@@ -254,6 +256,7 @@ impl AcpProcess {
             pending: Mutex::new(HashMap::new()),
             close_detail: Mutex::new(String::new()),
             closed: AtomicBool::new(false),
+            closed_notify: tokio::sync::Notify::new(),
             next_id: AtomicU64::new(1),
             outgoing,
             notifications,
@@ -370,6 +373,12 @@ impl AcpProcess {
 
     pub(crate) fn pending_count(&self) -> usize {
         self.shared.pending_count()
+    }
+
+    pub(crate) fn close_watcher(&self) -> ProcessCloseWatcher {
+        ProcessCloseWatcher {
+            shared: Arc::downgrade(&self.shared),
+        }
     }
 
     /// Send one JSON-RPC notification (no response expected), bounded by
@@ -501,6 +510,30 @@ impl AcpProcess {
         }
     }
 }
+/// A weak watcher for one process generation's close signal. It never keeps
+/// the process alive, so the client can spawn cleanup on natural death.
+#[derive(Clone)]
+pub(crate) struct ProcessCloseWatcher {
+    shared: Weak<ProcessShared>,
+}
+
+impl ProcessCloseWatcher {
+    pub(crate) async fn wait_closed(&self) {
+        loop {
+            let Some(shared) = self.shared.upgrade() else {
+                return;
+            };
+            let notified = shared.closed_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if shared.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// One pending JSON-RPC request whose frame has been queued.
 pub(crate) struct AcpRequest {
     shared: Arc<ProcessShared>,
@@ -752,7 +785,7 @@ fn has_live_descendants(root_pid: u32) -> bool {
 /// has exited, `taskkill /T /PID` cannot reach its surviving descendants, so
 /// fall back to the ancestor-PID PowerShell walk.
 #[cfg(windows)]
-fn kill_process_tree(pid: u32, root_exited: bool) {
+pub(crate) fn kill_process_tree(pid: u32, root_exited: bool) {
     use std::os::windows::process::CommandExt;
 
     if !root_exited {
