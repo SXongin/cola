@@ -206,6 +206,7 @@ pub(crate) const STATE_FIXTURE_FILES: &[&str] = &[
 const STATE_FILES: &[&str] = &[
     "interactive_surfaces.json",
     "authored_turns.json",
+    "acp_sessions.json",
     "access.json",
     "pinned_chats.json",
     "platform_context.json",

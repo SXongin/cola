@@ -14,6 +14,7 @@ use crate::bridge::test_support::{
     RecordingPlatform, card_header, card_text, final_card, incoming, seed_session, send_command, test_config,
 };
 use crate::bridge::tests::drain::{wait_for_card_header, wait_for_card_text};
+use crate::config::ThreadKey;
 use crate::feishu::card::CardState;
 use crate::state::StateLayout;
 
@@ -40,11 +41,23 @@ async fn acp_bridge_app_in_project(
     timeouts: AcpTimeouts,
     project_name: &str,
 ) -> AcpBridgeFixture {
+    acp_bridge_app_with_builder(timeouts, project_name, |_| args.to_vec()).await
+}
+
+async fn acp_bridge_app_with_builder<F>(
+    timeouts: AcpTimeouts,
+    project_name: &str,
+    build_args: F,
+) -> AcpBridgeFixture
+where
+    F: FnOnce(&FakeAcpAgent) -> Vec<String>,
+{
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join(project_name);
     std::fs::create_dir_all(&project).expect("project dir");
     let project = project.to_string_lossy().into_owned();
-    let client = Arc::new(AcpClient::new(config_with_args(&fake, args)).with_timeouts(timeouts));
+    let args = build_args(&fake);
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)).with_timeouts(timeouts));
     let session = client
         .create_session(&CreateSessionInput {
             id: None,
@@ -409,4 +422,233 @@ async fn slash_stop_renders_stopped_card_promptly_when_agent_ignores_cancel() {
         Some(CardState::Stopped)
     );
     fixture.fake.wait_for_requests("session/cancel", 1).await;
+}
+
+fn arg(value: &str) -> String {
+    value.to_string()
+}
+
+fn request_count(fake: &FakeAcpAgent, method: &str) -> usize {
+    fake.requests()
+        .into_iter()
+        .filter(|(seen, _)| seen == method)
+        .count()
+}
+
+#[tokio::test]
+async fn switch_card_search_and_adopt_a_listed_acp_session() {
+    let fixture = acp_bridge_app_with_builder(AcpTimeouts::default(), "project", |fake| {
+        let project = fake.dir().join("project").to_string_lossy().into_owned();
+        let listed = json!({
+            "sessionId": "acp-listed",
+            "cwd": project,
+            "title": "列表会话",
+            "updatedAt": "2025-10-29T14:22:15Z"
+        })
+        .to_string();
+        vec![
+            arg("--session-capability"),
+            arg("list"),
+            arg("--session-capability"),
+            arg("resume"),
+            arg("--listed-session"),
+            listed,
+        ]
+    })
+    .await;
+
+    send_command(&fixture.app, "/switch", "msg_switch_card").await;
+    let cards = fixture.platform.replied_cards().await;
+    let body = card_text(cards.last().expect("the /switch card replies"));
+    assert!(body.contains("列表会话"), "{body}");
+
+    send_command(&fixture.app, "/switch 列表会话", "msg_switch_adopt").await;
+    let replies = fixture.platform.texts().await;
+    assert!(
+        replies
+            .iter()
+            .any(|text| text.contains("已接管") && text.contains("列表会话")),
+        "{replies:?}"
+    );
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "继续对话".into(),
+            None,
+        ))
+        .await;
+    assert_eq!(card_header(&final_card(&fixture.platform).await), "✅ 完成");
+    assert_eq!(request_count(&fixture.fake, "session/resume"), 1);
+    let prompt = fixture
+        .fake
+        .requests()
+        .into_iter()
+        .find(|(method, _)| method == "session/prompt")
+        .map(|(_, request)| request)
+        .expect("prompt wire call");
+    assert_eq!(prompt["params"]["sessionId"], json!("acp-listed"));
+}
+
+#[tokio::test]
+async fn switch_adopts_a_listed_session_without_resume_or_load_capability() {
+    let fixture = acp_bridge_app_with_builder(AcpTimeouts::default(), "project", |fake| {
+        let project = fake.dir().join("project").to_string_lossy().into_owned();
+        let listed = json!({
+            "sessionId": "acp-live-listed",
+            "cwd": project,
+            "title": "在线会话",
+            "updatedAt": "2025-10-29T14:22:15Z"
+        })
+        .to_string();
+        vec![
+            arg("--session-capability"),
+            arg("list"),
+            arg("--listed-session"),
+            listed,
+        ]
+    })
+    .await;
+
+    send_command(&fixture.app, "/switch 在线会话", "msg_switch_adopt").await;
+    let replies = fixture.platform.texts().await;
+    assert!(replies.iter().any(|text| text.contains("已接管")), "{replies:?}");
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "继续对话".into(),
+            None,
+        ))
+        .await;
+    assert_eq!(card_header(&final_card(&fixture.platform).await), "✅ 完成");
+    assert_eq!(request_count(&fixture.fake, "session/resume"), 0);
+    assert_eq!(request_count(&fixture.fake, "session/load"), 0);
+    let prompt = fixture
+        .fake
+        .requests()
+        .into_iter()
+        .find(|(method, _)| method == "session/prompt")
+        .map(|(_, request)| request)
+        .expect("prompt wire call");
+    assert_eq!(prompt["params"]["sessionId"], json!("acp-live-listed"));
+}
+
+#[tokio::test]
+async fn slash_name_renames_an_acp_session_when_title_is_advertised() {
+    let args = vec![arg("--session-capability"), arg("title")];
+    let fixture = acp_bridge_app(&args).await;
+    send_command(&fixture.app, "/name 新标题", "msg_name").await;
+    let request = fixture
+        .fake
+        .requests()
+        .into_iter()
+        .find(|(method, _)| method == "session/set_title")
+        .map(|(_, request)| request)
+        .expect("set_title wire call");
+    assert_eq!(request["params"]["sessionId"], json!(fixture.session_id));
+    assert_eq!(request["params"]["title"], json!("新标题"));
+    let info = fixture
+        .client
+        .session_info(&fixture.session_id, None)
+        .await
+        .expect("session info");
+    assert_eq!(info.title.as_deref(), Some("新标题"));
+    let replies = fixture.platform.texts().await;
+    assert!(replies.iter().any(|text| text.contains("新标题")), "{replies:?}");
+}
+
+#[tokio::test]
+async fn slash_name_without_title_capability_reports_unsupported_without_wire() {
+    let fixture = acp_bridge_app(&[]).await;
+    send_command(&fixture.app, "/name 新标题", "msg_name").await;
+    let replies = fixture.platform.texts().await.join("\n");
+    assert!(replies.contains("session/set_title"), "{replies}");
+    assert_eq!(request_count(&fixture.fake, "session/set_title"), 0);
+}
+
+#[tokio::test]
+async fn switch_forget_unmaps_without_close_or_delete_and_session_stays_adoptable() {
+    let args = vec![
+        arg("--session-capability"),
+        arg("list"),
+        arg("--session-capability"),
+        arg("close"),
+        arg("--session-capability"),
+        arg("delete"),
+    ];
+    let fixture = acp_bridge_app(&args).await;
+    send_command(&fixture.app, "/switch forget", "msg_forget").await;
+    let replies = fixture.platform.texts().await;
+    assert!(replies.iter().any(|text| text.contains("已解除")), "{replies:?}");
+    assert_eq!(request_count(&fixture.fake, "session/close"), 0);
+    assert_eq!(request_count(&fixture.fake, "session/delete"), 0);
+    let key = ThreadKey::new("chat_1".into(), "chat_1".into());
+    assert!(fixture.app.sessions.lock().await.get_active(&key).is_none());
+
+    send_command(
+        &fixture.app,
+        &format!("/switch {} --force", fixture.session_id),
+        "msg_readopt",
+    )
+    .await;
+    let replies = fixture.platform.texts().await;
+    assert!(replies.iter().any(|text| text.contains("已接管")), "{replies:?}");
+    assert_eq!(request_count(&fixture.fake, "session/close"), 0);
+    assert_eq!(request_count(&fixture.fake, "session/delete"), 0);
+}
+
+#[tokio::test]
+async fn process_restart_resumes_mapped_session_without_list_and_continues_on_card() {
+    let args = vec![arg("--session-capability"), arg("resume")];
+    let fixture = acp_bridge_app(&args).await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "第一轮".into(),
+            None,
+        ))
+        .await;
+    assert_eq!(card_header(&final_card(&fixture.platform).await), "✅ 完成");
+    assert_eq!(
+        fixture.client.restart_server().await.expect("restart"),
+        RestartOutcome::Restarted
+    );
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_2".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "第二轮".into(),
+            None,
+        ))
+        .await;
+    assert_eq!(card_header(&final_card(&fixture.platform).await), "✅ 完成");
+    let requests = fixture.fake.requests();
+    let resume = requests
+        .iter()
+        .find(|(method, _)| method == "session/resume")
+        .map(|(_, request)| request)
+        .expect("resume wire call");
+    assert_eq!(resume["params"]["sessionId"], json!(fixture.session_id));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|(method, _)| method == "session/prompt")
+            .count(),
+        2
+    );
+    assert_eq!(request_count(&fixture.fake, "session/list"), 0);
 }

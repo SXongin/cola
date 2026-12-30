@@ -4,6 +4,7 @@
 
 pub(crate) mod client;
 mod error;
+mod listed;
 mod session;
 mod transport;
 
@@ -20,7 +21,8 @@ pub(crate) async fn boot_client(
         }
     };
     let authored = crate::codex::Authorship::open(layout.authored_turns(), &active.id)?;
-    let client = AcpClient::with_authorship(settings, authored).with_timeouts(AcpTimeouts::default());
+    let client = AcpClient::with_sessions_file(settings, authored, layout.acp_sessions(), &active.id)?
+        .with_timeouts(AcpTimeouts::default());
     let never_busy = || false;
     let outcome = crate::backend::ServerLifecycle::ensure_attached(
         &client,

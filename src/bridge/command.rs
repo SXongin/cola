@@ -2104,20 +2104,7 @@ pub(crate) async fn handle_command(
             // Pending Session (ADR-0041) there is nothing to PATCH yet: the
             // name becomes the creation title the first message applies.
             if let Some(id) = handles.flow.sessions.get_session_id(&thread_key).await {
-                handles.flow.backend.update_session_title(&id, &name).await?;
-                handles.flow.sessions.invalidate_cache().await;
-                crate::bridge::topic::sync_topic_cover_title(
-                    &handles.flow.cards,
-                    &handles.flow.sessions,
-                    &handles.flow.backend,
-                    &id,
-                )
-                .await;
-                handles
-                    .flow
-                    .platform
-                    .reply_text(message_id, &format!("Renamed to \"{}\".", name))
-                    .await?;
+                crate::bridge::topic::rename_active_session(handles, &id, &name, message_id).await?;
             } else if handles
                 .flow
                 .sessions

@@ -2,15 +2,15 @@
 //! shared by the client's Sessions (ADR-0147).
 //!
 //! This slice owns the process lifecycle, the `initialize` negotiation,
-//! diagnostics/restart, `session/new` and text Turn streaming. Session
-//! surfaces and restore after an ACP process or cola restart are staged for
-//! #1591 (ADR-0147 Update 2026-12-29, ticket #1590); this slice fails a lost
-//! session visibly instead of pretending it survived. Session-keyed
-//! operations and pending requests stay bound to their process generation.
+//! diagnostics/restart, `session/new`, text Turn streaming, the Session
+//! surfaces (`list`/`set_title`/`delete`/`close`), and restore after an ACP
+//! process or cola restart (ADR-0147, ticket #1591). Session-keyed operations
+//! and pending requests stay bound to their process generation; the ACP
+//! `sessionId` is the durable identity used for restore and `session/list`.
 //! Control waits are timeout-bounded; a timed-out Turn gets a bounded cancel
 //! grace, after which its session is abandoned without disturbing shared turns.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use crate::backend::lifecycle::{
 use crate::backend::types::{
     AgentCapabilities, AgentInfo, CreateSessionInput, FormAnswer, ModelInfo, ModelSurface, ModelSurfaceQuery,
     PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session, SessionCapabilities,
-    SessionInfo, SessionList, SessionListQuery, SessionStatus, SessionTime, ThreadSettings,
+    SessionInfo, SessionList, SessionListInfo, SessionListQuery, SessionStatus, SessionTime, ThreadSettings,
     ThreadSettingsPatch,
 };
 use crate::backend::{
@@ -39,7 +39,10 @@ use crate::config::AcpConfig;
 use crate::error::{BridgeError, Result as BridgeResult};
 
 use super::error::{ACP_PROTOCOL_VERSION, AcpError, Result};
-use super::session::{AcpSessionStore, CancelState, PromptTimeoutOutcome, abandoned_session_error};
+use super::listed::{SESSION_LIST_PAGE_CAP, WireListedSession, WireListedSessions};
+use super::session::{
+    AcpSessionStore, CancelState, ListedAcpSession, PromptTimeoutOutcome, abandoned_session_error,
+};
 use super::transport::{AcpProcess, AcpRequest, DEFAULT_REQUEST_TIMEOUT, NotificationHandler, WaitStep};
 
 /// How long `initialize` may take before the spawned agent is called wedged.
@@ -99,6 +102,26 @@ pub(crate) struct AcpInitialize {
     pub auth_methods: Vec<Value>,
 }
 
+/// The optional Session methods the agent advertised in `initialize`.
+#[derive(Debug, Clone, Copy, Default)]
+struct AcpSessionSurfaces {
+    list: bool,
+    resume: bool,
+    close: bool,
+    delete: bool,
+    title: bool,
+    load_session: bool,
+}
+
+fn session_capability_advertised(capabilities: &Value, key: &str) -> bool {
+    matches!(
+        capabilities
+            .get("sessionCapabilities")
+            .and_then(|caps| caps.get(key)),
+        Some(Value::Bool(true)) | Some(Value::Object(_))
+    )
+}
+
 impl AcpInitialize {
     fn agent_label(&self) -> String {
         match &self.agent_info {
@@ -106,12 +129,27 @@ impl AcpInitialize {
             None => "unknown agent".to_string(),
         }
     }
+
+    fn session_surfaces(&self) -> AcpSessionSurfaces {
+        AcpSessionSurfaces {
+            list: session_capability_advertised(&self.agent_capabilities, "list"),
+            resume: session_capability_advertised(&self.agent_capabilities, "resume"),
+            close: session_capability_advertised(&self.agent_capabilities, "close"),
+            delete: session_capability_advertised(&self.agent_capabilities, "delete"),
+            title: session_capability_advertised(&self.agent_capabilities, "title"),
+            load_session: self
+                .agent_capabilities
+                .get("loadSession")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }
+    }
 }
 
 /// The active `kind = "acp"` Agent Client.
 pub(crate) struct AcpClient {
     settings: AcpConfig,
-    pub(super) attached: tokio::sync::Mutex<Option<AttachedAgent>>,
+    pub(super) attached: Arc<tokio::sync::Mutex<Option<AttachedAgent>>>,
     sessions: Arc<AcpSessionStore>,
     session_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     authored: Arc<crate::codex::Authorship>,
@@ -129,11 +167,29 @@ impl AcpClient {
     }
 
     pub(crate) fn with_authorship(settings: AcpConfig, authored: Arc<crate::codex::Authorship>) -> Self {
+        Self::with_store(settings, authored, Arc::new(AcpSessionStore::new()))
+    }
+
+    pub(crate) fn with_sessions_file(
+        settings: AcpConfig,
+        authored: Arc<crate::codex::Authorship>,
+        path: PathBuf,
+        client_id: &str,
+    ) -> anyhow::Result<Self> {
+        let store = Arc::new(AcpSessionStore::open(path, client_id)?);
+        Ok(Self::with_store(settings, authored, store))
+    }
+
+    fn with_store(
+        settings: AcpConfig,
+        authored: Arc<crate::codex::Authorship>,
+        sessions: Arc<AcpSessionStore>,
+    ) -> Self {
         let (detaching, detaching_keepalive) = tokio::sync::watch::channel(false);
         Self {
             settings,
-            attached: tokio::sync::Mutex::new(None),
-            sessions: Arc::new(AcpSessionStore::new()),
+            attached: Arc::new(tokio::sync::Mutex::new(None)),
+            sessions,
             session_locks: std::sync::Mutex::new(HashMap::new()),
             authored,
             timeouts: AcpTimeouts::default(),
@@ -295,28 +351,172 @@ impl AcpClient {
         }
     }
 
-    /// Verify a known Session still belongs to the attached, alive ACP agent
-    /// process before a read returns cached transcript/status. A lost
-    /// generation or dead process fails visibly; unknown sessions stay
-    /// `SessionNotFound` (see the module header's staged-restore note).
-    async fn check_live_session(&self, session_id: &str) -> BridgeResult<()> {
-        let Some(generation) = self.sessions.generation(session_id) else {
-            return Err(BridgeError::SessionNotFound(session_id.to_string()));
-        };
+    fn ensure_session_known(&self, session_id: &str) -> BridgeResult<()> {
         if self.sessions.is_abandoned(session_id) {
             return Err(abandoned_session_error(session_id));
         }
-        let slot = self.attached.lock().await;
-        let Some(attached) = slot.as_ref() else {
-            return Err(lost_session_error(session_id, "is not running"));
-        };
-        if attached.generation != generation {
-            return Err(lost_session_error(session_id, "process restarted"));
+        if let Some(detail) = self.sessions.lost_detail(session_id) {
+            return Err(BridgeError::SessionLost {
+                session_id: session_id.to_string(),
+                detail,
+            });
         }
-        if !attached.process.is_alive().await {
-            return Err(lost_session_error(session_id, "process exited"));
+        if !self.sessions.contains(session_id) {
+            return Err(BridgeError::SessionNotFound(session_id.to_string()));
         }
         Ok(())
+    }
+
+    /// Ensure a known Session is attached to the live agent process. Across a
+    /// process respawn or cola restart it resumes with `session/resume` when
+    /// advertised, else replays via `session/load`; an agent advertising
+    /// neither yields the typed lost-session failure carrying the `/new`
+    /// remedy. The stored ACP `sessionId` is the durable identity contract.
+    async fn ensure_session_live(&self, session_id: &str) -> BridgeResult<(Arc<AcpProcess>, u64)> {
+        self.ensure_session_known(session_id)?;
+        let session_generation = self.sessions.generation(session_id).unwrap_or(0);
+        let known = {
+            let slot = self.attached.lock().await;
+            match slot.as_ref() {
+                Some(attached) => {
+                    let alive = attached.process.is_alive().await;
+                    if session_generation != 0 && attached.generation == session_generation && alive {
+                        return Ok((Arc::clone(&attached.process), attached.generation));
+                    }
+                    let surfaces = attached.initialize.session_surfaces();
+                    if alive
+                        && !surfaces.resume
+                        && !surfaces.load_session
+                        && !self.sessions.is_restored(session_id)
+                        && self.sessions.route_matches(session_id, attached.generation)
+                    {
+                        let generation = attached.generation;
+                        self.sessions.bind_resumed(session_id, generation);
+                        return Ok((Arc::clone(&attached.process), generation));
+                    }
+                    Some((surfaces, alive, attached.generation))
+                }
+                None => None,
+            }
+        };
+        if let Some((surfaces, alive, attached_generation)) = known
+            && !surfaces.resume
+            && !surfaces.load_session
+        {
+            let cause = if !alive {
+                "process exited"
+            } else if session_generation == 0 {
+                "is not active on the process"
+            } else if attached_generation != session_generation {
+                "process restarted"
+            } else {
+                "is not running"
+            };
+            return Err(lost_no_restore_error(session_id, cause));
+        }
+        let (process, generation, initialize) = self.attached_with_initialize().await?;
+        let surfaces = initialize.session_surfaces();
+        if !surfaces.resume && !surfaces.load_session {
+            return Err(lost_no_restore_error(session_id, "is not running"));
+        }
+        let Some((wire_id, cwd)) = self.sessions.identity(session_id) else {
+            return Err(BridgeError::SessionNotFound(session_id.to_string()));
+        };
+        let restore_params = json!({ "sessionId": wire_id, "cwd": cwd, "mcpServers": [] });
+        if surfaces.resume {
+            process
+                .request_with_timeout("session/resume", restore_params, self.timeouts.request)
+                .await
+                .map_err(|error| lost_restore_error(session_id, format!("session/resume failed: {error}")))?;
+            self.sessions.bind_resumed(session_id, generation);
+        } else {
+            self.sessions.begin_load(session_id, generation);
+            if let Err(error) = process
+                .request_with_timeout("session/load", restore_params, self.timeouts.request)
+                .await
+            {
+                self.sessions.fail_load(session_id, generation);
+                return Err(lost_restore_error(
+                    session_id,
+                    format!("session/load failed: {error}"),
+                ));
+            }
+        }
+        Ok((process, generation))
+    }
+
+    async fn fetch_wire_listed_rows(
+        &self,
+        process: &AcpProcess,
+    ) -> BridgeResult<(Vec<WireListedSession>, bool)> {
+        let mut wire_rows = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = HashSet::new();
+        let mut pages = 0usize;
+        let mut truncated = false;
+        loop {
+            let params = match cursor.as_deref() {
+                Some(cursor) => json!({ "cursor": cursor }),
+                None => json!({}),
+            };
+            let result = process
+                .request_with_timeout("session/list", params, self.timeouts.request)
+                .await
+                .map_err(Self::client_error)?;
+            let page: WireListedSessions = serde_json::from_value(result)
+                .map_err(|error| unsupported(&format!("ACP session/list result is malformed: {error}")))?;
+            for raw in page.sessions {
+                if raw.session_id.is_empty() {
+                    return Err(unsupported("ACP session/list row carries an empty sessionId"));
+                }
+                wire_rows.push(raw);
+            }
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => {
+                    if !seen_cursors.insert(next.clone()) {
+                        return Err(unsupported("ACP session/list repeated a pagination cursor"));
+                    }
+                    pages += 1;
+                    if pages >= SESSION_LIST_PAGE_CAP {
+                        truncated = true;
+                        break;
+                    }
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
+        }
+        Ok((wire_rows, truncated))
+    }
+
+    async fn compensate_orphan_session(
+        &self,
+        process: &Arc<AcpProcess>,
+        initialize: &AcpInitialize,
+        wire_session_id: &str,
+    ) -> Option<String> {
+        if !initialize.session_surfaces().delete {
+            return Some(format!(
+                "orphan ACP session `{wire_session_id}` remains because the agent does not advertise \
+                 sessionCapabilities.delete"
+            ));
+        }
+        match process
+            .request_with_timeout(
+                "session/delete",
+                json!({ "sessionId": wire_session_id }),
+                self.timeouts.request,
+            )
+            .await
+        {
+            Ok(_) => None,
+            Err(AcpError::Rpc {
+                code: Some(-32002), ..
+            }) => None,
+            Err(error) => Some(format!(
+                "orphan ACP session `{wire_session_id}` could not be deleted: {error}"
+            )),
+        }
     }
 
     pub(crate) fn cancel_snapshot(&self, session_id: &str) -> Option<CancelState> {
@@ -401,6 +601,76 @@ impl AcpClient {
         }
         Ok((Arc::clone(&attached.process), attached.generation))
     }
+
+    async fn attached_with_initialize(&self) -> BridgeResult<(Arc<AcpProcess>, u64, AcpInitialize)> {
+        let (process, generation) = self.attached_for_operation().await?;
+        let slot = self.attached.lock().await;
+        let initialize = slot
+            .as_ref()
+            .filter(|attached| attached.generation == generation)
+            .map(|attached| attached.initialize.clone())
+            .ok_or_else(|| unsupported("ACP agent is not attached"))?;
+        Ok((process, generation, initialize))
+    }
+}
+
+async fn close_idle_session_owned(
+    attached: Arc<tokio::sync::Mutex<Option<AttachedAgent>>>,
+    sessions: Arc<AcpSessionStore>,
+    session_lock: Arc<tokio::sync::Mutex<()>>,
+    session_id: String,
+    timeouts: AcpTimeouts,
+) -> BridgeResult<bool> {
+    let _operation = session_lock.lock().await;
+    let (process, generation, wire_session_id) = {
+        let slot = attached.lock().await;
+        let Some(attached) = slot.as_ref() else {
+            return Ok(false);
+        };
+        if !attached.initialize.session_surfaces().close {
+            return Ok(false);
+        }
+        if !attached.process.is_alive().await {
+            return Ok(false);
+        }
+        let Some(wire_session_id) = sessions.closeable_wire(&session_id, attached.generation) else {
+            return Ok(false);
+        };
+        (
+            Arc::clone(&attached.process),
+            attached.generation,
+            wire_session_id,
+        )
+    };
+    match request_classified(
+        &process,
+        "session/close",
+        json!({ "sessionId": wire_session_id }),
+        timeouts.request,
+    )
+    .await
+    {
+        Ok(_) => {}
+        Err(RpcFailure::NotSent(error)) => return Err(AcpClient::client_error(error)),
+        Err(RpcFailure::Ambiguous(AcpError::Rpc {
+            code: Some(-32002), ..
+        })) => {}
+        Err(RpcFailure::Ambiguous(error)) => {
+            let detail = format!("session/close outcome is unknown: {error}");
+            let persisted = sessions.mark_lost(&session_id, &detail);
+            let bridge = AcpClient::client_error(error);
+            let note = match persisted {
+                Ok(()) => "the session was marked lost because the close outcome is unknown".to_string(),
+                Err(persist) => format!(
+                    "the session was marked lost in memory because the close outcome is unknown, \
+                     but persisting the lost marker failed: {persist}"
+                ),
+            };
+            return Err(with_note(bridge, &note));
+        }
+    }
+    sessions.mark_detached(&session_id, generation);
+    Ok(true)
 }
 
 /// The `initialize` request cola sends: v1, its client identity, and only the
@@ -965,6 +1235,60 @@ fn lost_session_error(session_id: &str, cause: &str) -> BridgeError {
     }
 }
 
+fn with_note(error: BridgeError, note: &str) -> BridgeError {
+    match error {
+        BridgeError::Client { client, detail } => BridgeError::Client {
+            client,
+            detail: format!("{detail}; {note}"),
+        },
+        other => other,
+    }
+}
+
+enum RpcFailure {
+    /// The request was refused before it entered the outgoing queue.
+    NotSent(AcpError),
+    /// The request may have reached the agent before the error or timeout.
+    Ambiguous(AcpError),
+}
+
+async fn request_classified(
+    process: &AcpProcess,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> std::result::Result<Value, RpcFailure> {
+    let started = tokio::time::Instant::now();
+    let mut request = match process.start_request(method, params, timeout).await {
+        Ok(request) => request,
+        Err(error) => return Err(RpcFailure::NotSent(error)),
+    };
+    let remaining = timeout.saturating_sub(started.elapsed());
+    match request.wait_step(remaining).await {
+        WaitStep::Finished(Ok(value)) => Ok(value),
+        WaitStep::Finished(Err(error)) => Err(RpcFailure::Ambiguous(error)),
+        WaitStep::TimedOut => {
+            let error = request.timeout_error(timeout);
+            drop(request);
+            Err(RpcFailure::Ambiguous(error))
+        }
+    }
+}
+
+fn lost_no_restore_error(session_id: &str, cause: &str) -> BridgeError {
+    BridgeError::SessionLost {
+        session_id: session_id.to_string(),
+        detail: format!("the ACP agent {cause} and advertises neither session/resume nor session/load"),
+    }
+}
+
+fn lost_restore_error(session_id: &str, detail: String) -> BridgeError {
+    BridgeError::SessionLost {
+        session_id: session_id.to_string(),
+        detail: format!("the ACP agent could not restore it ({detail})"),
+    }
+}
+
 #[async_trait]
 impl Backend for AcpClient {
     fn capabilities(&self) -> AgentCapabilities {
@@ -1011,7 +1335,7 @@ impl Backend for AcpClient {
             .map(|location| location.directory.as_str())
             .filter(|directory| !directory.is_empty());
         let cwd = absolute_directory(directory)?;
-        let (process, generation) = self.attached_for_operation().await?;
+        let (process, generation, initialize) = self.attached_with_initialize().await?;
         let result = process
             .request_with_timeout(
                 "session/new",
@@ -1022,9 +1346,21 @@ impl Backend for AcpClient {
             .map_err(Self::client_error)?;
         let wire_session_id = parse_session_id(&result)?;
         let now = jiff::Timestamp::now().as_millisecond();
-        let session_id = self
+        let session_id = match self
             .sessions
-            .insert(wire_session_id, cwd.clone(), generation, now);
+            .insert(wire_session_id.clone(), cwd.clone(), generation, now)
+        {
+            Ok(session_id) => session_id,
+            Err(error) => {
+                let note = self
+                    .compensate_orphan_session(&process, &initialize, &wire_session_id)
+                    .await;
+                return Err(match note {
+                    Some(note) => with_note(error, &note),
+                    None => error,
+                });
+            }
+        };
         Ok(Session {
             id: session_id,
             project_id: None,
@@ -1040,20 +1376,144 @@ impl Backend for AcpClient {
         })
     }
 
-    async fn list_sessions(&self, _query: SessionListQuery) -> BridgeResult<SessionList> {
-        Err(unsupported("ACP session listing is not available yet"))
+    async fn list_sessions(&self, query: SessionListQuery) -> BridgeResult<SessionList> {
+        let (process, generation, initialize) = self.attached_with_initialize().await?;
+        if !initialize.session_surfaces().list {
+            return Ok(SessionList::new(Vec::new(), false));
+        }
+        let (wire_rows, truncated) = self.fetch_wire_listed_rows(&process).await?;
+        let mut rows = Vec::with_capacity(wire_rows.len());
+        for raw in wire_rows {
+            let WireListedSession {
+                session_id,
+                cwd,
+                title,
+                updated_at,
+            } = raw;
+            let updated_ms = updated_at
+                .as_deref()
+                .and_then(|raw| raw.parse::<jiff::Timestamp>().ok())
+                .map(|timestamp| timestamp.as_millisecond());
+            let neutral = self.sessions.upsert_listed(
+                ListedAcpSession {
+                    wire_id: session_id,
+                    cwd,
+                    title,
+                    updated_ms,
+                },
+                generation,
+            )?;
+            let normalized = self
+                .sessions
+                .session_info(&neutral)
+                .ok_or_else(|| BridgeError::SessionNotFound(neutral.clone()))?;
+            let time = normalized.time.map(|time| SessionTime {
+                created: time.updated,
+                updated: time.updated,
+                archived: None,
+            });
+            rows.push(SessionListInfo {
+                id: neutral,
+                title: normalized.title.unwrap_or_default(),
+                directory: normalized.directory,
+                parent_id: None,
+                agent: None,
+                model: None,
+                time,
+            });
+        }
+        Ok(query.apply_locally(SessionList::new(rows, truncated)))
     }
 
     async fn readiness_probe(&self) -> BridgeResult<()> {
         Ok(())
     }
 
-    async fn update_session_title(&self, _session_id: &str, _title: &str) -> BridgeResult<()> {
-        Err(unsupported("ACP session titles are not available yet"))
+    async fn update_session_title(&self, session_id: &str, title: &str) -> BridgeResult<()> {
+        let session_lock = self.session_lock(session_id);
+        let _operation = session_lock.lock().await;
+        let _ = self.sessions.require_identity(session_id)?;
+        let (process, _generation, initialize) = self.attached_with_initialize().await?;
+        if !initialize.session_surfaces().title {
+            return Err(unsupported(
+                "ACP agent does not advertise sessionCapabilities.title; session/set_title is unsupported",
+            ));
+        }
+        let (wire_session_id, _cwd) = self.sessions.require_identity(session_id)?;
+        let result = match request_classified(
+            &process,
+            "session/set_title",
+            json!({ "sessionId": wire_session_id, "title": title }),
+            self.timeouts.request,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(RpcFailure::NotSent(error)) => return Err(Self::client_error(error)),
+            Err(RpcFailure::Ambiguous(error)) => return Err(Self::client_error(error)),
+        };
+        let stored = result.get("title").and_then(Value::as_str).unwrap_or(title);
+        let now = jiff::Timestamp::now().as_millisecond();
+        self.sessions.set_title(session_id, stored, now)?;
+        Ok(())
     }
 
-    async fn delete_session(&self, _session_id: &str) -> BridgeResult<()> {
-        Err(unsupported("ACP session deletion is not available yet"))
+    async fn delete_session(&self, session_id: &str) -> BridgeResult<()> {
+        let session_lock = self.session_lock(session_id);
+        let _operation = session_lock.lock().await;
+        let (wire_session_id, _cwd) = self.sessions.require_identity(session_id)?;
+        let (process, _generation, initialize) = self.attached_with_initialize().await?;
+        if !initialize.session_surfaces().delete {
+            return Err(unsupported(
+                "ACP agent does not advertise sessionCapabilities.delete; session/delete is unsupported",
+            ));
+        }
+        let removed = self.sessions.prepare_remove(session_id)?;
+        match request_classified(
+            &process,
+            "session/delete",
+            json!({ "sessionId": wire_session_id }),
+            self.timeouts.request,
+        )
+        .await
+        {
+            Ok(_) => Ok(()),
+            Err(RpcFailure::NotSent(error)) => {
+                let error = Self::client_error(error);
+                match self.sessions.restore_removed(removed) {
+                    Ok(()) => Err(error),
+                    Err(restore) => Err(with_note(
+                        error,
+                        &format!("local session record rollback failed: {restore}"),
+                    )),
+                }
+            }
+            Err(RpcFailure::Ambiguous(error)) => {
+                let bridge = Self::client_error(error);
+                Err(with_note(
+                    bridge,
+                    "the local session record stays removed because the delete outcome is unknown",
+                ))
+            }
+        }
+    }
+
+    async fn release_session(&self, _session_id: &str) -> BridgeResult<()> {
+        Ok(())
+    }
+
+    async fn release_idle_session(&self, session_id: &str) -> BridgeResult<bool> {
+        let task = tokio::spawn(close_idle_session_owned(
+            Arc::clone(&self.attached),
+            Arc::clone(&self.sessions),
+            self.session_lock(session_id),
+            session_id.to_string(),
+            self.timeouts,
+        ));
+        task.await.map_err(|error| BridgeError::Client {
+            client: "acp",
+            detail: format!("session/close task failed: {error}"),
+        })?
     }
 
     #[allow(clippy::too_many_arguments)] // session/text/files/skills/model/variant/agent/message-id (#1602)
@@ -1074,12 +1534,9 @@ impl Backend for AcpClient {
         if !skills.is_empty() {
             return Err(unsupported("ACP prompt skills are not available yet"));
         }
-        if !self.sessions.contains(session_id) {
-            return Err(BridgeError::SessionNotFound(session_id.to_string()));
-        }
         let session_lock = self.session_lock(session_id);
         let _operation = session_lock.lock().await;
-        let (process, generation) = self.attached_for_operation().await?;
+        let (process, generation) = self.ensure_session_live(session_id).await?;
         let chosen_id = message_id
             .map(str::to_string)
             .unwrap_or_else(crate::backend::parsing::cola_message_id);
@@ -1181,7 +1638,9 @@ impl Backend for AcpClient {
     }
 
     async fn transcript(&self, session_id: &str) -> BridgeResult<SessionTranscript> {
-        self.check_live_session(session_id).await?;
+        let session_lock = self.session_lock(session_id);
+        let _operation = session_lock.lock().await;
+        self.ensure_session_live(session_id).await?;
         self.sessions
             .transcript(session_id)
             .ok_or_else(|| BridgeError::SessionNotFound(session_id.to_string()))
@@ -1202,7 +1661,9 @@ impl Backend for AcpClient {
         session_id: &str,
         _directory: Option<&str>,
     ) -> BridgeResult<Option<SessionStatus>> {
-        self.check_live_session(session_id).await?;
+        let session_lock = self.session_lock(session_id);
+        let _operation = session_lock.lock().await;
+        self.ensure_session_live(session_id).await?;
         Ok(Some(self.sessions.status(session_id).ok_or_else(|| {
             BridgeError::SessionNotFound(session_id.to_string())
         })?))
@@ -1258,7 +1719,9 @@ impl Backend for AcpClient {
     }
 
     async fn session_info(&self, session_id: &str, _directory: Option<&str>) -> BridgeResult<SessionInfo> {
-        self.check_live_session(session_id).await?;
+        let session_lock = self.session_lock(session_id);
+        let _operation = session_lock.lock().await;
+        self.ensure_session_live(session_id).await?;
         self.sessions
             .session_info(session_id)
             .ok_or_else(|| BridgeError::SessionNotFound(session_id.to_string()))

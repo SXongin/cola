@@ -19,6 +19,16 @@
 > pretends a mapped Session survived; #1591 adds `session/resume` when
 > advertised, else `session/load`, else the typed lost-session failure with the
 > `/new` remedy.
+>
+> **Amended (2026-12-30, #1591)**: session surfaces and restore land here —
+> `session/list` feeds `/switch`, `session/set_title` feeds `/name`,
+> `session/delete` maps to `Backend::delete_session`, idle release calls
+> `session/close`, and a mapped Session reattaches with `session/resume` when
+> advertised, else `session/load`, else a typed lost-session failure naming the
+> `/new` remedy. ACP's `sessionId` is the durable identity contract for restore
+> and `session/list`; mutable listing metadata (`title`, `updatedAt`) is display
+> data, never proof of identity. `release_session` and `/switch forget` never
+> close or delete, and `fork` stays unwired.
 
 ## Context
 
@@ -218,3 +228,52 @@ surfaces and restore path: `session/list`, `session/set_title`,
 `session/delete`, `session/close`, `session/resume`/`session/load` reattach, and
 the typed lost-session failure with the `/new` remedy. The final state of
 decision 3 remains the full restore list.
+
+
+## Update (2026-12-30, ticket #1591): session surfaces and restore landed
+
+The staged Session surfaces and restore path now run in the adapter:
+
+- `AcpSessionStore` keeps a client-scoped durable metadata sidecar
+  (`acp_sessions.json`) beside `sessions.json`; a Session known from a bridge
+  mapping, `session/new`, or a `session/list` row can therefore reattach after
+  a cola restart as well as after an ACP process respawn.
+- **Identity contract.** ACP defines `sessionId` as the unique identifier of a
+  conversation and requires `session/resume` / `session/load` to address that
+  stored id (resuming a session the agent no longer has fails with `-32002`).
+  cola therefore treats the stored `sessionId` as the durable identity and never
+  uses mutable `session/list` metadata (`title`, `updatedAt`) as a replacement
+  proof: metadata may be omitted, rounded or updated asynchronously by the
+  agent. Runtime process generations isolate live transcripts, updates and
+  cancellation when an agent reuses an id in the same cola process, but do not
+  add a second durable identity check. This resolves the contradiction between
+  requiring `session/resume` for resume-only agents after respawn and demanding
+  an out-of-band proof only `session/list` could supply.
+- `Backend::list_sessions` calls `session/list` (following cursors) only when
+  `sessionCapabilities.list` is advertised, maps `sessionId`/`title`/`cwd`/
+  `updatedAt` into `SessionListInfo`, and otherwise returns an empty
+  not-applicable result with no `session/list` wire call. Rows match existing
+  mappings by `sessionId`.
+- `Backend::update_session_title` calls `session/set_title` only when
+  `sessionCapabilities.title` is advertised and updates the local metadata so
+  `/name` reflects the stored title; otherwise it reports unsupported with no
+  wire call. `Backend::delete_session` calls `session/delete` only when
+  `sessionCapabilities.delete` is advertised and errors without a wire call
+  otherwise; no user command calls it. Both operations address the stored
+  wire id directly, so a delete-only agent can still delete a mapped Session
+  after restart/respawn without resume or load.
+- `Backend::release_idle_session` sends `session/close` only when
+  `sessionCapabilities.close` is advertised and the Session is idle, returning
+  true; an adopted `session/list` Session with no active turn is closeable
+  before its first prompt. `Backend::release_session` and `/switch forget` send
+  neither `session/close` nor `session/delete` and only unmap locally, so the
+  agent Session stays adoptable.
+- Reattach prefers `session/resume` when `sessionCapabilities.resume` is
+  advertised, else `session/load` when `loadSession` is advertised (replay
+  rebuilds the transcript cache), else returns `BridgeError::SessionLost`
+  carrying the `/new` remedy. A failed resume/load surfaces the same typed
+  failure rather than a false success. Resume works without `session/list`
+  after a respawn as long as the agent advertises it.
+- `fork` remains unwired (no `session/fork` call), and the adapter's
+  `AgentCapabilities` keeps diffs, MCP and background absent; the client-side
+  capability declaration remains the staged empty object from #1602.
