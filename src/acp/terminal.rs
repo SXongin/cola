@@ -15,6 +15,8 @@ use super::safe_fs::VerifiedDir;
 
 /// Output retained when the agent does not set `outputByteLimit`.
 const DEFAULT_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
+/// Upper bound on retained terminal output, even for an extreme agent limit.
+pub(crate) const MAX_OUTPUT_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 /// How long a killed child gets to be reaped before the caller stops waiting.
 const KILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Bounded wait for the output pipe readers to see EOF after exit.
@@ -268,6 +270,16 @@ fn signal_group(pgid: Option<u32>, signal: rustix::process::Signal) {
     }
 }
 
+pub(crate) fn effective_output_limit(limit: Option<u64>) -> usize {
+    limit
+        .map(|limit| {
+            usize::try_from(limit)
+                .unwrap_or(usize::MAX)
+                .min(MAX_OUTPUT_LIMIT_BYTES)
+        })
+        .unwrap_or(DEFAULT_OUTPUT_LIMIT_BYTES)
+}
+
 struct TerminalLedger {
     entries: HashMap<String, Arc<TerminalEntry>>,
     closed: bool,
@@ -296,10 +308,7 @@ impl HostTerminals {
         if create.command.trim().is_empty() {
             return Err("terminal command is empty".to_string());
         }
-        let limit = create
-            .output_byte_limit
-            .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
-            .unwrap_or(DEFAULT_OUTPUT_LIMIT_BYTES);
+        let limit = effective_output_limit(create.output_byte_limit);
         let dir = VerifiedDir::open(&create.anchor, &create.cwd)
             .map_err(|error| format!("terminal cwd `{}`: {error}", create.cwd.display()))?;
         let mut command = Command::new(&create.command);
