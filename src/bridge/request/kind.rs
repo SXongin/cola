@@ -23,7 +23,7 @@ use crate::feishu::card::tool_render::{DIFF_TRUNCATION_NOTE, diff_from_metadata,
 use crate::feishu::card::tool_view::{PermissionView, permission_view, permission_view_for_tool};
 
 use super::companion::{describe_permission_card_body, describe_permission_for, patterns_target_digest};
-use super::delivery::{RECEIPT_MAX_CHARS, question_pending_requests};
+use super::delivery::{RECEIPT_MAX_CHARS, list_question_pending};
 
 use super::flow::{RequestFlow, session_belongs_to};
 use super::permission_click::{
@@ -1250,11 +1250,7 @@ impl RequestKind for QuestionKind {
         // poll listing and `/mcp`'s form rows share; the Session Card relies on
         // its own `session_id` filter instead.
         let mode = backend.capabilities().questions;
-        if mode.is_absent() {
-            return Ok(Vec::new());
-        }
-        let questions = backend.list_questions().await?;
-        Ok(question_pending_requests(mode, questions, false))
+        list_question_pending(mode, backend.list_questions(), false).await
     }
 
     async fn reject(

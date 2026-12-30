@@ -1681,6 +1681,245 @@ async fn malformed_url_with_matching_early_completion_is_invalid_params_not_canc
     assert!(host.list_questions(None).is_empty());
 }
 
+/// Rejected URL creates clean their synchronous arrival reservation and any
+/// same-burst completion tombstone: malformed or unknown-session creates never
+/// poison a later valid create reusing the same elicitationId.
+#[tokio::test]
+async fn rejected_url_creates_clean_reservations_and_allow_id_reuse() {
+    use super::super::host::{AcpHost, request_handler};
+    use super::super::session::AcpSessionStore;
+    use super::super::transport::ResponseDelivery;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = Arc::new(AcpSessionStore::new());
+    let session_id = store
+        .insert(
+            "wire".into(),
+            dir.path().to_string_lossy().into_owned(),
+            32,
+            1_000,
+        )
+        .expect("insert session");
+    let host = Arc::new(AcpHost::with_nonce(Arc::clone(&store), 32, "test-nonce-reject"));
+    let handler = request_handler(Arc::clone(&host));
+
+    // Case 1: malformed URL reserves nothing; an unknown completion for the
+    // rejected id cannot tombstone a later valid create reusing it.
+    let bad_params = json!({
+        "sessionId": "wire",
+        "mode": "url",
+        "elicitationId": "reuse-malformed",
+        "url": "file:///etc/passwd",
+        "message": "bad"
+    });
+    let bad_arrival = (handler.arrival)("elicitation/create", &bad_params);
+    let (bad_delivery, bad_ack) = ResponseDelivery::channel();
+    let _ = bad_ack.send(Ok(()));
+    let error = (handler.handle)(
+        json!("acp-reject-bad"),
+        "elicitation/create".to_string(),
+        bad_params,
+        bad_arrival,
+        bad_delivery,
+    )
+    .await
+    .expect_err("malformed URL must be Invalid params");
+    assert_eq!(error.code, -32602, "{error:?}");
+    host.handle_notification(
+        "elicitation/complete",
+        &json!({ "elicitationId": "reuse-malformed" }),
+    );
+    let good_params = json!({
+        "sessionId": "wire",
+        "mode": "url",
+        "elicitationId": "reuse-malformed",
+        "url": "https://auth.example.test/reused",
+        "message": "reused"
+    });
+    let good_arrival = (handler.arrival)("elicitation/create", &good_params);
+    let (good_delivery, good_ack) = ResponseDelivery::channel();
+    let _ = good_ack.send(Ok(()));
+    let good = (handler.handle)(
+        json!("acp-reject-good"),
+        "elicitation/create".to_string(),
+        good_params,
+        good_arrival,
+        good_delivery,
+    );
+    tokio::pin!(good);
+    tokio::select! {
+        result = &mut good => panic!("valid reused URL id resolved before an answer: {result:?}"),
+        _ = wait_until("reused URL elicitation pending", || async {
+            (host.list_questions(None).len() == 1).then_some(())
+        }) => {}
+    }
+    assert_eq!(
+        host.list_questions(None)[0].url.as_deref(),
+        Some("https://auth.example.test/reused")
+    );
+    host.cancel_session_elicitations(&session_id)
+        .await
+        .expect("cancel reused URL elicitation");
+    let result = good.await.expect("cancelled reused URL result");
+    assert_eq!(result, json!({ "action": "cancel" }));
+
+    // Case 2: a same-burst completion for a create routed to an unknown
+    // Session still returns Invalid params and cleans both tokens, so a valid
+    // reuse on a real Session surfaces normally.
+    let unknown_params = json!({
+        "sessionId": "missing-session",
+        "mode": "url",
+        "elicitationId": "reuse-unknown",
+        "url": "https://auth.example.test/unknown",
+        "message": "unknown"
+    });
+    let unknown_arrival = (handler.arrival)("elicitation/create", &unknown_params);
+    host.handle_notification(
+        "elicitation/complete",
+        &json!({ "elicitationId": "reuse-unknown" }),
+    );
+    let (unknown_delivery, unknown_ack) = ResponseDelivery::channel();
+    let _ = unknown_ack.send(Ok(()));
+    let error = (handler.handle)(
+        json!("acp-reject-unknown"),
+        "elicitation/create".to_string(),
+        unknown_params,
+        unknown_arrival,
+        unknown_delivery,
+    )
+    .await
+    .expect_err("unknown session must be Invalid params, not cancel");
+    assert_eq!(error.code, -32602, "{error:?}");
+    assert!(error.message.contains("unknown ACP session"), "{error:?}");
+    let reused_params = json!({
+        "sessionId": "wire",
+        "mode": "url",
+        "elicitationId": "reuse-unknown",
+        "url": "https://auth.example.test/reused-unknown",
+        "message": "reused"
+    });
+    let reused_arrival = (handler.arrival)("elicitation/create", &reused_params);
+    let (reused_delivery, reused_ack) = ResponseDelivery::channel();
+    let _ = reused_ack.send(Ok(()));
+    let reused = (handler.handle)(
+        json!("acp-reject-reused"),
+        "elicitation/create".to_string(),
+        reused_params,
+        reused_arrival,
+        reused_delivery,
+    );
+    tokio::pin!(reused);
+    tokio::select! {
+        result = &mut reused => panic!("valid reused URL id resolved before an answer: {result:?}"),
+        _ = wait_until("reused unknown-session URL elicitation pending", || async {
+            (host.list_questions(None).len() == 1).then_some(())
+        }) => {}
+    }
+    assert_eq!(
+        host.list_questions(None)[0].url.as_deref(),
+        Some("https://auth.example.test/reused-unknown")
+    );
+    host.cancel_session_elicitations(&session_id)
+        .await
+        .expect("cancel reused unknown-session URL elicitation");
+    let result = reused.await.expect("cancelled reused URL result");
+    assert_eq!(result, json!({ "action": "cancel" }));
+}
+
+/// A duplicate URL id must be checked before its early-completion tombstone
+/// is consumed: the duplicate returns Invalid params, not cancel, and its
+/// rejected arrival/tombstone tokens do not poison a later reuse.
+#[tokio::test]
+async fn duplicate_url_id_is_refused_before_early_completion_tombstone() {
+    use super::super::host::{AcpHost, request_handler};
+    use super::super::session::AcpSessionStore;
+    use super::super::transport::ResponseDelivery;
+
+    let store = Arc::new(AcpSessionStore::new());
+    let session_id = store
+        .insert("wire".into(), "/tmp/wire-dup-order".into(), 33, 1_000)
+        .expect("insert session");
+    let host = Arc::new(AcpHost::with_nonce(
+        Arc::clone(&store),
+        33,
+        "test-nonce-dup-order",
+    ));
+    let handler = request_handler(Arc::clone(&host));
+    let params = json!({
+        "sessionId": "wire",
+        "mode": "url",
+        "elicitationId": "dup-order",
+        "url": "https://auth.example.test/dup",
+        "message": "重复"
+    });
+
+    // First arrival gets an early completion tombstone, but its handler is
+    // delayed; a second arrival registers the id and becomes outstanding.
+    let delayed_arrival = (handler.arrival)("elicitation/create", &params);
+    host.handle_notification("elicitation/complete", &json!({ "elicitationId": "dup-order" }));
+    let winning_arrival = (handler.arrival)("elicitation/create", &params);
+    let (winning_delivery, winning_ack) = ResponseDelivery::channel();
+    let _ = winning_ack.send(Ok(()));
+    let winning = (handler.handle)(
+        json!("acp-dup-winning"),
+        "elicitation/create".to_string(),
+        params.clone(),
+        winning_arrival,
+        winning_delivery,
+    );
+    tokio::pin!(winning);
+    tokio::select! {
+        result = &mut winning => panic!("winning duplicate URL resolved before an answer: {result:?}"),
+        _ = wait_until("winning URL elicitation pending", || async {
+            (host.list_questions(None).len() == 1).then_some(())
+        }) => {}
+    }
+
+    let (delayed_delivery, delayed_ack) = ResponseDelivery::channel();
+    let _ = delayed_ack.send(Ok(()));
+    let error = (handler.handle)(
+        json!("acp-dup-delayed"),
+        "elicitation/create".to_string(),
+        params.clone(),
+        delayed_arrival,
+        delayed_delivery,
+    )
+    .await
+    .expect_err("duplicate id must return Invalid params, not cancel");
+    assert_eq!(error.code, -32602, "{error:?}");
+    assert!(error.message.contains("already outstanding"), "{error:?}");
+
+    host.cancel_session_elicitations(&session_id)
+        .await
+        .expect("cancel winning URL elicitation");
+    let result = winning.await.expect("cancelled winning URL result");
+    assert_eq!(result, json!({ "action": "cancel" }));
+
+    // The rejected duplicate's tombstone was cleaned: reuse surfaces normally.
+    let reuse_arrival = (handler.arrival)("elicitation/create", &params);
+    let (reuse_delivery, reuse_ack) = ResponseDelivery::channel();
+    let _ = reuse_ack.send(Ok(()));
+    let reuse = (handler.handle)(
+        json!("acp-dup-reuse"),
+        "elicitation/create".to_string(),
+        params,
+        reuse_arrival,
+        reuse_delivery,
+    );
+    tokio::pin!(reuse);
+    tokio::select! {
+        result = &mut reuse => panic!("reused URL id resolved before an answer: {result:?}"),
+        _ = wait_until("reused URL elicitation pending", || async {
+            (host.list_questions(None).len() == 1).then_some(())
+        }) => {}
+    }
+    host.cancel_session_elicitations(&session_id)
+        .await
+        .expect("cancel reused URL elicitation");
+    let result = reuse.await.expect("cancelled reused URL result");
+    assert_eq!(result, json!({ "action": "cancel" }));
+}
+
 /// A handler that registers after session cancel/close/timeout drained the
 /// pending elicitations still answers `cancel` from its arrival stamp and
 /// leaves nothing pending; a fresh arrival after the window registers.

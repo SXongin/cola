@@ -130,6 +130,15 @@ impl OutgoingFrame {
     }
 }
 
+/// One URL elicitation frame's synchronous reservation: the agent-chosen id
+/// plus a token this exact arrival owns, so rejection cleanup never strips a
+/// concurrent valid create carrying the same id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UrlArrival {
+    pub(crate) elicitation_id: String,
+    pub(crate) token: u64,
+}
+
 /// One arrived agent request's ordered arrival stamp, taken synchronously at
 /// frame receipt before any Session lookup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -139,6 +148,9 @@ pub(crate) struct RequestArrival {
     /// request-scoped ACP elicitation whose `requestId` maps to an in-flight
     /// client request.
     pub(crate) origin_session: Option<String>,
+    /// The exact URL arrival reservation made by this frame, when its
+    /// parameters already validate as a URL elicitation.
+    pub(crate) url_arrival: Option<UrlArrival>,
 }
 
 /// One outgoing request's initiating-Session attribution, token-scoped across

@@ -483,10 +483,17 @@ pub(crate) async fn resolve_host_main_target(
             ThreadTarget::Chat(chat_id) | ThreadTarget::UnresolvedTopic(chat_id) => CardTarget::Chat(chat_id),
         });
     }
-    crate::bridge::access::AccessList::load_read_only(access_file)
-        .host()
-        .filter(|id| !id.is_empty())
-        .map(|id| CardTarget::OpenId(id.to_string()))
+    let access_file = access_file.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::bridge::access::AccessList::load_read_only(&access_file)
+            .host()
+            .map(str::to_string)
+    })
+    .await
+    .ok()
+    .flatten()
+    .filter(|id| !id.is_empty())
+    .map(CardTarget::OpenId)
 }
 
 /// Find the session whose streaming card an inline permission/question should
