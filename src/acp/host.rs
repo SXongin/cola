@@ -23,12 +23,18 @@ struct PendingConfirmation {
     reply: oneshot::Sender<bool>,
 }
 
+#[derive(Default)]
+struct Confirmations {
+    pending: BTreeMap<String, PendingConfirmation>,
+    closed: bool,
+}
+
 /// State shared by the ACP transport request handler and the backend's
 /// permission seams for one agent process generation.
 pub(crate) struct AcpHost {
     sessions: Arc<AcpSessionStore>,
     generation: u64,
-    confirmations: Mutex<BTreeMap<String, PendingConfirmation>>,
+    confirmations: Mutex<Confirmations>,
     next_confirmation: AtomicU64,
     terminals: HostTerminals,
 }
@@ -38,7 +44,7 @@ impl AcpHost {
         Self {
             sessions,
             generation,
-            confirmations: Mutex::new(BTreeMap::new()),
+            confirmations: Mutex::new(Confirmations::default()),
             next_confirmation: AtomicU64::new(0),
             terminals: HostTerminals::new(generation),
         }
@@ -49,6 +55,9 @@ impl AcpHost {
     /// `session/request_permission`, which #1594 owns separately) stays
     /// unsupported.
     pub(crate) async fn handle_request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        if self.confirmations.lock().expect("acp host confirmations").closed {
+            return Err(RpcError::failed("ACP host is shutting down"));
+        }
         match method {
             "fs/read_text_file" => self.read_text_file(&params).await,
             "fs/write_text_file" => self.write_text_file(&params).await,
@@ -66,6 +75,7 @@ impl AcpHost {
             .confirmations
             .lock()
             .expect("acp host confirmations")
+            .pending
             .values()
             .map(|pending| pending.request.clone())
             .collect();
@@ -91,7 +101,7 @@ impl AcpHost {
         reply: &str,
     ) -> Result<(), BridgeError> {
         let mut confirmations = self.confirmations.lock().expect("acp host confirmations");
-        let Some(pending) = confirmations.get(request_id) else {
+        let Some(pending) = confirmations.pending.get(request_id) else {
             return Err(BridgeError::NotFound(format!(
                 "ACP host confirmation `{request_id}` is not pending"
             )));
@@ -113,7 +123,7 @@ impl AcpHost {
                 client: "acp",
                 detail: format!("unknown permission reply `{reply}` for ACP host confirmation"),
             })?;
-        let Some(pending) = confirmations.remove(request_id) else {
+        let Some(pending) = confirmations.pending.remove(request_id) else {
             return Err(BridgeError::NotFound(format!(
                 "ACP host confirmation `{request_id}` is not pending"
             )));
@@ -128,7 +138,11 @@ impl AcpHost {
 
     /// Clear pending prompts and reap every terminal owned by this process.
     pub(crate) async fn shutdown(&self) {
-        self.confirmations.lock().expect("acp host confirmations").clear();
+        {
+            let mut state = self.confirmations.lock().expect("acp host confirmations");
+            state.closed = true;
+            state.pending.clear();
+        }
         self.terminals.shutdown_all().await;
     }
 
@@ -175,10 +189,15 @@ impl AcpHost {
             decision: PermissionDecision::Explicit,
         };
         let (reply, answer) = oneshot::channel();
-        self.confirmations
-            .lock()
-            .expect("acp host confirmations")
-            .insert(request_id.clone(), PendingConfirmation { request, reply });
+        {
+            let mut state = self.confirmations.lock().expect("acp host confirmations");
+            if state.closed {
+                return Err(RpcError::failed("ACP host is shutting down"));
+            }
+            state
+                .pending
+                .insert(request_id.clone(), PendingConfirmation { request, reply });
+        }
         match answer.await {
             Ok(true) => Ok(()),
             Ok(false) => Err(RpcError::failed(format!("permission rejected by user: {detail}"))),
