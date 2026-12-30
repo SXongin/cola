@@ -2371,8 +2371,26 @@ async fn unscoped_lane_reconciles_zero_mapping_cards_and_holds_on_list_failure()
         "the stale card must not retain live controls: {stale}"
     );
 
-    // Fresh card for the failure path, now with zero mapped Sessions: the
-    // unscoped lane runs but its list fails, so the card stays live.
+    // Fresh card for the failure path, now with zero mapped Sessions: clear
+    // the mapping actually added above so the unscoped lane is the only list
+    // scope, then make that list fail and verify the card stays live.
+    app.flow_handles()
+        .sessions
+        .store
+        .lock()
+        .await
+        .remove_persist("ses_1")
+        .expect("clear the seeded mapping");
+    assert!(
+        app.flow_handles()
+            .sessions
+            .store
+            .lock()
+            .await
+            .directories()
+            .is_empty(),
+        "the failure phase must have zero mapped Sessions"
+    );
     app.question.sent_cards.lock().await.insert(
         "que_fail".into(),
         SentCard {
