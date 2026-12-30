@@ -1140,6 +1140,122 @@ async fn detach_overlapping_agent_death_reaps_all_terminals() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn execution_controlling_write_parent_swapped_to_symlink_fails_closed() {
+    use std::os::unix::fs::symlink;
+
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    let outside = fake.dir().join("outside");
+    let claude = project.join(".claude");
+    std::fs::create_dir_all(&claude).expect("claude dir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    let settings = claude.join("settings.json");
+    let outside_settings = outside.join("settings.json");
+    let args = script_args(&[(
+        "fs/write_text_file",
+        session_params(json!({
+            "path": settings.to_string_lossy(),
+            "content": "outside write",
+        })),
+    )]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_trigger_controlling_swap").await;
+    let pending = wait_pending(&client, None, 1).await;
+    std::fs::remove_dir(&claude).expect("remove claude dir");
+    symlink(&outside, &claude).expect("swap claude to symlink");
+    client
+        .reply_permission(&session, &pending[0].request_id, "once", None)
+        .await
+        .expect("approve confirmation");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert!(
+        responses[0].get("error").is_some(),
+        "a swapped execution-controlling parent must fail closed: {responses:?}"
+    );
+    assert!(
+        !outside_settings.exists(),
+        "the approved write must not escape through the swapped symlink"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn safe_open_rejects_parent_swaps_for_read_and_write() {
+    use std::os::unix::fs::symlink;
+
+    use super::super::safe_fs::{read_file_verified, write_file_verified};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = std::fs::canonicalize(dir.path())
+        .expect("canonical temp")
+        .join("project");
+    let outside = project.parent().expect("parent").join("outside");
+    std::fs::create_dir_all(project.join("sub")).expect("project sub");
+    std::fs::create_dir_all(project.join(".claude")).expect("claude dir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    std::fs::write(project.join("sub").join("secret.txt"), "inside").expect("inside file");
+    std::fs::write(outside.join("secret.txt"), "outside-secret").expect("outside file");
+
+    let read_target = project.join("sub").join("secret.txt");
+    std::fs::remove_file(&read_target).expect("remove inside file");
+    std::fs::remove_dir(project.join("sub")).expect("remove sub");
+    symlink(&outside, project.join("sub")).expect("swap sub to symlink");
+    let error = read_file_verified(&read_target).expect_err("read must refuse a swapped parent");
+    assert!(
+        error.contains("cannot open directory") || error.contains("could not open"),
+        "{error}"
+    );
+
+    let write_target = project.join(".claude").join("settings.json");
+    std::fs::remove_dir(project.join(".claude")).expect("remove claude");
+    symlink(&outside, project.join(".claude")).expect("swap claude to symlink");
+    write_file_verified(&write_target, "escape").expect_err("write must refuse a swapped parent");
+    assert!(
+        !outside.join("settings.json").exists(),
+        "no write may escape through a swapped parent"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn verified_terminal_dir_uses_opened_inode_after_path_swap() {
+    use std::os::unix::fs::symlink;
+
+    use super::super::safe_fs::VerifiedDir;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = std::fs::canonicalize(dir.path())
+        .expect("canonical temp")
+        .join("project");
+    let work = project.join("work");
+    let moved = project.join("moved");
+    let outside = project.parent().expect("parent").join("outside");
+    std::fs::create_dir_all(&work).expect("work dir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+
+    let verified = VerifiedDir::open(&work).expect("open verified cwd");
+    std::fs::rename(&work, &moved).expect("move work");
+    symlink(&outside, &work).expect("swap work to symlink");
+
+    let mut command = tokio::process::Command::new("sh");
+    command.args(["-c", "pwd"]);
+    verified.configure_command(&mut command).expect("configure cwd");
+    let output = command.output().await.expect("run pwd");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        moved.to_string_lossy(),
+        "the child must start in the opened directory, not the swapped path"
+    );
+    assert!(
+        VerifiedDir::open(&work).is_err(),
+        "a symlinked cwd path must fail closed"
+    );
+}
+
 #[test]
 fn root_set_rules_pin_component_symlink_and_execution_controlling_paths() {
     use super::super::paths::RootSet;

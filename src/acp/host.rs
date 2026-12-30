@@ -219,8 +219,7 @@ impl AcpHost {
             }
             target = rechecked.path;
         }
-        let content = std::fs::read_to_string(&target)
-            .map_err(|error| RpcError::failed(format!("could not read `{display}`: {error}")))?;
+        let content = super::safe_fs::read_file_verified(&target).map_err(RpcError::failed)?;
         Ok(json!({ "content": slice_lines(&content, line, limit) }))
     }
 
@@ -263,13 +262,7 @@ impl AcpHost {
             }
             target = rechecked.path;
         }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                RpcError::failed(format!("could not create `{}`: {error}", parent.display()))
-            })?;
-        }
-        std::fs::write(&target, content)
-            .map_err(|error| RpcError::failed(format!("could not write `{display}`: {error}")))?;
+        super::safe_fs::write_file_verified(&target, content).map_err(RpcError::failed)?;
         Ok(json!({}))
     }
 

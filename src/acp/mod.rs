@@ -7,6 +7,7 @@ mod error;
 mod host;
 mod listed;
 mod paths;
+mod safe_fs;
 mod session;
 mod terminal;
 mod transport;
