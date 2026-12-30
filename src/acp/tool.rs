@@ -85,6 +85,7 @@ pub(crate) fn decode_tool_call(update: &Value, started_at: i64) -> Option<ToolCa
 /// Patch an existing call with one `tool_call_update`. Absent/null fields leave
 /// their previous value; `content` and `locations` replace their collections.
 pub(crate) fn apply_tool_update(call: &mut ToolCall, update: &Value) {
+    let title_derives_identity = identity_derived_from_title(call);
     if let Some(kind) = update.get("kind").and_then(Value::as_str) {
         call.kind = decode_kind(Some(kind));
     }
@@ -93,11 +94,23 @@ pub(crate) fn apply_tool_update(call: &mut ToolCall, update: &Value) {
     {
         call.status = status;
     }
-    if let Some(title) = update.get("title").and_then(Value::as_str) {
+    let title_update = update.get("title").and_then(Value::as_str);
+    if let Some(title) = title_update {
         call.title = Some(title.to_string());
     }
     if let Some(name) = update.get("name").and_then(Value::as_str) {
         call.identity.name = name.to_string();
+    } else if let Some(title) = title_update
+        && title_derives_identity
+    {
+        // ACP's real wire carries `title` without the optional `name`; an
+        // opaque panel renders `identity.name`, so a title update refreshes it
+        // when the identity came from the title.
+        call.identity.name = if title.is_empty() {
+            kind_name(call.kind).to_string()
+        } else {
+            title.to_string()
+        };
     }
     if let Some(input) = non_null(update.get("rawInput")) {
         call.input = Some(input.clone());
@@ -128,6 +141,13 @@ pub(crate) fn apply_tool_update(call: &mut ToolCall, update: &Value) {
 
 fn non_null(value: Option<&Value>) -> Option<&Value> {
     value.filter(|value| !value.is_null())
+}
+
+fn identity_derived_from_title(call: &ToolCall) -> bool {
+    match call.title.as_deref().filter(|title| !title.is_empty()) {
+        Some(title) => call.identity.name == title,
+        None => call.identity.name.is_empty() || call.identity.name == kind_name(call.kind),
+    }
 }
 
 fn decode_kind(kind: Option<&str>) -> ToolKind {
@@ -195,7 +215,6 @@ fn decode_content(items: &[Value]) -> Vec<DecodedItem> {
             Some("content") => item
                 .get("content")
                 .map(|content| DecodedItem::Block(decode_content_block(content))),
-            Some("text") => Some(DecodedItem::Block(decode_content_block(item))),
             Some("diff") => decode_diff(item).map(DecodedItem::Diff),
             Some("terminal") => item.get("terminalId").and_then(Value::as_str).map(|id| {
                 DecodedItem::Block(ContentBlock::Terminal {

@@ -83,14 +83,15 @@ pub(crate) fn revision_digest(fact: &Compaction) -> u64 {
         hasher.update(bytes);
     }
     let mut hasher = Sha256::new();
-    field(
-        &mut hasher,
-        match fact.status {
-            CompactionStatus::Running => b"running",
-            CompactionStatus::Completed => b"completed",
-            CompactionStatus::Failed => b"failed",
-        },
-    );
+    match &fact.status {
+        CompactionStatus::Running => field(&mut hasher, b"running"),
+        CompactionStatus::Completed => field(&mut hasher, b"completed"),
+        CompactionStatus::Failed => field(&mut hasher, b"failed"),
+        CompactionStatus::Other(status) => {
+            field(&mut hasher, b"other");
+            field(&mut hasher, status.as_bytes());
+        }
+    }
     field(
         &mut hasher,
         match fact.reason {
@@ -137,7 +138,7 @@ pub(crate) fn compaction_title(compaction: &Compaction) -> String {
         Some(total) => format!(" · {} tokens", format_tokens(total)),
         None => String::new(),
     };
-    match compaction.status {
+    match &compaction.status {
         CompactionStatus::Running => format!("⏳ 压缩中（{reason}）{suffix}"),
         CompactionStatus::Completed => format!("已压缩上下文（{reason}）{suffix}"),
         CompactionStatus::Failed => {
@@ -153,6 +154,10 @@ pub(crate) fn compaction_title(compaction: &Compaction) -> String {
                 .filter(|error| !error.is_empty())
                 .unwrap_or("未知错误");
             format!("{FAILED_TITLE_PREFIX}{}{suffix}", clipped_error(error, budget))
+        }
+        CompactionStatus::Other(status) => {
+            let status = clip::clip(status).cut(budget::CARD_TITLE);
+            format!("上下文压缩（{reason} · {status}）{suffix}")
         }
     }
 }
@@ -1173,6 +1178,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An open-union status this build does not model keeps its raw spelling
+    /// and renders a generic state, never an inferred failure or invented
+    /// error.
+    #[test]
+    fn unknown_compaction_status_renders_generic_state_without_inventing_a_lifecycle() {
+        let fact = Compaction {
+            status: CompactionStatus::Other("_future_status".into()),
+            reason: CompactionReason::Auto,
+            summary: "保留了结论。".into(),
+            usage: None,
+            error: None,
+            recent: String::new(),
+        };
+        let title = compaction_title(&fact);
+        assert!(title.contains("_future_status"), "{title}");
+        assert!(!title.contains("失败"), "{title}");
+        assert!(!title.contains("压缩中"), "{title}");
+        assert!(!title.contains("已压缩上下文"), "{title}");
+        let card = card_of(&fact);
+        let text = serde_json::to_string(&card).unwrap();
+        assert!(text.contains("_future_status"), "{text}");
+        assert!(!text.contains("压缩失败"), "{text}");
+    }
+
+    #[test]
+    fn other_compaction_status_changes_digest_and_serializes_verbatim() {
+        let base = compaction("保留了结论。");
+        let cancelled = Compaction {
+            status: CompactionStatus::Other("cancelled".into()),
+            ..base.clone()
+        };
+        assert!(!same_row(&base, &cancelled));
+        assert_ne!(revision_digest(&base), revision_digest(&cancelled));
+        assert_eq!(
+            serde_json::to_value(CompactionStatus::Other("_future".into())).unwrap(),
+            json!("_future")
+        );
+        assert_eq!(
+            serde_json::from_value::<CompactionStatus>(json!("cancelled")).unwrap(),
+            CompactionStatus::Other("cancelled".into())
+        );
+        assert_eq!(
+            serde_json::from_value::<CompactionStatus>(json!("failed")).unwrap(),
+            CompactionStatus::Failed
+        );
     }
 
     /// Issue #1049: the durable revision fingerprint must agree with

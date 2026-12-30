@@ -2199,6 +2199,68 @@ async fn cola_restart_loads_the_session_and_replays_history_when_resume_is_absen
 }
 
 #[tokio::test]
+async fn load_replay_non_user_updates_end_external_user_runs() {
+    let fake = FakeAcpAgent::new();
+    let session_file = fake.dir().join("acp_sessions.json");
+    let args = vec![
+        arg("--load-session"),
+        arg("--load-replay"),
+        update(json!({
+            "sessionUpdate": "user_message_chunk",
+            "content": { "type": "text", "text": "用户一" }
+        })),
+        arg("--load-replay"),
+        update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_replay",
+            "title": "Replay tool",
+            "name": "replay",
+            "kind": "other",
+            "status": "completed"
+        })),
+        arg("--load-replay"),
+        update(json!({
+            "sessionUpdate": "user_message_chunk",
+            "content": { "type": "text", "text": "用户二" }
+        })),
+        arg("--load-replay"),
+        update(json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "cmp-replay",
+            "status": "in_progress"
+        })),
+        arg("--load-replay"),
+        update(json!({
+            "sessionUpdate": "user_message_chunk",
+            "content": { "type": "text", "text": "用户三" }
+        })),
+    ];
+    let directory = fake.dir().join("project");
+    std::fs::create_dir_all(&directory).expect("project directory");
+    let directory = directory.to_string_lossy().into_owned();
+    let first = persistent_client(&fake, &args, &session_file);
+    let session_id = create_session(&first, &directory).await;
+    drop(first);
+
+    let restarted = persistent_client(&fake, &args, &session_file);
+    let transcript = restarted
+        .transcript(&session_id)
+        .await
+        .expect("replayed transcript");
+    let user_texts: Vec<String> = transcript
+        .messages
+        .iter()
+        .filter(|message| message.role == MessageRole::User)
+        .map(|message| message.text())
+        .collect();
+    assert_eq!(
+        user_texts,
+        vec!["用户一", "用户二", "用户三"],
+        "non-user replay updates separate user-message runs"
+    );
+}
+
+#[tokio::test]
 async fn cola_restart_without_resume_or_load_returns_typed_lost_session_new_remedy() {
     let fake = FakeAcpAgent::new();
     let session_file = fake.dir().join("acp_sessions.json");
@@ -2322,9 +2384,9 @@ fn acp_capabilities_keep_diffs_mcp_and_background_absent() {
     let fake = FakeAcpAgent::new();
     let client = AcpClient::new(fake.config(&[]));
     let capabilities = client.capabilities();
-    assert!(!capabilities.diffs);
-    assert!(!capabilities.mcp);
-    assert!(!capabilities.background_runs);
+    assert!(!capabilities.diffs, "ACP has no session/turn diff read");
+    assert!(!capabilities.mcp, "ACP has no MCP status pull");
+    assert!(!capabilities.background_runs, "ACP has no background-run read");
 }
 
 #[tokio::test]

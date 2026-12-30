@@ -3273,7 +3273,7 @@ impl StreamAccumulator {
                 Some(DeliveredCompaction {
                     message_id: source.message_id().clone(),
                     part_index: source.index(),
-                    status: fact.status,
+                    status: fact.status.clone(),
                     digest: crate::feishu::card::compaction::revision_digest(fact),
                 })
             })

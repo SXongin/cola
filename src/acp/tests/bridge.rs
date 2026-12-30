@@ -776,6 +776,25 @@ async fn switch_adopts_a_listed_session_without_resume_or_load_capability() {
 }
 
 #[tokio::test]
+async fn slash_compact_on_acp_reports_unavailable_without_wire() {
+    let fixture = acp_bridge_app(&[]).await;
+    let before = fixture.fake.requests().len();
+    send_command(&fixture.app, "/compact", "msg_compact").await;
+    let replies = fixture.platform.texts().await;
+    assert!(
+        replies.iter().any(|text| {
+            text == "当前 Agent Client（ACP Agent）不提供上下文压缩，`/compact` 不可用。"
+        }),
+        "{replies:?}"
+    );
+    assert_eq!(
+        fixture.fake.requests().len(),
+        before,
+        "ACP /compact refusal spends no agent wire call"
+    );
+}
+
+#[tokio::test]
 async fn slash_name_renames_an_acp_session_when_title_is_advertised() {
     let args = vec![arg("--session-capability"), arg("title")];
     let fixture = acp_bridge_app(&args).await;

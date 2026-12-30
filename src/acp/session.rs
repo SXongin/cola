@@ -27,8 +27,8 @@ use crate::backend::{
 use crate::error::{BridgeError, Result as BridgeResult};
 
 use super::compaction::{
-    append_summary_chunk, apply_compaction_update as apply_compaction_patch, in_progress_compaction,
-    summary_chunk_text,
+    append_summary_chunk, apply_compaction_update as apply_compaction_patch, decode_compaction_update,
+    in_progress_compaction, summary_chunk_text,
 };
 use super::plan::PlanBook;
 use super::tool::{apply_tool_update, decode_tool_call};
@@ -951,19 +951,27 @@ impl AcpSessionStore {
                     session.append_external_user_chunk(&text);
                 }
             }
-            "tool_call" => session.apply_tool_call(update),
-            "tool_call_update" => session.apply_tool_call_update(update),
-            "plan" => session.apply_plan(update),
-            "plan_update" => session.apply_plan_update(update),
-            "plan_removed" => session.apply_plan_removed(update),
-            "compaction_update" => session.apply_compaction_update(update),
-            "compaction_summary_chunk" => session.apply_compaction_summary_chunk(update),
             other => {
-                tracing::debug!(
-                    session = %neutral,
-                    update = %other,
-                    "ignoring ACP session update not modelled in this slice"
-                );
+                // A non-user update ends a run of external user chunks, so two
+                // chunks separated by a tool call or compaction stay two
+                // distinct user messages rather than merging.
+                session.active_external_user = None;
+                match other {
+                    "tool_call" => session.apply_tool_call(update),
+                    "tool_call_update" => session.apply_tool_call_update(update),
+                    "plan" => session.apply_plan(update),
+                    "plan_update" => session.apply_plan_update(update),
+                    "plan_removed" => session.apply_plan_removed(update),
+                    "compaction_update" => session.apply_compaction_update(update),
+                    "compaction_summary_chunk" => session.apply_compaction_summary_chunk(update),
+                    other => {
+                        tracing::debug!(
+                            session = %neutral,
+                            update = %other,
+                            "ignoring ACP session update not modelled in this slice"
+                        );
+                    }
+                }
             }
         }
     }
@@ -1525,6 +1533,7 @@ impl AcpSession {
                 .and_then(|message| message.parts.get_mut(part_index))
         {
             *existing = call;
+            self.touch_updated();
             return;
         }
         let index = self.ensure_assistant();
@@ -1548,25 +1557,34 @@ impl AcpSession {
             .and_then(|message| message.parts.get_mut(part_index))
         {
             apply_tool_update(call, update);
+            self.touch_updated();
         }
     }
 
     fn apply_plan(&mut self, update: &Value) {
         if self.plans.apply_plan(update) {
             self.refresh_todo();
+            self.touch_updated();
         }
     }
 
     fn apply_plan_update(&mut self, update: &Value) {
         if self.plans.apply_plan_update(update) {
             self.refresh_todo();
+            self.touch_updated();
         }
     }
 
     fn apply_plan_removed(&mut self, update: &Value) {
         if self.plans.remove(update) {
             self.refresh_todo();
+            self.touch_updated();
         }
+    }
+
+    fn touch_updated(&mut self) {
+        let ts = self.next_time();
+        self.updated_ms = ts;
     }
 
     fn refresh_todo(&mut self) {
@@ -1613,13 +1631,21 @@ impl AcpSession {
         let Some(compaction_id) = update.get("compactionId").and_then(Value::as_str) else {
             return;
         };
+        let Some(patch) = decode_compaction_update(update) else {
+            tracing::debug!(compaction_id, "ignoring malformed or no-op ACP compaction_update");
+            return;
+        };
+        let existed = self.compaction_parts.contains_key(compaction_id);
         let index = self.ensure_compaction(compaction_id);
         if let Some(Part::Compaction(fact)) = self
             .messages
             .get_mut(index)
             .and_then(|message| message.parts.first_mut())
         {
-            apply_compaction_patch(fact, update);
+            apply_compaction_patch(fact, &patch);
+        }
+        if existed {
+            self.touch_updated();
         }
     }
 
@@ -1630,6 +1656,7 @@ impl AcpSession {
         if summary_chunk_text(update).is_none() {
             return;
         }
+        let existed = self.compaction_parts.contains_key(compaction_id);
         let index = self.ensure_compaction(compaction_id);
         if let Some(Part::Compaction(fact)) = self
             .messages
@@ -1637,6 +1664,9 @@ impl AcpSession {
             .and_then(|message| message.parts.first_mut())
         {
             append_summary_chunk(fact, update);
+        }
+        if existed {
+            self.touch_updated();
         }
     }
 

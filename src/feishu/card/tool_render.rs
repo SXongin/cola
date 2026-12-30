@@ -526,14 +526,13 @@ fn call_todo_list(call: &ToolCall) -> Option<TodoList> {
     })
 }
 
-/// The text a tool panel renders for a call: the decoder's text blocks joined
-/// (in decoder order), with a failure's message appended on its own line. An
-/// explicit empty text block still counts as output (the historical
-/// `metadata.output: ""` rendered as an empty body, not as no output); a call
-/// with neither text nor an error has no output.
-///
-/// Non-text blocks and the raw payload stay out: the panel renders the plain
-/// string the card has always shown.
+/// The text a tool panel renders for a call: the decoder's text blocks,
+/// embedded terminal output and session references in decoder order, with a
+/// failure's message appended on its own line. An explicit empty text block
+/// still counts as output (the historical `metadata.output: ""` rendered as an
+/// empty body, not as no output); a call with neither output nor an error has
+/// no output. File blocks render beside the panel, and unmodelled blocks plus
+/// the raw payload stay out.
 fn tool_output(call: &ToolCall, detail_failed: bool) -> Option<String> {
     let mut out = String::new();
     let mut has_output = false;

@@ -1820,6 +1820,10 @@ impl Backend for AcpClient {
         self.cancel_if_current(session_id, snapshot).await
     }
 
+    fn compact_supported(&self) -> bool {
+        false
+    }
+
     async fn compact(&self, _session_id: &str) -> BridgeResult<()> {
         Err(unsupported("ACP compaction is not available yet"))
     }
