@@ -106,6 +106,12 @@ async fn wait_pending_other_than(
     .await
 }
 
+fn immediate_delivery() -> super::super::transport::ResponseDelivery {
+    let (delivery, ack) = super::super::transport::ResponseDelivery::channel();
+    let _ = ack.send(Ok(()));
+    delivery
+}
+
 fn response_for<'a>(responses: &'a [Value], request_id: &str) -> &'a Value {
     responses
         .iter()
@@ -414,6 +420,69 @@ async fn process_death_makes_pending_permissions_unanswerable_and_respawn_resets
         "the stale request fails clearly rather than claiming success: {stale}"
     );
     assert!(stale.to_string().contains("older connection"), "{stale}");
+}
+
+/// Agent death between the liveness check and the reply's answer send must fail
+/// clearly instead of reporting a card-action success. The host seam pauses
+/// after removing the pending entry and before sending the answer oneshot, so
+/// the death lands in that exact window deterministically.
+#[tokio::test]
+async fn process_death_between_liveness_check_and_reply_send_fails_clearly() {
+    use std::sync::Arc;
+
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let params = permission_params(custom_options());
+    let mut args = script_args(&[("session/request_permission", params)]);
+    args.push("--session-capability".to_string());
+    args.push("list".to_string());
+    args.push("--die-on-method".to_string());
+    args.push("session/list".to_string());
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_perm_reply_death").await;
+    let pending = wait_pending(&client, 1).await;
+    let request_id = pending[0].request_id.clone();
+
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    {
+        let slot = client.attached.lock().await;
+        let host = Arc::clone(&slot.as_ref().expect("attached ACP agent").host);
+        *host.reply_gate.lock().expect("reply gate") = Some((reached_tx, release_rx));
+    }
+
+    let reply = client.reply_permission(&session, &request_id, "yes_once", None);
+    tokio::pin!(reply);
+    tokio::select! {
+        result = &mut reply => panic!("permission reply resolved before the gate: {result:?}"),
+        reached = reached_rx => reached.expect("reply reached the post-liveness gate"),
+    }
+
+    let _ = client
+        .list_sessions(SessionListQuery::default())
+        .await
+        .expect_err("the scripted agent dies on session/list");
+    release_tx.send(()).expect("release the permission reply gate");
+
+    let error = reply
+        .await
+        .expect_err("a reply the dead agent never received must not report success");
+    assert!(
+        !error.is_not_found(),
+        "connection loss is a clear failure, not a benign already-resolved 404: {error}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("not delivered")
+            && (message.contains("exited")
+                || message.contains("closed")
+                || message.contains("connection")
+                || message.contains("stdout")
+                || message.contains("dropped")),
+        "{message}"
+    );
 }
 
 #[tokio::test]
@@ -781,6 +850,7 @@ async fn cancel_before_permission_handler_registration_answers_cancelled() {
         "session/request_permission".to_string(),
         params.clone(),
         arrival,
+        immediate_delivery(),
     )
     .await
     .expect("late handler answers cancelled");
@@ -797,6 +867,7 @@ async fn cancel_before_permission_handler_registration_answers_cancelled() {
         "session/request_permission".to_string(),
         params,
         later_arrival,
+        immediate_delivery(),
     );
     tokio::pin!(later);
     tokio::select! {
@@ -808,6 +879,7 @@ async fn cancel_before_permission_handler_registration_answers_cancelled() {
     let mut pending = host.list_permissions(None);
     let request = pending.remove(0);
     host.reply_permission(&session_id, &request.request_id, "yes_once")
+        .await
         .expect("answer the later request");
     let result = later.await.expect("later handler result");
     assert_eq!(result, json!({ "outcome": "selected", "optionId": "yes_once" }));
@@ -850,6 +922,7 @@ async fn cancelled_late_permission_after_route_loss_answers_cancelled() {
         "session/request_permission".to_string(),
         params,
         arrival,
+        immediate_delivery(),
     )
     .await
     .expect("a cancelled request after route loss still answers cancelled");

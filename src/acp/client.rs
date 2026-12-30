@@ -1724,7 +1724,7 @@ impl Backend for AcpClient {
         _directory: Option<&str>,
     ) -> BridgeResult<()> {
         let host = self.answerable_permission_host(request_id).await?;
-        host.reply_permission(session_id, request_id, reply)
+        host.reply_permission(session_id, request_id, reply).await
     }
 
     async fn cancel_permission(
@@ -1734,7 +1734,7 @@ impl Backend for AcpClient {
         _directory: Option<&str>,
     ) -> BridgeResult<()> {
         let host = self.answerable_permission_host(request_id).await?;
-        host.cancel_permission(session_id, request_id)
+        host.cancel_permission(session_id, request_id).await
     }
 
     async fn list_permissions(&self, directory: Option<&str>) -> BridgeResult<Vec<PermissionRequest>> {
