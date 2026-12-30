@@ -13,8 +13,9 @@ use crate::feishu::card::budget::SurfaceBudget;
 use crate::feishu::card::clip;
 
 use super::delivery::{
-    Origin, RECEIPT_MAX_CHARS, Residue, ack_inline_card, already_handled_result, denied_receipt,
-    failed_result_card, handled_elsewhere_receipt, refresh_question_block, resolve_blocks, settle_ack,
+    Origin, RECEIPT_MAX_CHARS, Residue, ack_inline_card, already_handled_result, cancelled_receipt,
+    denied_receipt, failed_result_card, handled_elsewhere_receipt, refresh_question_block, resolve_blocks,
+    settle_ack,
 };
 use super::flow::RequestFlow;
 use super::kind::{DEFER_PIN_RELEASE_TIMEOUT_MS, question_surface};
@@ -918,14 +919,62 @@ pub(super) async fn reject_question_click(
     handles: &FlowHandles,
     click: &QuestionClick<'_>,
 ) -> Option<CardActionResult> {
+    question_reject_or_cancel_click(flow, handles, click, false).await
+}
+
+/// Explicit cancel of a form (ACP elicitation `cancel`), distinct from
+/// `reject`/`decline`. A URL consent card still goes through its own URL
+/// completion path; a form card cancels through the backend cancel seam even
+/// when no prompt is active (e.g. a request-scoped `session/set_title` form).
+pub(super) async fn cancel_question_click(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &QuestionClick<'_>,
+) -> Option<CardActionResult> {
+    if let Some(req) = flow.question_request(click.req_id).await
+        && req.is_url()
+    {
+        return url_elicitation_click(flow, handles, click).await;
+    }
+    question_reject_or_cancel_click(flow, handles, click, true).await
+}
+
+fn reject_or_cancel_fallback(inline: bool, cancel: bool) -> CardActionResult {
+    let mut r = if cancel {
+        result_card("🚫 已取消回答", "grey", "已取消回答 AI 的问题。")
+    } else {
+        result_card("🚫 已拒绝回答", "red", "已拒绝回答 AI 的问题。")
+    };
+    if inline {
+        r.card = None;
+    }
+    r
+}
+
+fn reject_or_cancel_result(cancel: bool) -> CardActionResult {
+    if cancel {
+        let mut r = result_card("🚫 已取消回答", "grey", "已取消回答 AI 的问题。");
+        r.toast = Some("已取消回答".to_string());
+        r
+    } else {
+        let mut r = result_card("🚫 已拒绝回答", "red", "已拒绝回答 AI 的问题。");
+        r.toast = Some("已拒绝回答".to_string());
+        r
+    }
+}
+
+async fn question_reject_or_cancel_click(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &QuestionClick<'_>,
+    cancel: bool,
+) -> Option<CardActionResult> {
     if flow.is_answered(&handles.requests, click.req_id).await {
-        return Some(flow.answered_result(click.req_id).await.unwrap_or_else(|| {
-            let mut r = result_card("🚫 已拒绝回答", "red", "已拒绝回答 AI 的问题。");
-            if click.inline {
-                r.card = None;
-            }
-            r
-        }));
+        return Some(
+            flow.answered_result(click.req_id)
+                .await
+                .unwrap_or_else(|| reject_or_cancel_fallback(click.inline, cancel)),
+        );
     }
     // #130: same gate as "answer" — a state-less click must not
     // blind-reply. Placed before the claim so a gated click leaves
@@ -939,16 +988,14 @@ pub(super) async fn reject_question_click(
     // Atomic claim: a click that loses the race re-serves the
     // winning result.
     if !flow.try_mark_answered(&handles.requests, click.req_id).await {
-        return Some(flow.answered_result(click.req_id).await.unwrap_or_else(|| {
-            let mut r = result_card("🚫 已拒绝回答", "red", "已拒绝回答 AI 的问题。");
-            if click.inline {
-                r.card = None;
-            }
-            r
-        }));
+        return Some(
+            flow.answered_result(click.req_id)
+                .await
+                .unwrap_or_else(|| reject_or_cancel_fallback(click.inline, cancel)),
+        );
     }
     // The claim does not pin the state: re-validate so a sweep
-    // racing the claim cannot reject against a vanished request.
+    // racing the claim cannot reject/cancel against a vanished request.
     if !flow.question_state_live(click.req_id).await {
         return Some(
             flow.missing_after_claim(&handles.requests, click.req_id, click.directory, click.inline)
@@ -964,12 +1011,9 @@ pub(super) async fn reject_question_click(
         click.req_id,
     )
     .await;
-    if let Some(r) = settle_question_reply(
-        flow,
-        &handles.cards,
-        &handles.requests,
-        click.req_id,
-        click.kind,
+    let result = if cancel {
+        cancel_question_scoped(&handles.backend, click.session_id, click.req_id, click.directory).await
+    } else {
         reply_question_scoped(
             &handles.backend,
             click.session_id,
@@ -978,7 +1022,15 @@ pub(super) async fn reject_question_click(
             click.directory,
             click.scope,
         )
-        .await,
+        .await
+    };
+    if let Some(r) = settle_question_reply(
+        flow,
+        &handles.cards,
+        &handles.requests,
+        click.req_id,
+        click.kind,
+        result,
         reservation,
         click.inline,
         click.host,
@@ -991,7 +1043,11 @@ pub(super) async fn reject_question_click(
     {
         return Some(r);
     }
-    tracing::info!("Question rejected: {}", click.req_id);
+    if cancel {
+        tracing::info!("Question cancelled: {}", click.req_id);
+    } else {
+        tracing::info!("Question rejected: {}", click.req_id);
+    }
     let cached = resolve_blocks(
         flow,
         &handles.cards,
@@ -1002,11 +1058,14 @@ pub(super) async fn reject_question_click(
             clicked: click.clicked,
         },
         &[click.req_id.to_string()],
-        Residue::PerBlock(&denied_receipt),
+        if cancel {
+            Residue::PerBlock(&cancelled_receipt)
+        } else {
+            Residue::PerBlock(&denied_receipt)
+        },
     )
     .await;
-    let mut r = result_card("🚫 已拒绝回答", "red", "已拒绝回答 AI 的问题。");
-    r.toast = Some("已拒绝回答".to_string());
+    let mut r = reject_or_cancel_result(cancel);
     settle_ack(
         &handles.cards,
         click.host,

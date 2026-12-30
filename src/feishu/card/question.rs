@@ -2,6 +2,7 @@ use serde_json::json;
 
 use crate::backend::types::UncollectableReason;
 
+use super::MAX_CARD_JSON_CHARS;
 use super::budget::SurfaceBudget;
 use super::clip;
 use super::sanitize::CardMarkdown;
@@ -427,7 +428,9 @@ pub(crate) const UNCOLLECTABLE_HEADER: &str = "❓ 无法在卡片上作答";
 /// the block: the standalone card passes an empty title because its header
 /// carries it, while an inline block shows both here. An
 /// `uncollectable` request renders its reason and a decline control only —
-/// never a field an answer could be typed into.
+/// never a field an answer could be typed into. Backends with a distinct
+/// cancel action (`supports_cancel`, ACP elicitation) also get an explicit
+/// cancel control beside the decline/reject control.
 #[allow(clippy::too_many_arguments)] // title, reason, routing, fields, display state
 pub fn question_elements(
     title: &str,
@@ -441,6 +444,7 @@ pub fn question_elements(
     open: usize,
     drafts: &[String],
     option_pages: &[usize],
+    supports_cancel: bool,
 ) -> Vec<serde_json::Value> {
     let mut md = super::sanitize::CardMarkdown::new();
     // The public question card keeps the semantic "cannot answer"; the
@@ -448,6 +452,7 @@ pub fn question_elements(
     question_elements_with(
         &mut md,
         "🚫 无法回答",
+        supports_cancel,
         title,
         uncollectable,
         request_id,
@@ -470,6 +475,7 @@ pub fn question_elements(
 fn question_elements_with(
     md: &mut super::sanitize::CardMarkdown,
     decline_label: &str,
+    supports_cancel: bool,
     title: &str,
     uncollectable: Option<UncollectableReason>,
     request_id: &str,
@@ -785,6 +791,9 @@ fn question_elements_with(
             session_id,
             directory,
         ));
+        if supports_cancel {
+            form.push(question_cancel_button(request_id, session_id, directory));
+        }
         // Feishu rejects a `form` that holds no DIRECT submit button (230099,
         // issue #1294): a Boolean / External / option-only block renders only
         // plain action buttons, and a `form` around them is the one shape the
@@ -815,6 +824,9 @@ fn question_elements_with(
             session_id,
             directory,
         ));
+        if supports_cancel {
+            elements.push(question_cancel_button(request_id, session_id, directory));
+        }
     }
 
     elements
@@ -1234,6 +1246,24 @@ fn question_reject_button(
     })
 }
 
+/// The explicit cancel control for a backend whose cancel action is distinct
+/// from decline (ACP form elicitation): it dispatches `cancel`, never
+/// `decline`, so the agent receives the matching ACP action.
+fn question_cancel_button(request_id: &str, session_id: &str, directory: &str) -> serde_json::Value {
+    json!({
+        "tag": "button",
+        "text": { "tag": "plain_text", "content": "取消" },
+        "type": "default",
+        "value": {
+            "action": "question",
+            "reply": "cancel",
+            "request_id": request_id,
+            "session_id": session_id,
+            "directory": directory,
+        },
+    })
+}
+
 /// The routing payload every per-question control carries: which request, which
 /// session (V2's session-scoped reply), the owning directory (ADR-0010) and
 /// which field the click answers.
@@ -1419,9 +1449,15 @@ fn custom_answer_label(raw: &str) -> String {
 /// The header of a URL-mode ACP elicitation consent card (ADR-0147).
 pub(crate) const URL_ELICITATION_HEADER: &str = "🔗 外部链接确认";
 /// Card-size budgets for agent-controlled URL elicitation text: a 25 KB
-/// message/URL must never push the card past Feishu's JSON limit.
+/// message/URL must never push the card past Feishu's JSON limit. The URL
+/// budget is large enough to show realistic signed URLs in full; longer URLs
+/// are rendered across bounded per-element chunks, clipped only well beyond
+/// what one card can carry.
 const URL_ELICITATION_TEXT_MAX_CHARS: usize = 1_000;
-const URL_ELICITATION_URL_MAX_CHARS: usize = 2_000;
+const URL_ELICITATION_URL_MAX_CHARS: usize = MAX_CARD_JSON_CHARS - 5_000;
+/// One markdown element stays under the observed 8,000 ASCII-character render
+/// limit; a URL longer than this is split across elements instead of clipped.
+const URL_ELICITATION_URL_CHUNK_CHARS: usize = 6_000;
 const URL_ELICITATION_HOST_MAX_CHARS: usize = 300;
 
 /// The full target host of a URL elicitation: host plus any explicit port, so
@@ -1497,11 +1533,32 @@ pub fn build_url_elicitation_card(
     let display_url = clip::clip(url).cut(SurfaceBudget::chars(URL_ELICITATION_URL_MAX_CHARS));
     // Code spans are opaque to Markdown and GFM bare-URL autolinking, so the
     // full URL stays visible without becoming clickable before explicit accept.
-    let escaped_url = neutralized_lines(&display_url);
-    elements.push(json!({
-        "tag": "markdown",
-        "content": format!("{host_line}\n\n**完整链接**：\n{escaped_url}"),
-    }));
+    // A long URL is split across safe chunks rather than clipped inside one
+    // oversized element.
+    let chunks = clip::clip(&display_url).split(SurfaceBudget::plain(URL_ELICITATION_URL_CHUNK_CHARS));
+    let link_label = if display_url == url {
+        "**完整链接**："
+    } else {
+        "**链接（超出卡片上限，末尾已省略）**："
+    };
+    if chunks.len() <= 1 {
+        let escaped_url = neutralized_lines(&display_url);
+        elements.push(json!({
+            "tag": "markdown",
+            "content": format!("{host_line}\n\n{link_label}\n{escaped_url}"),
+        }));
+    } else {
+        elements.push(json!({
+            "tag": "markdown",
+            "content": format!("{host_line}\n\n{link_label}"),
+        }));
+        for chunk in chunks {
+            elements.push(json!({
+                "tag": "markdown",
+                "content": neutralized_lines(&chunk),
+            }));
+        }
+    }
     let control = |label: &str, reply: &str, button_type: &str| {
         json!({
             "tag": "button",
@@ -1527,18 +1584,32 @@ pub fn build_url_elicitation_card(
 /// normalized) and budgeted; a URL too long to show in full is not made a
 /// clickable link with a different target.
 pub fn build_url_elicitation_accepted_card(url: &str) -> serde_json::Value {
-    let display_url = clip::clip(url).cut(SurfaceBudget::chars(URL_ELICITATION_URL_MAX_CHARS));
-    let link = if display_url == url {
-        super::sanitize::markdown_link(&display_url, url)
-    } else {
-        super::fenced_code(&display_url, None)
+    let render = |link: &str| {
+        let body = CardMarkdown::new().clean(&format!("已接受并打开外部链接请求：\n\n{link}"));
+        card_shell(
+            "✅ 已接受",
+            "green",
+            vec![json!({ "tag": "markdown", "content": body })],
+        )
     };
-    let body = CardMarkdown::new().clean(&format!("已接受并打开外部链接请求：\n\n{link}"));
-    card_shell(
-        "✅ 已接受",
-        "green",
-        vec![json!({ "tag": "markdown", "content": body })],
-    )
+    let fits = |card: &serde_json::Value| {
+        serde_json::to_string(card).is_ok_and(|json| json.len() <= MAX_CARD_JSON_CHARS)
+    };
+    let display_url = clip::clip(url).cut(SurfaceBudget::chars(URL_ELICITATION_URL_MAX_CHARS));
+    if display_url == url {
+        let card = render(&super::sanitize::markdown_link(&display_url, url));
+        if fits(&card) {
+            return card;
+        }
+        // A URL whose escaped label would overflow the card still gets a
+        // clickable link with its exact destination under a short label.
+        let card = render(&super::sanitize::markdown_link("打开链接", url));
+        if fits(&card) {
+            return card;
+        }
+    }
+    let link = super::fenced_code(&display_url, None);
+    render(&link)
 }
 
 /// The one-line summary a stale URL elicitation card carries.
@@ -1568,8 +1639,10 @@ pub fn url_elicitation_summary(req: &crate::backend::types::QuestionRequest) -> 
 
 /// Build the interactive question card (JSON 2.0): a header plus the question
 /// body elements from `question_elements`. V2 forms carry their own title; V1
-/// questions have none and get the generic header.
-#[allow(clippy::too_many_arguments)] // routing, fields, and the paint it renders
+/// questions have none and get the generic header. Backends with a distinct
+/// cancel action (`supports_cancel`, ACP elicitation) also get an explicit
+/// cancel control beside decline/reject.
+#[allow(clippy::too_many_arguments)] // routing, fields, and the paint it renders — #1596
 pub fn build_question_card(
     title: &str,
     request_id: &str,
@@ -1581,6 +1654,7 @@ pub fn build_question_card(
     open: usize,
     drafts: &[String],
     option_pages: &[usize],
+    supports_cancel: bool,
 ) -> serde_json::Value {
     let elements = question_elements(
         "",
@@ -1594,6 +1668,7 @@ pub fn build_question_card(
         open,
         drafts,
         option_pages,
+        supports_cancel,
     );
     let header = if title.is_empty() {
         "❓ AI 想问你".to_string()
@@ -1708,6 +1783,7 @@ pub fn build_location_form_card(
     let mut body = question_elements_with(
         &mut md,
         "🚫 取消",
+        false,
         "",
         uncollectable,
         &req.id,
@@ -1845,6 +1921,7 @@ pub fn build_uncollectable_card(
         0,
         &[],
         &[],
+        req.supports_cancel || req.is_request(),
     ));
     let header = match reason {
         Some(UncollectableReason::ActionRequired) => "❓ 需要在客户端处理",
@@ -1952,6 +2029,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let text = card.to_string();
         assert!(
@@ -2027,6 +2105,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let elements = form_elements(&card);
         assert!(
@@ -2063,6 +2142,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let form = &card["body"]["elements"][0];
         assert_eq!(form["tag"], "form", "one root-level form: {card}");
@@ -2117,6 +2197,7 @@ mod tests {
             0,
             &[],
             &[0],
+            false,
         );
         let answers = option_answers(&first);
         assert_eq!(answers.len(), MAX_OPTIONS_PER_QUESTION, "12 options on page 1");
@@ -2165,6 +2246,7 @@ mod tests {
             0,
             &[],
             &[1],
+            false,
         );
         let answers = option_answers(&second);
         assert_eq!(answers.len(), MAX_OPTIONS_PER_QUESTION);
@@ -2199,6 +2281,7 @@ mod tests {
             0,
             &[],
             &[99],
+            false,
         );
         let answers = option_answers(&card);
         assert_eq!(answers.len(), 8, "200 = 16*12 + 8: {card}");
@@ -2228,6 +2311,7 @@ mod tests {
             0,
             &[],
             &[1],
+            false,
         );
         assert!(option_answers(&card).is_empty(), "no option buttons: {card}");
         let text = card.to_string();
@@ -2249,6 +2333,7 @@ mod tests {
             0,
             &[],
             &[0],
+            false,
         );
         assert_eq!(
             count_tag(&card, "form"),
@@ -2287,6 +2372,7 @@ mod tests {
             0,
             &[],
             &[1, 2],
+            false,
         );
         let answers = option_answers(&card);
         assert!(answers.contains(&"/a12".to_string()));
@@ -2312,6 +2398,7 @@ mod tests {
             0,
             &[],
             &vec![0; n],
+            false,
         );
         let answers = option_answers(&card);
         assert_eq!(
@@ -2361,6 +2448,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let text = card.to_string();
         // Folded questions put their buttons inside panels, so count the
@@ -2413,6 +2501,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let text = first.to_string();
         assert!(text.contains("第 1/3 页 · 共 17 题"), "page 1 indicator: {text}");
@@ -2451,6 +2540,7 @@ mod tests {
             8,
             &[],
             &[],
+            false,
         );
         let text = second.to_string();
         assert!(text.contains("第 2/3 页 · 共 17 题"), "page 2 indicator: {text}");
@@ -2493,6 +2583,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let next = form_elements(&card)
             .iter()
@@ -2525,6 +2616,7 @@ mod tests {
             16,
             &[],
             &[],
+            false,
         );
         let prev = form_elements(&card)
             .iter()
@@ -2553,6 +2645,7 @@ mod tests {
             7,
             &[],
             &[],
+            false,
         );
         let elements = form_elements(&card);
         let input_at = elements
@@ -2597,6 +2690,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         assert_eq!(
             count_tag(&card, "form"),
@@ -2630,6 +2724,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let elements = all_elements(&card);
         // No typed input means no submit, and Feishu rejects a submit-less form
@@ -2732,6 +2827,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let form = &card["body"]["elements"][0];
         assert_eq!(form["tag"], "form", "one root-level form: {card}");
@@ -2780,6 +2876,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let elements = all_elements(&card);
         assert!(
@@ -2825,6 +2922,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let elements = form_elements(&card);
         // The per-question 确定该题 button commits the toggled selection.
@@ -2884,6 +2982,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let elements = form_elements(&card);
         let chip = elements
@@ -2949,6 +3048,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let elements = form_elements(&card);
         assert!(
@@ -2986,6 +3086,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let text = card.to_string();
         assert!(text.contains("已选：苹果"), "selection missing: {}", text);
@@ -3036,6 +3137,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let text = card.to_string();
         // The header is used as the per-question title so blocks read distinctly.
@@ -3230,6 +3332,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let text = serde_json::to_string(&elements).expect("elements serialize");
         assert!(text.contains("私密输入"), "the reason is shown: {text}");
@@ -3396,6 +3499,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let text = serde_json::to_string(&elements).expect("elements serialize");
         assert!(
@@ -4508,7 +4612,7 @@ mod tests {
             secret: true,
             ..Default::default()
         };
-        let card = build_question_card("", "req", "ses", &[secret], "/work", &[], &[], 0, &[], &[]);
+        let card = build_question_card("", "req", "ses", &[secret], "/work", &[], &[], 0, &[], &[], false);
         let json = card.to_string();
         assert!(
             !json.contains("\"tag\":\"input\""),
@@ -4705,6 +4809,7 @@ mod tests {
             0,
             &["x".into()],
             &[],
+            false,
         );
         assert_eq!(count_tag(&card, "form"), 1, "the typed box makes a form: {card}");
         let submit = all_elements(&card)
@@ -4729,6 +4834,7 @@ mod tests {
             0,
             &["x".into(), String::new()],
             &[],
+            false,
         );
         let skip_button = all_elements(&skip)
             .into_iter()
@@ -4740,6 +4846,132 @@ mod tests {
             "skip must stay a non-submit action: {skip_button}"
         );
         assert!(skip_button.get("name").is_none());
+    }
+
+    /// A valid URL longer than the old 2,000-character clip is shown in full
+    /// on the consent card as inert inline code, and accepted with a clickable
+    /// link whose destination keeps the whole URL, within the card budget.
+    #[test]
+    fn url_elicitation_long_valid_url_is_shown_in_full_and_linked_after_accept() {
+        let url = format!("https://good.test/{}", "a".repeat(2_500));
+        assert!(url.len() > 2_000);
+        let req = crate::backend::types::QuestionRequest {
+            id: "elic_long_valid".into(),
+            session_id: "ses_1".into(),
+            title: "长链接授权".into(),
+            url: Some(url.clone()),
+            ..Default::default()
+        };
+        let card = build_url_elicitation_card(&req, "/work");
+        assert_no_clickable_markdown(&card);
+        let text = card_text(&card);
+        assert!(
+            text.contains(&url),
+            "the full long URL is displayed for inspection: {text}"
+        );
+        assert!(
+            serde_json::to_string(&card).expect("card JSON").len() <= MAX_CARD_JSON_CHARS,
+            "the consent card stays inside the card budget"
+        );
+
+        let accepted = build_url_elicitation_accepted_card(&url);
+        let accepted_json = serde_json::to_string(&accepted).expect("accepted JSON");
+        assert!(
+            accepted_json.contains(&format!("[{url}]({url})")),
+            "the accepted card exposes the full long URL as a clickable link: {accepted_json}"
+        );
+        assert!(
+            accepted_json.len() <= MAX_CARD_JSON_CHARS,
+            "the accepted card stays inside the card budget: {}",
+            accepted_json.len()
+        );
+    }
+
+    /// URLs longer than one safe element are split across multiple inert code
+    /// spans instead of being clipped away.
+    #[test]
+    fn url_elicitation_very_long_valid_url_splits_across_elements() {
+        let url = format!("https://good.test/{}", "b".repeat(7_000));
+        let req = crate::backend::types::QuestionRequest {
+            id: "elic_long_split".into(),
+            session_id: "ses_1".into(),
+            title: "超长链接".into(),
+            url: Some(url.clone()),
+            ..Default::default()
+        };
+        let card = build_url_elicitation_card(&req, "/work");
+        assert_no_clickable_markdown(&card);
+        let contents = markdown_contents(&card);
+        assert!(
+            contents.len() > 2,
+            "the long URL is split across elements: {contents:?}"
+        );
+        let reconstructed: String = contents
+            .iter()
+            .filter(|content| content.contains('b'))
+            .flat_map(|content| content.chars())
+            .filter(|c| *c == 'b')
+            .collect();
+        assert_eq!(
+            reconstructed.len(),
+            7_000,
+            "every character of the URL remains displayed across chunks"
+        );
+        assert!(
+            serde_json::to_string(&card).expect("card JSON").len() <= MAX_CARD_JSON_CHARS,
+            "the split consent card stays inside the card budget"
+        );
+    }
+
+    /// An ACP form card carries distinct decline/reject and cancel controls;
+    /// the ordinary question card keeps its single reject control.
+    #[test]
+    fn acp_form_card_has_distinct_reject_and_cancel_controls() {
+        let card = build_question_card(
+            "",
+            "req",
+            "ses",
+            &[string_question(1)],
+            "/work",
+            &[None],
+            &[false],
+            0,
+            &[String::new()],
+            &[],
+            true,
+        );
+        let buttons = all_elements(&card);
+        let reject = buttons
+            .iter()
+            .find(|e| e["tag"] == "button" && e["value"]["reply"] == "reject")
+            .expect("decline/reject control");
+        let cancel = buttons
+            .iter()
+            .find(|e| e["tag"] == "button" && e["value"]["reply"] == "cancel")
+            .expect("explicit cancel control");
+        assert_eq!(reject["value"]["action"], "question");
+        assert_eq!(cancel["value"]["action"], "question");
+        assert_eq!(cancel["text"]["content"], "取消");
+
+        let plain = build_question_card(
+            "",
+            "req",
+            "ses",
+            &[string_question(1)],
+            "/work",
+            &[None],
+            &[false],
+            0,
+            &[String::new()],
+            &[],
+            false,
+        );
+        assert!(
+            !all_elements(&plain)
+                .iter()
+                .any(|e| e["tag"] == "button" && e["value"]["reply"] == "cancel"),
+            "non-cancel backends keep their single reject control"
+        );
     }
 
     /// An explicit default port in a URL's authority stays visible in the
@@ -4772,7 +5004,7 @@ mod tests {
             default_value: Some(crate::backend::types::FormValue::Text("conservative".into())),
             ..Default::default()
         };
-        let card = build_question_card("", "req", "ses", &[field], "/work", &[], &[], 0, &[], &[]);
+        let card = build_question_card("", "req", "ses", &[field], "/work", &[], &[], 0, &[], &[], false);
         let text = card_text(&card);
         assert!(text.contains("默认：conservative"), "{text}");
     }
@@ -4839,6 +5071,7 @@ mod tests {
                 0,
                 &[],
                 &[],
+                false,
             )
         };
 
@@ -4942,6 +5175,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         assert_eq!(count_tag(&card, "form"), 0, "no submit, no form: {card}");
         let labels = |card: &serde_json::Value| -> Vec<String> {
@@ -4987,6 +5221,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         assert_eq!(
             count_tag(&card, "form"),
@@ -5030,6 +5265,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         assert_eq!(
             count_tag(&card, "form"),
@@ -5108,6 +5344,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let text = card.to_string();
         assert!(
@@ -5189,6 +5426,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let elements = form_elements(&card);
         let panels: Vec<_> = elements
@@ -5268,6 +5506,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let elements = form_elements(&card);
         let panel = elements
@@ -5318,6 +5557,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let elements = form_elements(&card);
         let panel = elements
@@ -5371,6 +5611,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let elements = form_elements(&card);
         let submit = elements
@@ -5403,6 +5644,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let elements = form_elements(&card);
         let panels: Vec<_> = elements
@@ -5440,6 +5682,7 @@ mod tests {
             1,
             &["草稿一".to_string(), "草稿二".to_string()],
             &[],
+            false,
         );
         let elements = form_elements(&card);
         let input = elements
@@ -5489,6 +5732,7 @@ mod tests {
             0,
             &[String::new()],
             &[],
+            false,
         );
         let input = form_elements(&card)
             .iter()
@@ -5534,6 +5778,7 @@ mod tests {
             0,
             &[String::new(), String::new(), String::new()],
             &[],
+            false,
         );
         let mut submits: Vec<String> = all_elements(&card)
             .iter()
@@ -5594,6 +5839,7 @@ mod tests {
             0,
             &["12".to_string()],
             &[],
+            false,
         );
         let input = form_elements(&card)
             .iter()
@@ -5619,6 +5865,7 @@ mod tests {
             0,
             &[],
             &[],
+            false,
         );
         let elements = card["body"]["elements"].as_array().unwrap();
         assert!(

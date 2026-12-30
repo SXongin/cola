@@ -1809,6 +1809,7 @@ fn question_from_tool_input(input: &ToolInput) -> std::result::Result<QuestionRe
         server: None,
         message: None,
         url: None,
+        supports_cancel: false,
     })
 }
 

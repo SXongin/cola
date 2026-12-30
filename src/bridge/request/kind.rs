@@ -32,8 +32,8 @@ use super::permission_click::{
     resolve_permission_reply, settle_permission_reply,
 };
 use super::question_click::{
-    QuestionClick, answer_question_click, defer_question_click, open_question_click, option_page_click,
-    reject_question_click, submit_question_click, url_elicitation_click,
+    QuestionClick, answer_question_click, cancel_question_click, defer_question_click, open_question_click,
+    option_page_click, reject_question_click, submit_question_click, url_elicitation_click,
 };
 
 /// How long the 「稍后」 handler waits for its best-effort Message Pin release.
@@ -1324,6 +1324,7 @@ impl RequestKind for QuestionKind {
             paint.open,
             &paint.drafts,
             &paint.option_pages,
+            q.supports_cancel || q.is_request(),
         );
         cards
             .card_handles
@@ -1471,7 +1472,8 @@ impl RequestKind for QuestionKind {
             "submit" => submit_question_click(flow, handles, &click).await,
             "defer" => defer_question_click(flow, handles, &click).await,
             "reject" => reject_question_click(flow, handles, &click).await,
-            "accept" | "decline" | "cancel" => url_elicitation_click(flow, handles, &click).await,
+            "cancel" => cancel_question_click(flow, handles, &click).await,
+            "accept" | "decline" => url_elicitation_click(flow, handles, &click).await,
             _ => None,
         }
     }
@@ -1528,6 +1530,7 @@ pub(super) fn question_surface(
             paint.open,
             &paint.drafts,
             &paint.option_pages,
+            req.supports_cancel || req.is_request(),
         )
     };
     // A standalone question card names its Session (issue #815): a first

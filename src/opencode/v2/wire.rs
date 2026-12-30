@@ -571,6 +571,7 @@ impl RawForm {
             server: metadata.server,
             message: metadata.message,
             url: None,
+            supports_cancel: false,
         }
     }
 }

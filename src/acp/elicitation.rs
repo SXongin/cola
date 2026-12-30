@@ -55,12 +55,16 @@ enum FieldConstraint {
     Number {
         minimum: Option<f64>,
         maximum: Option<f64>,
+        values: Option<Vec<f64>>,
     },
     Integer {
         minimum: Option<i64>,
         maximum: Option<i64>,
+        values: Option<Vec<i64>>,
     },
-    Boolean,
+    Boolean {
+        values: Option<Vec<bool>>,
+    },
     Multiselect {
         values: Vec<String>,
         min_items: Option<usize>,
@@ -74,7 +78,7 @@ impl FieldConstraint {
             Self::String { .. } => FormFieldKind::String,
             Self::Number { .. } => FormFieldKind::Number,
             Self::Integer { .. } => FormFieldKind::Integer,
-            Self::Boolean => FormFieldKind::Boolean,
+            Self::Boolean { .. } => FormFieldKind::Boolean,
             Self::Multiselect { .. } => FormFieldKind::Multiselect,
         }
     }
@@ -257,51 +261,9 @@ fn parse_field(name: &str, raw: &Map<String, Value>, required: bool) -> Result<F
 
     let (constraint, options, custom, default_value) = match kind_name {
         "string" => parse_string_field(raw)?,
-        "number" => {
-            let minimum = optional_f64(raw, "minimum")?;
-            let maximum = optional_f64(raw, "maximum")?;
-            let default_value = match raw.get("default") {
-                None | Some(Value::Null) => None,
-                Some(value) => Some(FormValue::Number(
-                    value
-                        .as_f64()
-                        .filter(|number| number.is_finite())
-                        .ok_or_else(|| "number default must be a finite number".to_string())?,
-                )),
-            };
-            (
-                FieldConstraint::Number { minimum, maximum },
-                Vec::new(),
-                false,
-                default_value,
-            )
-        }
-        "integer" => {
-            let minimum = optional_i64(raw, "minimum")?;
-            let maximum = optional_i64(raw, "maximum")?;
-            let default_value = match raw.get("default") {
-                None | Some(Value::Null) => None,
-                Some(value) => Some(FormValue::Integer(
-                    value
-                        .as_i64()
-                        .ok_or_else(|| "integer default must be an integer".to_string())?,
-                )),
-            };
-            (
-                FieldConstraint::Integer { minimum, maximum },
-                Vec::new(),
-                false,
-                default_value,
-            )
-        }
-        "boolean" => {
-            let default_value = match raw.get("default") {
-                None | Some(Value::Null) => None,
-                Some(Value::Bool(value)) => Some(FormValue::Bool(*value)),
-                Some(_) => return Err("boolean default must be a boolean".to_string()),
-            };
-            (FieldConstraint::Boolean, Vec::new(), false, default_value)
-        }
+        "number" => parse_number_field(raw)?,
+        "integer" => parse_integer_field(raw)?,
+        "boolean" => parse_boolean_field(raw)?,
         "array" => parse_multiselect_field(raw)?,
         other => {
             return Err(format!(
@@ -324,6 +286,100 @@ fn parse_field(name: &str, raw: &Map<String, Value>, required: bool) -> Result<F
         secret,
     };
     Ok(FormField { info, constraint })
+}
+
+fn parse_number_field(
+    raw: &Map<String, Value>,
+) -> Result<(FieldConstraint, Vec<QuestionOption>, bool, Option<FormValue>), String> {
+    let minimum = optional_f64(raw, "minimum")?;
+    let maximum = optional_f64(raw, "maximum")?;
+    let values = parse_number_enum(raw)?;
+    let default_value = match raw.get("default") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(FormValue::Number(
+            value
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| "number default must be a finite number".to_string())?,
+        )),
+    };
+    if let Some(number) = default_value.as_ref().and_then(|value| match value {
+        FormValue::Number(number) => Some(*number),
+        _ => None,
+    }) && let Some(values) = &values
+        && !values.contains(&number)
+    {
+        return Err("number default is not one of the enum values".to_string());
+    }
+    Ok((
+        FieldConstraint::Number {
+            minimum,
+            maximum,
+            values,
+        },
+        Vec::new(),
+        false,
+        default_value,
+    ))
+}
+
+fn parse_integer_field(
+    raw: &Map<String, Value>,
+) -> Result<(FieldConstraint, Vec<QuestionOption>, bool, Option<FormValue>), String> {
+    let minimum = optional_i64(raw, "minimum")?;
+    let maximum = optional_i64(raw, "maximum")?;
+    let values = parse_integer_enum(raw)?;
+    let default_value = match raw.get("default") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(FormValue::Integer(
+            value
+                .as_i64()
+                .ok_or_else(|| "integer default must be an integer".to_string())?,
+        )),
+    };
+    if let Some(integer) = default_value.as_ref().and_then(|value| match value {
+        FormValue::Integer(integer) => Some(*integer),
+        _ => None,
+    }) && let Some(values) = &values
+        && !values.contains(&integer)
+    {
+        return Err("integer default is not one of the enum values".to_string());
+    }
+    Ok((
+        FieldConstraint::Integer {
+            minimum,
+            maximum,
+            values,
+        },
+        Vec::new(),
+        false,
+        default_value,
+    ))
+}
+
+fn parse_boolean_field(
+    raw: &Map<String, Value>,
+) -> Result<(FieldConstraint, Vec<QuestionOption>, bool, Option<FormValue>), String> {
+    let values = parse_boolean_enum(raw)?;
+    let default_value = match raw.get("default") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(FormValue::Bool(*value)),
+        Some(_) => return Err("boolean default must be a boolean".to_string()),
+    };
+    if let Some(flag) = default_value.as_ref().and_then(|value| match value {
+        FormValue::Bool(flag) => Some(*flag),
+        _ => None,
+    }) && let Some(values) = &values
+        && !values.contains(&flag)
+    {
+        return Err("boolean default is not one of the enum values".to_string());
+    }
+    Ok((
+        FieldConstraint::Boolean { values },
+        Vec::new(),
+        false,
+        default_value,
+    ))
 }
 
 fn parse_string_field(
@@ -468,6 +524,70 @@ fn parse_enum_options(raw: &Map<String, Value>) -> Result<Vec<QuestionOption>, S
     Ok(Vec::new())
 }
 
+fn parse_number_enum(raw: &Map<String, Value>) -> Result<Option<Vec<f64>>, String> {
+    let Some(enumerated) = raw.get("enum") else {
+        return Ok(None);
+    };
+    let entries = enumerated
+        .as_array()
+        .ok_or_else(|| "`enum` must be an array".to_string())?;
+    if entries.is_empty() {
+        return Err("number `enum` must list at least one value".to_string());
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            entry
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| "number `enum` entries must be finite numbers".to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+fn parse_integer_enum(raw: &Map<String, Value>) -> Result<Option<Vec<i64>>, String> {
+    let Some(enumerated) = raw.get("enum") else {
+        return Ok(None);
+    };
+    let entries = enumerated
+        .as_array()
+        .ok_or_else(|| "`enum` must be an array".to_string())?;
+    if entries.is_empty() {
+        return Err("integer `enum` must list at least one value".to_string());
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            entry
+                .as_i64()
+                .ok_or_else(|| "integer `enum` entries must be integers".to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+fn parse_boolean_enum(raw: &Map<String, Value>) -> Result<Option<Vec<bool>>, String> {
+    let Some(enumerated) = raw.get("enum") else {
+        return Ok(None);
+    };
+    let entries = enumerated
+        .as_array()
+        .ok_or_else(|| "`enum` must be an array".to_string())?;
+    if entries.is_empty() {
+        return Err("boolean `enum` must list at least one value".to_string());
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            entry
+                .as_bool()
+                .ok_or_else(|| "boolean `enum` entries must be booleans".to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
 fn optional_f64(object: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
     match object.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -518,85 +638,138 @@ fn validate_field_value(field: &FormField, value: &FormValue) -> Result<Value, S
             min_length,
             max_length,
             values,
-        } => {
-            let FormValue::Text(text) = value else {
-                return Err("expected a string".to_string());
-            };
-            if let Some(values) = values
-                && !values.contains(text)
-            {
-                return Err(format!("`{text}` is not one of the allowed values"));
-            }
-            let length = text.chars().count();
-            if min_length.is_some_and(|min| length < min) {
-                return Err(format!(
-                    "string is shorter than {} characters",
-                    min_length.unwrap()
-                ));
-            }
-            if max_length.is_some_and(|max| length > max) {
-                return Err(format!(
-                    "string is longer than {} characters",
-                    max_length.unwrap()
-                ));
-            }
-            Ok(Value::String(text.clone()))
-        }
-        FieldConstraint::Number { minimum, maximum } => {
-            let FormValue::Number(number) = value else {
-                return Err("expected a number".to_string());
-            };
-            if !number.is_finite() {
-                return Err("number must be finite".to_string());
-            }
-            if minimum.is_some_and(|min| *number < min) {
-                return Err(format!("number is below the minimum {minimum:?}"));
-            }
-            if maximum.is_some_and(|max| *number > max) {
-                return Err(format!("number is above the maximum {maximum:?}"));
-            }
-            form_value_json(value)
-        }
-        FieldConstraint::Integer { minimum, maximum } => {
-            let FormValue::Integer(integer) = value else {
-                return Err("expected an integer".to_string());
-            };
-            if minimum.is_some_and(|min| *integer < min) {
-                return Err(format!("integer is below the minimum {minimum:?}"));
-            }
-            if maximum.is_some_and(|max| *integer > max) {
-                return Err(format!("integer is above the maximum {maximum:?}"));
-            }
-            Ok(json!(integer))
-        }
-        FieldConstraint::Boolean => {
-            let FormValue::Bool(flag) = value else {
-                return Err("expected a boolean".to_string());
-            };
-            Ok(Value::Bool(*flag))
-        }
+        } => validate_string_value(*min_length, *max_length, values.as_deref(), value),
+        FieldConstraint::Number {
+            minimum,
+            maximum,
+            values,
+        } => validate_number_value(*minimum, *maximum, values.as_deref(), value),
+        FieldConstraint::Integer {
+            minimum,
+            maximum,
+            values,
+        } => validate_integer_value(*minimum, *maximum, values.as_deref(), value),
+        FieldConstraint::Boolean { values } => validate_boolean_value(values.as_deref(), value),
         FieldConstraint::Multiselect {
             values,
             min_items,
             max_items,
-        } => {
-            let FormValue::List(selected) = value else {
-                return Err("expected a list of strings".to_string());
-            };
-            for value in selected {
-                if !values.contains(value) {
-                    return Err(format!("`{value}` is not one of the allowed values"));
-                }
-            }
-            if min_items.is_some_and(|min| selected.len() < min) {
-                return Err(format!("expected at least {} selections", min_items.unwrap()));
-            }
-            if max_items.is_some_and(|max| selected.len() > max) {
-                return Err(format!("expected at most {} selections", max_items.unwrap()));
-            }
-            Ok(json!(selected))
+        } => validate_multiselect_value(values, *min_items, *max_items, value),
+    }
+}
+
+fn validate_string_value(
+    min_length: Option<usize>,
+    max_length: Option<usize>,
+    values: Option<&[String]>,
+    value: &FormValue,
+) -> Result<Value, String> {
+    let FormValue::Text(text) = value else {
+        return Err("expected a string".to_string());
+    };
+    if let Some(values) = values
+        && !values.contains(text)
+    {
+        return Err(format!("`{text}` is not one of the allowed values"));
+    }
+    let length = text.chars().count();
+    if min_length.is_some_and(|min| length < min) {
+        return Err(format!(
+            "string is shorter than {} characters",
+            min_length.unwrap()
+        ));
+    }
+    if max_length.is_some_and(|max| length > max) {
+        return Err(format!(
+            "string is longer than {} characters",
+            max_length.unwrap()
+        ));
+    }
+    Ok(Value::String(text.clone()))
+}
+
+fn validate_number_value(
+    minimum: Option<f64>,
+    maximum: Option<f64>,
+    values: Option<&[f64]>,
+    value: &FormValue,
+) -> Result<Value, String> {
+    let FormValue::Number(number) = value else {
+        return Err("expected a number".to_string());
+    };
+    if !number.is_finite() {
+        return Err("number must be finite".to_string());
+    }
+    if let Some(values) = values
+        && !values.contains(number)
+    {
+        return Err(format!("`{number}` is not one of the allowed values"));
+    }
+    if minimum.is_some_and(|min| *number < min) {
+        return Err(format!("number is below the minimum {minimum:?}"));
+    }
+    if maximum.is_some_and(|max| *number > max) {
+        return Err(format!("number is above the maximum {maximum:?}"));
+    }
+    form_value_json(value)
+}
+
+fn validate_integer_value(
+    minimum: Option<i64>,
+    maximum: Option<i64>,
+    values: Option<&[i64]>,
+    value: &FormValue,
+) -> Result<Value, String> {
+    let FormValue::Integer(integer) = value else {
+        return Err("expected an integer".to_string());
+    };
+    if let Some(values) = values
+        && !values.contains(integer)
+    {
+        return Err(format!("`{integer}` is not one of the allowed values"));
+    }
+    if minimum.is_some_and(|min| *integer < min) {
+        return Err(format!("integer is below the minimum {minimum:?}"));
+    }
+    if maximum.is_some_and(|max| *integer > max) {
+        return Err(format!("integer is above the maximum {maximum:?}"));
+    }
+    Ok(json!(integer))
+}
+
+fn validate_boolean_value(values: Option<&[bool]>, value: &FormValue) -> Result<Value, String> {
+    let FormValue::Bool(flag) = value else {
+        return Err("expected a boolean".to_string());
+    };
+    if let Some(values) = values
+        && !values.contains(flag)
+    {
+        return Err(format!("`{flag}` is not one of the allowed values"));
+    }
+    Ok(Value::Bool(*flag))
+}
+
+fn validate_multiselect_value(
+    values: &[String],
+    min_items: Option<usize>,
+    max_items: Option<usize>,
+    value: &FormValue,
+) -> Result<Value, String> {
+    let FormValue::List(selected) = value else {
+        return Err("expected a list of strings".to_string());
+    };
+    for value in selected {
+        if !values.contains(value) {
+            return Err(format!("`{value}` is not one of the allowed values"));
         }
     }
+    if min_items.is_some_and(|min| selected.len() < min) {
+        return Err(format!("expected at least {} selections", min_items.unwrap()));
+    }
+    if max_items.is_some_and(|max| selected.len() > max) {
+        return Err(format!("expected at most {} selections", max_items.unwrap()));
+    }
+    Ok(json!(selected))
 }
 
 /// Validate keyed answers against the form schema and build the JSON content

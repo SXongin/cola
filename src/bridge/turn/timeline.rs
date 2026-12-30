@@ -2694,6 +2694,7 @@ mod tests {
                 option_pages: vec![],
                 drafts: vec![String::new()],
                 asked_at,
+                supports_cancel: false,
             })
         };
 
@@ -2934,6 +2935,7 @@ mod tests {
                 open: 0,
                 option_pages: vec![],
                 drafts: vec![String::new()],
+                supports_cancel: false,
                 asked_at: Some(asked_at),
             })
         };
@@ -3013,6 +3015,7 @@ mod tests {
             open: 0,
             option_pages: vec![],
             drafts: vec![String::new()],
+            supports_cancel: false,
             asked_at: Some(5_000),
         }));
         let part = PartSource::at(MessageId::new("msg_v2"), 0);

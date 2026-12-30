@@ -617,6 +617,9 @@ pub(super) struct PendingQuestion {
     /// The unsubmitted text per question, seeded into the open box as
     /// `default_value`.
     pub(super) drafts: Vec<String>,
+    /// Backends with a distinct cancel action (ACP elicitation) also render an
+    /// explicit cancel control beside decline.
+    pub(super) supports_cancel: bool,
     /// The asking call's server time at surfacing (issue #1023); see
     /// [`PendingPermission::asked_at`].
     pub(super) asked_at: Option<i64>,
@@ -5101,6 +5104,7 @@ impl StreamAccumulator {
                         q.open,
                         &q.drafts,
                         &q.option_pages,
+                        q.supports_cancel,
                     ) {
                         builder = builder.with_element(el);
                     }
@@ -9056,6 +9060,7 @@ mod tests {
                 open: 0,
                 option_pages: vec![],
                 drafts: vec![String::new()],
+                supports_cancel: false,
                 asked_at: None,
             })
         };
@@ -9198,6 +9203,7 @@ mod tests {
             open: 0,
             option_pages: vec![],
             drafts: vec![String::new()],
+            supports_cancel: false,
             asked_at: None,
         })
     }
@@ -9228,6 +9234,7 @@ mod tests {
             open: 0,
             option_pages: vec![],
             drafts: vec![String::new()],
+            supports_cancel: false,
             asked_at: None,
         }));
         acc.add_interaction(InteractionBlock::Question(PendingQuestion {
@@ -9242,6 +9249,7 @@ mod tests {
             open: 0,
             option_pages: vec![],
             drafts: vec![String::new()],
+            supports_cancel: false,
             asked_at: None,
         }));
         let card = acc.build_card_unsplit().card.to_string();
@@ -9441,6 +9449,7 @@ mod tests {
             open: 0,
             option_pages: vec![],
             drafts: vec![String::new()],
+            supports_cancel: false,
             asked_at: None,
         }));
         assert!(acc.awaits_typed_answer(), "the box protects what the Host types");
@@ -9496,6 +9505,7 @@ mod tests {
             open: 0,
             option_pages: vec![],
             drafts: vec![String::new()],
+            supports_cancel: false,
             asked_at: None,
         }));
         assert!(acc.has_open_typed_answer());
@@ -9538,6 +9548,7 @@ mod tests {
                 open: 0,
                 option_pages: vec![],
                 drafts: vec![String::new()],
+                supports_cancel: false,
                 asked_at: None,
             })
         };
@@ -9603,6 +9614,7 @@ mod tests {
                 open: 0,
                 option_pages: vec![],
                 drafts: vec![String::new(); 2],
+                supports_cancel: false,
                 asked_at: None,
             })
         };
@@ -9650,6 +9662,7 @@ mod tests {
                 open,
                 option_pages: vec![],
                 drafts: vec![String::new(); 2],
+                supports_cancel: false,
                 asked_at: None,
             })
         };
@@ -9705,6 +9718,7 @@ mod tests {
             open: 0,
             option_pages: vec![],
             drafts: vec![String::new()],
+            supports_cancel: false,
             asked_at: None,
         });
         acc.add_interaction(question);
@@ -9868,6 +9882,7 @@ mod tests {
             open: 0,
             option_pages: vec![],
             drafts: vec![String::new()],
+            supports_cancel: false,
             asked_at: Some(asked_at),
         })
     }
@@ -10495,6 +10510,7 @@ mod tests {
                 open: 0,
                 option_pages: vec![],
                 drafts: vec![String::new()],
+                supports_cancel: false,
                 asked_at: None,
             })
         };
