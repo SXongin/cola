@@ -20,7 +20,7 @@ use crate::error::BridgeError;
 use super::paths::RootSet;
 use super::session::AcpSessionStore;
 use super::terminal::{HostTerminals, TerminalCreate};
-use super::transport::RpcError;
+use super::transport::{RequestArrival, RequestHandler, RpcError};
 
 /// What an agent-driven permission request's JSON-RPC handler receives back.
 enum AgentPermissionAnswer {
@@ -49,6 +49,10 @@ struct Confirmations {
     /// at transport arrival, so a handler that registers after the cancel still
     /// answers `cancelled` instead of leaving a stale pending entry.
     cancel_epochs: HashMap<String, u64>,
+    /// The same cancelled epoch recorded by wire Session id, so a late
+    /// handler whose route was already detached/abandoned still answers
+    /// `cancelled` instead of failing session resolution.
+    wire_cancel_epochs: HashMap<String, u64>,
 }
 
 /// A random namespace for one ACP Agent Client connection. Cola persists
@@ -67,6 +71,7 @@ pub(crate) struct AcpHost {
     generation: u64,
     nonce: String,
     confirmations: Mutex<Confirmations>,
+    cancel_clock: AtomicU64,
     next_confirmation: AtomicU64,
     terminals: HostTerminals,
 }
@@ -78,6 +83,7 @@ impl AcpHost {
             generation,
             nonce: nonce.to_string(),
             confirmations: Mutex::new(Confirmations::default()),
+            cancel_clock: AtomicU64::new(0),
             next_confirmation: AtomicU64::new(0),
             terminals: HostTerminals::new(generation),
         }
@@ -91,39 +97,33 @@ impl AcpHost {
             || request_id.starts_with(&format!("acp-host-{}-{}-", self.nonce, self.generation))
     }
 
-    /// Stamp a `session/request_permission` frame's arrival with the Session's
-    /// current cancellation epoch. Called synchronously by the transport before
-    /// the async handler is spawned.
-    pub(crate) fn request_arrival_epoch(&self, method: &str, params: &Value) -> u64 {
+    /// Stamp a `session/request_permission` frame's arrival at the transport
+    /// frame receipt. The atomic clock is read FIRST, before any Session
+    /// lookup or lock, so a concurrent cancellation can never be overtaken by
+    /// a lookup between the arrival stamp and the cancellation epoch.
+    pub(crate) fn request_arrival_epoch(&self, method: &str, params: &Value) -> RequestArrival {
         if method != "session/request_permission" {
-            return 0;
+            return RequestArrival::default();
         }
-        let Some(wire_id) = params
+        let epoch = self.cancel_clock.load(Ordering::SeqCst);
+        let wire_session_id = params
             .get("sessionId")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
-        else {
-            return 0;
-        };
-        let Some((session_id, _)) = self.sessions.neutral_for_wire(self.generation, wire_id) else {
-            return 0;
-        };
-        self.confirmations
-            .lock()
-            .expect("acp host confirmations")
-            .cancel_epochs
-            .get(&session_id)
-            .copied()
-            .unwrap_or(0)
+            .map(str::to_string);
+        RequestArrival {
+            epoch,
+            wire_session_id,
+        }
     }
 
-    /// Answer one agent-initiated request with the arrival epoch captured by
+    /// Answer one agent-initiated request with the arrival stamp captured by
     /// the transport, so a cancellation before handler registration is not lost.
     pub(crate) async fn handle_request_at(
         &self,
         method: &str,
         params: Value,
-        arrival_epoch: u64,
+        arrival: RequestArrival,
     ) -> Result<Value, RpcError> {
         if self.confirmations.lock().expect("acp host confirmations").closed {
             return Err(RpcError::failed("ACP host is shutting down"));
@@ -136,14 +136,15 @@ impl AcpHost {
             "terminal/wait_for_exit" => self.terminal_wait_for_exit(&params).await,
             "terminal/kill" => self.terminal_kill(&params).await,
             "terminal/release" => self.terminal_release(&params).await,
-            "session/request_permission" => self.request_permission(&params, arrival_epoch).await,
+            "session/request_permission" => self.request_permission(&params, arrival).await,
             other => Err(RpcError::method_not_found(other)),
         }
     }
 
-    /// Answer one agent-initiated request using the arrival epoch derived at
-    /// the moment this helper is called. The transport uses
-    /// [`Self::handle_request_at`] with its pre-spawn stamp.
+    /// Direct test/helper entry point: derive the arrival stamp at the moment
+    /// of the call, matching a caller that has just received the frame. The
+    /// transport always uses [`Self::handle_request_at`] with its pre-spawn
+    /// stamp captured by [`Self::request_arrival_epoch`].
     pub(crate) async fn handle_request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let arrival = self.request_arrival_epoch(method, &params);
         self.handle_request_at(method, params, arrival).await
@@ -256,8 +257,11 @@ impl AcpHost {
     pub(crate) fn cancel_session_permissions(&self, session_id: &str) -> usize {
         let drained: Vec<PendingPermission> = {
             let mut state = self.confirmations.lock().expect("acp host confirmations");
-            let epoch = state.cancel_epochs.entry(session_id.to_string()).or_insert(0);
-            *epoch = epoch.wrapping_add(1);
+            let epoch = self.cancel_clock.fetch_add(1, Ordering::SeqCst) + 1;
+            state.cancel_epochs.insert(session_id.to_string(), epoch);
+            if let Some((wire_id, _)) = self.sessions.identity(session_id) {
+                state.wire_cancel_epochs.insert(wire_id, epoch);
+            }
             let ids: Vec<String> = state
                 .pending
                 .iter()
@@ -292,11 +296,27 @@ impl AcpHost {
         self.terminals.shutdown_all().await;
     }
 
-    async fn request_permission(&self, params: &Value, arrival_epoch: u64) -> Result<Value, RpcError> {
+    async fn request_permission(&self, params: &Value, arrival: RequestArrival) -> Result<Value, RpcError> {
         let object = params
             .as_object()
             .ok_or_else(|| RpcError::invalid_params("params must be a JSON object"))?;
-        let (session_id, _cwd) = self.session_context(params)?;
+        let wire_id = object
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| RpcError::invalid_params("missing string `sessionId`"))?;
+        if self.wire_cancelled_since(wire_id, arrival.epoch) {
+            return Ok(json!({ "outcome": "cancelled" }));
+        }
+        let (session_id, _cwd) = match self.session_context(params) {
+            Ok(context) => context,
+            Err(error) => {
+                if self.wire_cancelled_since(wire_id, arrival.epoch) {
+                    return Ok(json!({ "outcome": "cancelled" }));
+                }
+                return Err(error);
+            }
+        };
         let options = parse_permission_options(object.get("options"))?;
         let tool_call = object
             .get("toolCall")
@@ -342,8 +362,9 @@ impl AcpHost {
             if state.closed {
                 return Err(RpcError::failed("ACP host is shutting down"));
             }
-            let current_epoch = state.cancel_epochs.get(&session_id).copied().unwrap_or(0);
-            if current_epoch > arrival_epoch {
+            let neutral_epoch = state.cancel_epochs.get(&session_id).copied().unwrap_or(0);
+            let wire_epoch = state.wire_cancel_epochs.get(wire_id).copied().unwrap_or(0);
+            if neutral_epoch.max(wire_epoch) > arrival.epoch {
                 return Ok(json!({ "outcome": "cancelled" }));
             }
             state.pending.insert(
@@ -363,6 +384,11 @@ impl AcpHost {
                 "ACP permission request was cancelled before an answer",
             )),
         }
+    }
+
+    fn wire_cancelled_since(&self, wire_id: &str, arrival_epoch: u64) -> bool {
+        let state = self.confirmations.lock().expect("acp host confirmations");
+        state.wire_cancel_epochs.get(wire_id).copied().unwrap_or(0) > arrival_epoch
     }
 
     fn session_context(&self, params: &Value) -> Result<(String, String), RpcError> {
@@ -612,6 +638,26 @@ impl AcpHost {
             .release(terminal_id, &session_id)
             .await
             .map_err(RpcError::failed)
+    }
+}
+
+/// Build the transport handler pair for one ACP host: arrival stamps are
+/// captured synchronously before the async handler is spawned.
+pub(crate) fn request_handler(host: Arc<AcpHost>) -> RequestHandler {
+    let arrival_host = Arc::clone(&host);
+    let handle_host = host;
+    RequestHandler {
+        arrival: Arc::new(move |method, params| arrival_host.request_arrival_epoch(method, params)),
+        handle: Arc::new(move |_id, method, params, arrival| {
+            let host = Arc::clone(&handle_host);
+            Box::pin(async move {
+                if method == "session/request_permission" {
+                    host.handle_request_at(&method, params, arrival).await
+                } else {
+                    host.handle_request(&method, params).await
+                }
+            })
+        }),
     }
 }
 
