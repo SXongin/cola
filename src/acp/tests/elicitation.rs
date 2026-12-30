@@ -101,6 +101,20 @@ fn bridge_form_params() -> Value {
     })
 }
 
+fn markdown_link_destination(markdown: &str) -> String {
+    let start = markdown.find("](").expect("explicit link") + 2;
+    let mut out = String::new();
+    let mut chars = markdown[start..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.push(chars.next().expect("escaped destination character")),
+            ')' => return out,
+            other => out.push(other),
+        }
+    }
+    panic!("unterminated link destination in {markdown:?}");
+}
+
 fn url_params(elicitation_id: &str, message: &str) -> Value {
     json!({
         "sessionId": "{{sessionId}}",
@@ -1005,6 +1019,72 @@ async fn url_elicitation_consent_card_shows_host_and_url_and_accept_returns_link
         "{responses:?}"
     );
     assert!(client.list_questions(None).await.expect("list").is_empty());
+}
+
+#[tokio::test]
+async fn url_elicitation_preserves_reserved_characters_in_open_and_accepted_link() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let raw = "https://auth.example.test/a(b)/c?next=[x]&tick=`t`";
+    let normalized = url::Url::parse(raw).expect("valid URL").as_str().to_string();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "url",
+        "elicitationId": "reserved-url-1",
+        "url": raw,
+        "message": "保留字符授权"
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[("chat_own", &session, &project_text)],
+    )
+    .await;
+    trigger(&client, &session, "msg_reserved_url").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    assert_eq!(pending[0].url.as_deref(), Some(normalized.as_str()));
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_own").await;
+    let card = &cards[0];
+    let accept = card_buttons(card)
+        .into_iter()
+        .find(|button| button["value"]["reply"] == json!("accept"))
+        .expect("accept control");
+    assert_eq!(
+        accept["behaviors"][0],
+        json!({ "type": "open_url", "default_url": normalized }),
+        "consent accept opens the exact normalized URL: {accept}"
+    );
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("standalone consent record")
+        .message_id
+        .clone();
+    let result = app
+        .host_action_on_message(button_with_reply(card, "accept"), &message_id)
+        .await
+        .expect("accept click");
+    let result_text = result.card.as_ref().map(card_text).unwrap_or_default();
+    assert_eq!(
+        markdown_link_destination(&result_text),
+        normalized,
+        "the accepted card link targets the exact normalized URL: {result_text}"
+    );
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "accept" }),
+        "{responses:?}"
+    );
 }
 
 #[tokio::test]
