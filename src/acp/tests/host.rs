@@ -14,6 +14,17 @@ use crate::backend::{Backend, ServerLifecycle};
 use super::agent::{FakeAcpAgent, config_with_args};
 use super::wait_until;
 
+async fn handle_request(
+    host: &super::super::host::AcpHost,
+    method: &str,
+    params: Value,
+) -> Result<Value, super::super::transport::RpcError> {
+    let arrival = host.request_arrival_epoch(method, &params);
+    let (delivery, ack) = super::super::transport::ResponseDelivery::channel();
+    let _ = ack.send(Ok(()));
+    host.handle_request_at(method, params, arrival, delivery).await
+}
+
 fn script_args(requests: &[(&str, Value)]) -> Vec<String> {
     let mut args = Vec::new();
     for (method, params) in requests {
@@ -467,18 +478,18 @@ async fn terminal_control_enforces_session_ownership() {
         .expect("session b");
     let host = Arc::new(AcpHost::with_nonce(store, 20, "test-nonce"));
 
-    let created = host
-        .handle_request(
-            "terminal/create",
-            json!({
-                "sessionId": "session-a",
-                "command": "sh",
-                "args": ["-c", "printf secret; exec sleep 30"],
-                "cwd": cwd,
-            }),
-        )
-        .await
-        .expect("create terminal for session a");
+    let created = handle_request(
+        &host,
+        "terminal/create",
+        json!({
+            "sessionId": "session-a",
+            "command": "sh",
+            "args": ["-c", "printf secret; exec sleep 30"],
+            "cwd": cwd,
+        }),
+    )
+    .await
+    .expect("create terminal for session a");
     let terminal_id = created["terminalId"].as_str().expect("terminal id").to_string();
 
     let output_params = |session: &str| {
@@ -493,8 +504,7 @@ async fn terminal_control_enforces_session_ownership() {
         "terminal/kill",
         "terminal/release",
     ] {
-        let error = host
-            .handle_request(method, output_params("session-b"))
+        let error = handle_request(&host, method, output_params("session-b"))
             .await
             .expect_err("session b must not control session a's terminal");
         assert!(
@@ -508,7 +518,7 @@ async fn terminal_control_enforces_session_ownership() {
         let host = Arc::clone(&pending_host);
         let params = output_params("session-a");
         async move {
-            let value = host.handle_request("terminal/output", params).await.ok()?;
+            let value = handle_request(&host, "terminal/output", params).await.ok()?;
             let text = value["output"].as_str()?;
             text.contains("secret").then_some(value)
         }
@@ -516,11 +526,10 @@ async fn terminal_control_enforces_session_ownership() {
     .await;
     assert!(output["output"].as_str().unwrap_or_default().contains("secret"));
 
-    host.handle_request("terminal/kill", output_params("session-a"))
+    handle_request(&host, "terminal/kill", output_params("session-a"))
         .await
         .expect("session a can kill its terminal");
-    let exited = host
-        .handle_request("terminal/wait_for_exit", output_params("session-a"))
+    let exited = handle_request(&host, "terminal/wait_for_exit", output_params("session-a"))
         .await
         .expect("session a wait_for_exit");
     assert!(
@@ -528,8 +537,7 @@ async fn terminal_control_enforces_session_ownership() {
             || exited.get("signal").and_then(Value::as_str).is_some(),
         "{exited}"
     );
-    let after_kill = host
-        .handle_request("terminal/output", output_params("session-a"))
+    let after_kill = handle_request(&host, "terminal/output", output_params("session-a"))
         .await
         .expect("session a output after kill");
     assert!(
@@ -538,11 +546,11 @@ async fn terminal_control_enforces_session_ownership() {
             .unwrap_or_default()
             .contains("secret")
     );
-    host.handle_request("terminal/release", output_params("session-a"))
+    handle_request(&host, "terminal/release", output_params("session-a"))
         .await
         .expect("session a can release its terminal");
     assert!(
-        host.handle_request("terminal/output", output_params("session-a"))
+        handle_request(&host, "terminal/output", output_params("session-a"))
             .await
             .is_err(),
         "released terminal id is invalid"
@@ -1108,18 +1116,18 @@ async fn terminal_exited_leader_holds_pgid_until_release() {
         .insert("session-a".to_string(), cwd.clone(), 20, 1)
         .expect("session");
     let host = Arc::new(AcpHost::with_nonce(store, 20, "test-nonce"));
-    let created = host
-        .handle_request(
-            "terminal/create",
-            json!({
-                "sessionId": "session-a",
-                "command": "sh",
-                "args": ["-c", "echo $$; exit 0"],
-                "cwd": cwd,
-            }),
-        )
-        .await
-        .expect("create terminal");
+    let created = handle_request(
+        &host,
+        "terminal/create",
+        json!({
+            "sessionId": "session-a",
+            "command": "sh",
+            "args": ["-c", "echo $$; exit 0"],
+            "cwd": cwd,
+        }),
+    )
+    .await
+    .expect("create terminal");
     let terminal_id = created["terminalId"].as_str().expect("terminal id").to_string();
     let params = || {
         json!({
@@ -1127,13 +1135,11 @@ async fn terminal_exited_leader_holds_pgid_until_release() {
             "terminalId": terminal_id,
         })
     };
-    let exited = host
-        .handle_request("terminal/wait_for_exit", params())
+    let exited = handle_request(&host, "terminal/wait_for_exit", params())
         .await
         .expect("terminal wait_for_exit");
     assert_eq!(exited["exitCode"], json!(0), "{exited}");
-    let output = host
-        .handle_request("terminal/output", params())
+    let output = handle_request(&host, "terminal/output", params())
         .await
         .expect("terminal output");
     let pid: i32 = output["output"]
@@ -1151,7 +1157,7 @@ async fn terminal_exited_leader_holds_pgid_until_release() {
         Some("Z"),
         "exited leader must stay unreaped until release: {stat}"
     );
-    host.handle_request("terminal/release", params())
+    handle_request(&host, "terminal/release", params())
         .await
         .expect("terminal release");
     super::wait_pid_gone(pid).await;
@@ -1910,16 +1916,16 @@ async fn host_shutdown_rejects_after_sweep_terminal_create_and_fails_confirmatio
     let write_target = outside.join("write.txt");
     let pending_host = Arc::clone(&host);
     let pending_write = tokio::spawn(async move {
-        pending_host
-            .handle_request(
-                "fs/write_text_file",
-                json!({
-                    "sessionId": "wire-session",
-                    "path": write_target.to_string_lossy(),
-                    "content": "blocked",
-                }),
-            )
-            .await
+        handle_request(
+            &pending_host,
+            "fs/write_text_file",
+            json!({
+                "sessionId": "wire-session",
+                "path": write_target.to_string_lossy(),
+                "content": "blocked",
+            }),
+        )
+        .await
     });
     wait_until("pending host confirmation", || async {
         (host.list_permissions(None).len() == 1).then_some(())
@@ -1935,18 +1941,18 @@ async fn host_shutdown_rejects_after_sweep_terminal_create_and_fails_confirmatio
     assert!(!outside.join("write.txt").exists());
 
     let marker = dir.path().join("terminal-after-sweep");
-    let error = host
-        .handle_request(
-            "terminal/create",
-            json!({
-                "sessionId": "wire-session",
-                "command": "sh",
-                "args": ["-c", format!("echo spawned > '{}'; sleep 30", marker.display())],
-                "cwd": project.to_string_lossy(),
-            }),
-        )
-        .await
-        .expect_err("terminal/create after shutdown must fail");
+    let error = handle_request(
+        &host,
+        "terminal/create",
+        json!({
+            "sessionId": "wire-session",
+            "command": "sh",
+            "args": ["-c", format!("echo spawned > '{}'; sleep 30", marker.display())],
+            "cwd": project.to_string_lossy(),
+        }),
+    )
+    .await
+    .expect_err("terminal/create after shutdown must fail");
     assert!(error.message.contains("shutting down"), "{error:?}");
     assert!(!marker.exists(), "no child may be spawned after shutdown");
 }

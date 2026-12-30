@@ -20,7 +20,7 @@ use crate::error::BridgeError;
 use super::paths::RootSet;
 use super::session::AcpSessionStore;
 use super::terminal::{HostTerminals, TerminalCreate};
-use super::transport::{RequestArrival, RequestHandler, RpcError};
+use super::transport::{RequestArrival, RequestHandler, ResponseDelivery, RpcError};
 
 /// What an agent-driven permission request's JSON-RPC handler receives back.
 enum AgentPermissionAnswer {
@@ -38,6 +38,9 @@ enum PermissionResponder {
 struct PendingPermission {
     request: PermissionRequest,
     responder: PermissionResponder,
+    /// Resolves once the transport writer has flushed this request's JSON-RPC
+    /// response to the agent (or failed on process/connection loss).
+    delivery: ResponseDelivery,
 }
 
 #[derive(Default)]
@@ -74,6 +77,11 @@ pub(crate) struct AcpHost {
     cancel_clock: AtomicU64,
     next_confirmation: AtomicU64,
     terminals: HostTerminals,
+    /// Optional test seam: pauses a permission reply after the pending entry
+    /// has been removed and before its answer oneshot is sent, so a test can
+    /// kill the agent in that exact window deterministically. `None` in
+    /// production.
+    pub(crate) reply_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
 impl AcpHost {
@@ -86,7 +94,17 @@ impl AcpHost {
             cancel_clock: AtomicU64::new(0),
             next_confirmation: AtomicU64::new(0),
             terminals: HostTerminals::new(generation),
+            reply_gate: Mutex::new(None),
         }
+    }
+
+    async fn pause_after_permission_removal(&self) {
+        let gate = self.reply_gate.lock().expect("acp reply gate").take();
+        let Some((reached, release)) = gate else {
+            return;
+        };
+        let _ = reached.send(());
+        let _ = release.await;
     }
 
     /// Whether `request_id` was minted by this exact connection generation.
@@ -117,30 +135,22 @@ impl AcpHost {
         method: &str,
         params: Value,
         arrival: RequestArrival,
+        delivery: ResponseDelivery,
     ) -> Result<Value, RpcError> {
         if self.confirmations.lock().expect("acp host confirmations").closed {
             return Err(RpcError::failed("ACP host is shutting down"));
         }
         match method {
-            "fs/read_text_file" => self.read_text_file(&params).await,
-            "fs/write_text_file" => self.write_text_file(&params).await,
-            "terminal/create" => self.terminal_create(&params).await,
+            "fs/read_text_file" => self.read_text_file(&params, delivery).await,
+            "fs/write_text_file" => self.write_text_file(&params, delivery).await,
+            "terminal/create" => self.terminal_create(&params, delivery).await,
             "terminal/output" => self.terminal_output(&params).await,
             "terminal/wait_for_exit" => self.terminal_wait_for_exit(&params).await,
             "terminal/kill" => self.terminal_kill(&params).await,
             "terminal/release" => self.terminal_release(&params).await,
-            "session/request_permission" => self.request_permission(&params, arrival).await,
+            "session/request_permission" => self.request_permission(&params, arrival, delivery).await,
             other => Err(RpcError::method_not_found(other)),
         }
-    }
-
-    /// Direct test/helper entry point: derive the arrival stamp at the moment
-    /// of the call, matching a caller that has just received the frame. The
-    /// transport always uses [`Self::handle_request_at`] with its pre-spawn
-    /// stamp captured by [`Self::request_arrival_epoch`].
-    pub(crate) async fn handle_request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        let arrival = self.request_arrival_epoch(method, &params);
-        self.handle_request_at(method, params, arrival).await
     }
 
     pub(crate) fn list_permissions(&self, directory: Option<&str>) -> Vec<PermissionRequest> {
@@ -170,78 +180,89 @@ impl AcpHost {
     /// Answer one pending permission with an offered option id. A host
     /// confirmation maps the option to allow/deny; an agent permission replies
     /// the exact id through ACP's selected outcome.
-    pub(crate) fn reply_permission(
+    pub(crate) async fn reply_permission(
         &self,
         session_id: &str,
         request_id: &str,
         reply: &str,
     ) -> Result<(), BridgeError> {
-        let mut confirmations = self.confirmations.lock().expect("acp host confirmations");
-        if confirmations.closed {
-            return Err(unanswerable_permission(request_id));
-        }
-        let Some(pending) = confirmations.pending.get(request_id) else {
-            return Err(not_pending(request_id));
+        let (option, pending) = {
+            let mut confirmations = self.confirmations.lock().expect("acp host confirmations");
+            if confirmations.closed {
+                return Err(unanswerable_permission(request_id));
+            }
+            let Some(pending) = confirmations.pending.get(request_id) else {
+                return Err(not_pending(request_id));
+            };
+            if let Some(expected) = pending.request.session_id.as_deref()
+                && expected != session_id
+            {
+                return Err(BridgeError::NotFound(format!(
+                    "ACP permission request `{request_id}` does not belong to session `{session_id}`"
+                )));
+            }
+            let option = pending
+                .request
+                .options
+                .iter()
+                .find(|option| option.option_id == reply)
+                .cloned()
+                .ok_or_else(|| BridgeError::Client {
+                    client: "acp",
+                    detail: format!("unknown permission reply `{reply}` for ACP permission request"),
+                })?;
+            let Some(pending) = confirmations.pending.remove(request_id) else {
+                return Err(not_pending(request_id));
+            };
+            (option, pending)
         };
-        if let Some(expected) = pending.request.session_id.as_deref()
-            && expected != session_id
-        {
-            return Err(BridgeError::NotFound(format!(
-                "ACP permission request `{request_id}` does not belong to session `{session_id}`"
-            )));
-        }
-        let option = pending
-            .request
-            .options
-            .iter()
-            .find(|option| option.option_id == reply)
-            .cloned()
-            .ok_or_else(|| BridgeError::Client {
-                client: "acp",
-                detail: format!("unknown permission reply `{reply}` for ACP permission request"),
-            })?;
-        let Some(pending) = confirmations.pending.remove(request_id) else {
-            return Err(not_pending(request_id));
-        };
-        drop(confirmations);
+        self.pause_after_permission_removal().await;
         match pending.responder {
             PermissionResponder::Host(answer) => answer.send(option.kind.is_allow()).map_err(|_| {
                 BridgeError::NotFound(format!(
                     "ACP permission request `{request_id}` is no longer waiting for an answer"
                 ))
-            }),
+            })?,
             PermissionResponder::Agent(answer) => answer
                 .send(AgentPermissionAnswer::Selected(option.option_id))
                 .map_err(|_| {
                     BridgeError::NotFound(format!(
                         "ACP permission request `{request_id}` is no longer waiting for an answer"
                     ))
-                }),
+                })?,
         }
+        await_permission_delivery(request_id, pending.delivery).await
     }
 
     /// Cancel one pending permission without selecting an option id. ACP's
     /// agent permission responds with the protocol's cancelled outcome.
-    pub(crate) fn cancel_permission(&self, session_id: &str, request_id: &str) -> Result<(), BridgeError> {
-        let mut confirmations = self.confirmations.lock().expect("acp host confirmations");
-        if confirmations.closed {
-            return Err(unanswerable_permission(request_id));
-        }
-        let Some(pending) = confirmations.pending.get(request_id) else {
-            return Err(not_pending(request_id));
+    pub(crate) async fn cancel_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<(), BridgeError> {
+        let pending = {
+            let mut confirmations = self.confirmations.lock().expect("acp host confirmations");
+            if confirmations.closed {
+                return Err(unanswerable_permission(request_id));
+            }
+            let Some(pending) = confirmations.pending.get(request_id) else {
+                return Err(not_pending(request_id));
+            };
+            if let Some(expected) = pending.request.session_id.as_deref()
+                && expected != session_id
+            {
+                return Err(BridgeError::NotFound(format!(
+                    "ACP permission request `{request_id}` does not belong to session `{session_id}`"
+                )));
+            }
+            let Some(pending) = confirmations.pending.remove(request_id) else {
+                return Err(not_pending(request_id));
+            };
+            pending
         };
-        if let Some(expected) = pending.request.session_id.as_deref()
-            && expected != session_id
-        {
-            return Err(BridgeError::NotFound(format!(
-                "ACP permission request `{request_id}` does not belong to session `{session_id}`"
-            )));
-        }
-        let Some(pending) = confirmations.pending.remove(request_id) else {
-            return Err(not_pending(request_id));
-        };
-        drop(confirmations);
-        deliver_cancel(pending.responder, request_id)
+        deliver_cancel(pending.responder, request_id)?;
+        await_permission_delivery(request_id, pending.delivery).await
     }
 
     /// Cancel every pending permission for one Session: ACP requires each
@@ -289,7 +310,12 @@ impl AcpHost {
         self.terminals.shutdown_all().await;
     }
 
-    async fn request_permission(&self, params: &Value, arrival: RequestArrival) -> Result<Value, RpcError> {
+    async fn request_permission(
+        &self,
+        params: &Value,
+        arrival: RequestArrival,
+        delivery: ResponseDelivery,
+    ) -> Result<Value, RpcError> {
         let object = params
             .as_object()
             .ok_or_else(|| RpcError::invalid_params("params must be a JSON object"))?;
@@ -365,6 +391,7 @@ impl AcpHost {
                 PendingPermission {
                     request,
                     responder: PermissionResponder::Agent(reply),
+                    delivery,
                 },
             );
         }
@@ -413,6 +440,7 @@ impl AcpHost {
         target: String,
         metadata: Value,
         detail: String,
+        delivery: ResponseDelivery,
     ) -> Result<(), RpcError> {
         let sequence = self.next_confirmation.fetch_add(1, Ordering::SeqCst) + 1;
         let request_id = format!("acp-host-{}-{}-{sequence}", self.nonce, self.generation);
@@ -438,6 +466,7 @@ impl AcpHost {
                 PendingPermission {
                     request,
                     responder: PermissionResponder::Host(reply),
+                    delivery,
                 },
             );
         }
@@ -450,7 +479,7 @@ impl AcpHost {
         }
     }
 
-    async fn read_text_file(&self, params: &Value) -> Result<Value, RpcError> {
+    async fn read_text_file(&self, params: &Value, delivery: ResponseDelivery) -> Result<Value, RpcError> {
         let object = params
             .as_object()
             .ok_or_else(|| RpcError::invalid_params("params must be a JSON object"))?;
@@ -471,6 +500,7 @@ impl AcpHost {
                     "reason": "path is outside the session root set",
                 }),
                 format!("read `{display}`"),
+                delivery,
             )
             .await?;
             let rechecked = roots.resolve(raw_path).map_err(RpcError::failed)?;
@@ -487,7 +517,7 @@ impl AcpHost {
         Ok(json!({ "content": content }))
     }
 
-    async fn write_text_file(&self, params: &Value) -> Result<Value, RpcError> {
+    async fn write_text_file(&self, params: &Value, delivery: ResponseDelivery) -> Result<Value, RpcError> {
         let object = params
             .as_object()
             .ok_or_else(|| RpcError::invalid_params("params must be a JSON object"))?;
@@ -513,6 +543,7 @@ impl AcpHost {
                     "reason": reason,
                 }),
                 format!("write `{display}`"),
+                delivery,
             )
             .await?;
             let rechecked = roots.resolve(raw_path).map_err(RpcError::failed)?;
@@ -531,7 +562,7 @@ impl AcpHost {
         Ok(json!({}))
     }
 
-    async fn terminal_create(&self, params: &Value) -> Result<Value, RpcError> {
+    async fn terminal_create(&self, params: &Value, delivery: ResponseDelivery) -> Result<Value, RpcError> {
         let object = params
             .as_object()
             .ok_or_else(|| RpcError::invalid_params("params must be a JSON object"))?;
@@ -558,6 +589,7 @@ impl AcpHost {
                             "reason": "terminal cwd is outside the session root set",
                         }),
                         format!("run `{command}` in `{display}`"),
+                        delivery,
                     )
                     .await?;
                     let (_, rechecked_roots) = self.resolve_session(params)?;
@@ -641,17 +673,20 @@ pub(crate) fn request_handler(host: Arc<AcpHost>) -> RequestHandler {
     let handle_host = host;
     RequestHandler {
         arrival: Arc::new(move |method, params| arrival_host.request_arrival_epoch(method, params)),
-        handle: Arc::new(move |_id, method, params, arrival| {
+        handle: Arc::new(move |_id, method, params, arrival, delivery| {
             let host = Arc::clone(&handle_host);
-            Box::pin(async move {
-                if method == "session/request_permission" {
-                    host.handle_request_at(&method, params, arrival).await
-                } else {
-                    host.handle_request(&method, params).await
-                }
-            })
+            Box::pin(async move { host.handle_request_at(&method, params, arrival, delivery).await })
         }),
     }
+}
+
+async fn await_permission_delivery(request_id: &str, delivery: ResponseDelivery) -> Result<(), BridgeError> {
+    delivery.wait().await.map_err(|detail| BridgeError::Client {
+        client: "acp",
+        detail: format!(
+            "ACP permission request `{request_id}` answer was not delivered to the agent: {detail}"
+        ),
+    })
 }
 
 fn deliver_cancel(responder: PermissionResponder, request_id: &str) -> Result<(), BridgeError> {

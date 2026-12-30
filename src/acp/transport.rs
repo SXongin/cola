@@ -75,6 +75,61 @@ impl RpcError {
 
 pub(crate) type RequestFuture = Pin<Box<dyn Future<Output = std::result::Result<Value, RpcError>> + Send>>;
 
+pub(crate) type ResponseAck = oneshot::Sender<std::result::Result<(), String>>;
+
+/// Wait handle for the transport's acknowledgement that one agent-request
+/// response frame was written and flushed to the live process, or the detail
+/// of the connection/process loss that prevented it.
+pub(crate) struct ResponseDelivery {
+    ack: oneshot::Receiver<std::result::Result<(), String>>,
+}
+
+impl ResponseDelivery {
+    pub(crate) fn channel() -> (Self, ResponseAck) {
+        let (ack, rx) = oneshot::channel();
+        (Self { ack: rx }, ack)
+    }
+
+    /// Wait for the transport writer to flush the response frame, failing
+    /// clearly on connection loss or an unbounded write stall.
+    pub(crate) async fn wait(self) -> std::result::Result<(), String> {
+        match tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, self.ack).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("ACP agent connection closed before the response was sent".to_string()),
+            Err(_) => Err(format!(
+                "timed out after {DEFAULT_REQUEST_TIMEOUT:?} waiting for the transport to write the response"
+            )),
+        }
+    }
+}
+
+/// One frame queued for the transport writer. Agent-request responses carry an
+/// acknowledgement resolved after the frame is written and flushed (or on
+/// connection loss); ordinary outgoing requests do not wait.
+struct OutgoingFrame {
+    value: Value,
+    ack: Option<ResponseAck>,
+}
+
+impl OutgoingFrame {
+    fn plain(value: Value) -> Self {
+        Self { value, ack: None }
+    }
+
+    fn acknowledged(value: Value, ack: ResponseAck) -> Self {
+        Self {
+            value,
+            ack: Some(ack),
+        }
+    }
+
+    fn resolve(mut self, result: std::result::Result<(), String>) {
+        if let Some(ack) = self.ack.take() {
+            let _ = ack.send(result);
+        }
+    }
+}
+
 /// One arrived agent request's ordered arrival stamp, taken synchronously at
 /// frame receipt before any Session lookup.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -84,7 +139,7 @@ pub(crate) struct RequestArrival {
 
 pub(crate) type RequestArrivalHandler = Arc<dyn Fn(&str, &Value) -> RequestArrival + Send + Sync>;
 pub(crate) type RequestHandleFn =
-    Arc<dyn Fn(Value, String, Value, RequestArrival) -> RequestFuture + Send + Sync>;
+    Arc<dyn Fn(Value, String, Value, RequestArrival, ResponseDelivery) -> RequestFuture + Send + Sync>;
 
 /// The arrival stamp and async handler for one agent-initiated JSON-RPC
 /// request. The transport preserves the request id (number or string) and
@@ -105,7 +160,7 @@ struct ProcessShared {
     closed: AtomicBool,
     closed_notify: tokio::sync::Notify,
     next_id: AtomicU64,
-    outgoing: mpsc::Sender<Value>,
+    outgoing: mpsc::Sender<OutgoingFrame>,
     notifications: NotificationHandler,
     requests: RequestHandler,
 }
@@ -329,12 +384,12 @@ impl AcpProcess {
             shared: Arc::clone(&self.shared),
             id,
         };
-        let frame = json!({
+        let frame = OutgoingFrame::plain(json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
-        });
+        }));
         match tokio::time::timeout(timeout, self.shared.outgoing.send(frame)).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
@@ -407,11 +462,11 @@ impl AcpProcess {
                 detail: self.shared.current_close_detail(),
             });
         }
-        let frame = json!({
+        let frame = OutgoingFrame::plain(json!({
             "jsonrpc": "2.0",
             "method": method,
             "params": params,
-        });
+        }));
         match tokio::time::timeout(timeout, self.shared.outgoing.send(frame)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => Err(AcpError::NotRunning {
@@ -853,14 +908,26 @@ impl Drop for PendingEntry {
     }
 }
 
-async fn write_loop(mut stdin: ChildStdin, mut outgoing: mpsc::Receiver<Value>, shared: Weak<ProcessShared>) {
+async fn write_loop(
+    mut stdin: ChildStdin,
+    mut outgoing: mpsc::Receiver<OutgoingFrame>,
+    shared: Weak<ProcessShared>,
+) {
     while let Some(frame) = outgoing.recv().await {
-        let mut line = match serde_json::to_vec(&frame) {
+        let Some(shared) = shared.upgrade() else {
+            frame.resolve(Err("ACP agent process dropped".to_string()));
+            break;
+        };
+        if shared.closed.load(Ordering::SeqCst) {
+            frame.resolve(Err(shared.current_close_detail()));
+            break;
+        }
+        let mut line = match serde_json::to_vec(&frame.value) {
             Ok(line) => line,
             Err(error) => {
-                if let Some(shared) = shared.upgrade() {
-                    shared.fail_all(&format!("could not encode JSON-RPC request: {error}"));
-                }
+                let detail = format!("could not encode JSON-RPC request: {error}");
+                frame.resolve(Err(detail.clone()));
+                shared.fail_all(&detail);
                 break;
             }
         };
@@ -871,11 +938,16 @@ async fn write_loop(mut stdin: ChildStdin, mut outgoing: mpsc::Receiver<Value>, 
         }
         .await
         {
-            if let Some(shared) = shared.upgrade() {
-                shared.fail_all(&format!("writing to agent stdin failed: {error}"));
-            }
+            let detail = format!("writing to agent stdin failed: {error}");
+            frame.resolve(Err(detail.clone()));
+            shared.fail_all(&detail);
             break;
         }
+        if shared.closed.load(Ordering::SeqCst) {
+            frame.resolve(Err(shared.current_close_detail()));
+            break;
+        }
+        frame.resolve(Ok(()));
     }
 }
 
@@ -1051,9 +1123,11 @@ fn handle_inbound(shared: &Weak<ProcessShared>, object: &serde_json::Map<String,
         if let Some(id) = id_value.clone() {
             let params = object.get("params").cloned().unwrap_or(Value::Null);
             let arrival = (shared.requests.arrival)(method, &params);
-            let future = (shared.requests.handle)(id.clone(), method.to_string(), params, arrival);
+            let (delivery, ack) = ResponseDelivery::channel();
+            let future = (shared.requests.handle)(id.clone(), method.to_string(), params, arrival, delivery);
             let sender = shared.outgoing.clone();
             let command = shared.command.clone();
+            let shared = Arc::downgrade(&shared);
             tokio::spawn(async move {
                 let result = future.await;
                 let response = match result {
@@ -1068,10 +1142,29 @@ fn handle_inbound(shared: &Weak<ProcessShared>, object: &serde_json::Map<String,
                         "error": { "code": error.code, "message": error.message },
                     }),
                 };
-                if sender.send(response).await.is_err() {
+                let closed = match shared.upgrade() {
+                    Some(shared) if shared.closed.load(Ordering::SeqCst) => {
+                        Some(shared.current_close_detail())
+                    }
+                    Some(_) => None,
+                    None => Some("ACP agent process dropped".to_string()),
+                };
+                if let Some(detail) = closed {
                     tracing::debug!(
-                        "ACP agent `{command}` connection closed before a client response could be sent"
+                        "ACP agent `{command}` connection closed before a client response could be sent: {detail}"
                     );
+                    let _ = ack.send(Err(detail));
+                    return;
+                }
+                if let Err(error) = sender.send(OutgoingFrame::acknowledged(response, ack)).await {
+                    let detail = shared
+                        .upgrade()
+                        .map(|shared| shared.current_close_detail())
+                        .unwrap_or_else(|| "ACP agent process dropped".to_string());
+                    tracing::debug!(
+                        "ACP agent `{command}` connection closed before a client response could be sent: {detail}"
+                    );
+                    error.0.resolve(Err(detail));
                 }
             });
         } else {
