@@ -1091,6 +1091,57 @@ async fn permission_arriving_during_session_close_window_is_cancelled_before_clo
     assert_cancelled_responses_before_request(&fake, 2, "session/close");
 }
 
+/// A late cancelled-response delivery failure after `session/close` already
+/// succeeded must not abort close cleanup: the Session is still detached and
+/// `release_idle_session` reports success.
+#[tokio::test]
+async fn late_cancelled_delivery_failure_after_successful_close_keeps_session_detached() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let params = permission_params(custom_options());
+    let args = vec![
+        "--client-request".to_string(),
+        json!({ "method": "session/request_permission", "params": params }).to_string(),
+        "--client-request-force-on".to_string(),
+        "session/close".to_string(),
+        "--die-after-response-method".to_string(),
+        "session/close".to_string(),
+        "--session-capability".to_string(),
+        "close".to_string(),
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+
+    let (reached, release) = arm_permission_gate(&client).await;
+    let close = client.release_idle_session(&session);
+    tokio::pin!(close);
+    tokio::select! {
+        result = &mut close => {
+            panic!("close completed while the late permission response was still gated: {result:?}")
+        }
+        reached = reached => reached.expect("late permission handler reached the gate"),
+    }
+    let process = super::process_of(&client).await;
+    wait_until("agent process exited after close response", || async {
+        (!process.is_alive().await).then_some(())
+    })
+    .await;
+    release.send(()).expect("release the late permission gate");
+
+    assert!(
+        close
+            .await
+            .expect("a late cancelled delivery failure must not fail a successful close"),
+        "the idle session still closes"
+    );
+    assert_eq!(
+        client.sessions.generation(&session),
+        Some(0),
+        "successful close detaches the session from the dead generation"
+    );
+}
+
 /// A `session/request_permission` frame is stamped at transport arrival. If
 /// `/stop`, timeout or close cancels the Session before the spawned handler is
 /// polled/registers, the handler still answers cancelled and leaves nothing

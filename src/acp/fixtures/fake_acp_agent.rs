@@ -13,6 +13,7 @@ fn main() {
     let mut agent_version = "1.2.3".to_string();
     let mut fail_initialize = None;
     let mut die_on_method = None;
+    let mut die_after_response_method: Option<String> = None;
     let mut stderr_text = None;
     let mut stderr_line_bytes: Option<usize> = None;
     let mut stdout_line_bytes: Option<usize> = None;
@@ -85,6 +86,9 @@ fn main() {
             "--agent-version" => agent_version = arguments.next().unwrap_or_else(|| "1.2.3".to_string()),
             "--fail-initialize" => fail_initialize = arguments.next(),
             "--die-on-method" => die_on_method = arguments.next(),
+            "--die-after-response-method" => {
+                die_after_response_method = arguments.next();
+            }
             "--stderr" => stderr_text = arguments.next(),
             "--stderr-line-bytes" => {
                 stderr_line_bytes = arguments.next().and_then(|value| value.parse().ok());
@@ -372,6 +376,26 @@ fn main() {
             }
             continue;
         }
+        if client_request_force_on.as_deref() == Some(method.as_str())
+            && (client_request_counter as usize) < client_requests.len()
+        {
+            let index = client_request_counter as usize;
+            let session_id =
+                string_field(line, "sessionId").unwrap_or_else(|| client_request_session.clone());
+            if !send_client_request(
+                &mut stdout,
+                trace.as_deref(),
+                &client_requests,
+                index,
+                &session_id,
+                None,
+                client_request_terminal_id.as_deref(),
+                &mut client_request_counter,
+                &mut client_request_pending,
+            ) {
+                return;
+            }
+        }
         if die_on_method.as_deref() == Some(method.as_str()) {
             std::process::exit(0);
         }
@@ -413,26 +437,6 @@ fn main() {
         let Some(id) = id_token(line) else {
             continue;
         };
-        if client_request_force_on.as_deref() == Some(method.as_str())
-            && (client_request_counter as usize) < client_requests.len()
-        {
-            let index = client_request_counter as usize;
-            let session_id =
-                string_field(line, "sessionId").unwrap_or_else(|| client_request_session.clone());
-            if !send_client_request(
-                &mut stdout,
-                trace.as_deref(),
-                &client_requests,
-                index,
-                &session_id,
-                None,
-                client_request_terminal_id.as_deref(),
-                &mut client_request_counter,
-                &mut client_request_pending,
-            ) {
-                return;
-            }
-        }
         if method == client_request_trigger
             && !client_requests.is_empty()
             && client_request_next.is_none()
@@ -729,6 +733,9 @@ fn main() {
         };
         if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
             break;
+        }
+        if die_after_response_method.as_deref() == Some(method.as_str()) {
+            std::process::exit(0);
         }
         if stall_after_method.as_deref() == Some(method.as_str()) {
             loop {
