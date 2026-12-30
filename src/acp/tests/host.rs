@@ -1990,6 +1990,19 @@ async fn terminal_spawn_racing_shutdown_leaves_no_child() {
 }
 
 #[test]
+fn terminal_output_limit_is_capped_for_extreme_requests() {
+    use super::super::terminal::{MAX_OUTPUT_LIMIT_BYTES, effective_output_limit};
+
+    assert_eq!(effective_output_limit(None), 1024 * 1024);
+    assert_eq!(
+        effective_output_limit(Some(u64::MAX)),
+        MAX_OUTPUT_LIMIT_BYTES,
+        "an extreme outputByteLimit must not allow unbounded retention"
+    );
+    assert_eq!(effective_output_limit(Some(4)), 4);
+}
+
+#[test]
 fn root_set_rules_pin_component_symlink_and_execution_controlling_paths() {
     use super::super::paths::RootSet;
 
