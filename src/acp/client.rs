@@ -39,11 +39,14 @@ use crate::config::AcpConfig;
 use crate::error::{BridgeError, Result as BridgeResult};
 
 use super::error::{ACP_PROTOCOL_VERSION, AcpError, Result};
+use super::host::AcpHost;
 use super::listed::{SESSION_LIST_PAGE_CAP, WireListedSession, WireListedSessions};
 use super::session::{
     AcpSessionStore, CancelState, ListedAcpSession, PromptTimeoutOutcome, abandoned_session_error,
 };
-use super::transport::{AcpProcess, AcpRequest, DEFAULT_REQUEST_TIMEOUT, NotificationHandler, WaitStep};
+use super::transport::{
+    AcpProcess, AcpRequest, DEFAULT_REQUEST_TIMEOUT, NotificationHandler, RequestHandler, WaitStep,
+};
 
 /// How long `initialize` may take before the spawned agent is called wedged.
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -74,6 +77,14 @@ pub(crate) struct AttachedAgent {
     pub(super) process: Arc<AcpProcess>,
     pub(crate) initialize: AcpInitialize,
     pub(crate) generation: u64,
+    pub(super) host: Arc<AcpHost>,
+}
+
+impl AttachedAgent {
+    async fn shutdown(self) {
+        self.host.shutdown().await;
+        self.process.shutdown().await;
+    }
 }
 
 /// How the agent identified itself during `initialize`.
@@ -237,9 +248,16 @@ impl AcpClient {
         let sessions = Arc::clone(&self.sessions);
         let notifications: NotificationHandler =
             Arc::new(move |params| sessions.apply_update(generation, &params));
-        let process = AcpProcess::spawn(&self.settings, notifications).await?;
+        let host = Arc::new(AcpHost::new(Arc::clone(&self.sessions), generation));
+        let request_host = Arc::clone(&host);
+        let requests: RequestHandler = Arc::new(move |_id, method, params| {
+            let host = Arc::clone(&request_host);
+            Box::pin(async move { host.handle_request(&method, params).await })
+        });
+        let process = AcpProcess::spawn(&self.settings, notifications, requests).await?;
         let mut detach_rx = self.detaching.subscribe();
         if *detach_rx.borrow() {
+            host.shutdown().await;
             process.shutdown().await;
             return Err(AcpError::Initialize {
                 command,
@@ -256,6 +274,7 @@ impl AcpClient {
             tokio::select! {
                 biased;
                 _ = detach_rx.changed() => {
+                    host.shutdown().await;
                     process.shutdown().await;
                     return Err(AcpError::Initialize {
                         command,
@@ -265,6 +284,7 @@ impl AcpClient {
                 }
                 result = &mut initialized => match result {
                     Err(_) => {
+                        host.shutdown().await;
                         process.shutdown().await;
                         return Err(AcpError::Initialize {
                             command,
@@ -273,6 +293,7 @@ impl AcpClient {
                         });
                     }
                     Ok(Err(error)) => {
+                        host.shutdown().await;
                         process.shutdown().await;
                         return Err(AcpError::initialize_failure(&command, error));
                     }
@@ -285,8 +306,10 @@ impl AcpClient {
                 process,
                 initialize,
                 generation,
+                host,
             }),
             Err(error) => {
+                host.shutdown().await;
                 process.shutdown().await;
                 Err(error)
             }
@@ -692,7 +715,13 @@ pub(crate) fn initialize_params() -> Value {
 /// Only what this build handles is advertised; see ADR-0147's `## Update
 /// (2026-12-29, ticket #1602)` for the per-ticket staging of decision 4.
 pub(crate) fn client_capabilities() -> Value {
-    json!({})
+    json!({
+        "fs": {
+            "readTextFile": true,
+            "writeTextFile": true,
+        },
+        "terminal": true,
+    })
 }
 
 fn parse_initialize(command: &str, value: Value) -> Result<AcpInitialize> {
@@ -959,7 +988,7 @@ impl ServerLifecycle for AcpClient {
                 return Ok(AttachOutcome::Attached);
             }
             if let Some(dead) = slot.take() {
-                dead.process.shutdown().await;
+                dead.shutdown().await;
             }
         }
         let want_spawn = request.allow_spawn || (request.heal_when_busy && (request.busy)());
@@ -972,7 +1001,7 @@ impl ServerLifecycle for AcpClient {
             Err(error) => return Err(Self::client_error(error)),
         };
         if self.is_detaching() {
-            attached.process.shutdown().await;
+            attached.shutdown().await;
             return Ok(AttachOutcome::Serverless);
         }
         *self.attached.lock().await = Some(attached);
@@ -1008,14 +1037,14 @@ impl ServerLifecycle for AcpClient {
             };
             if !attached.process.is_alive().await {
                 if let Some(dead) = slot.take() {
-                    dead.process.shutdown().await;
+                    dead.shutdown().await;
                 }
                 return Ok(RestartOutcome::NoServer);
             }
             slot.take()
         };
         if let Some(previous) = previous {
-            previous.process.shutdown().await;
+            previous.shutdown().await;
         }
         let fresh = match self.spawn_and_initialize().await {
             Ok(fresh) => fresh,
@@ -1023,7 +1052,7 @@ impl ServerLifecycle for AcpClient {
             Err(error) => return Err(Self::client_error(error)),
         };
         if self.is_detaching() {
-            fresh.process.shutdown().await;
+            fresh.shutdown().await;
             return Ok(RestartOutcome::NoServer);
         }
         *self.attached.lock().await = Some(fresh);
@@ -1036,7 +1065,7 @@ impl ServerLifecycle for AcpClient {
             let _pass = self.pass.lock().await;
             let attached = self.attached.lock().await.take();
             if let Some(attached) = attached {
-                attached.process.shutdown().await;
+                attached.shutdown().await;
             }
         })
         .await;
@@ -1594,16 +1623,31 @@ impl Backend for AcpClient {
 
     async fn reply_permission(
         &self,
-        _session_id: &str,
-        _request_id: &str,
-        _reply: &str,
+        session_id: &str,
+        request_id: &str,
+        reply: &str,
         _directory: Option<&str>,
     ) -> BridgeResult<()> {
-        Err(unsupported("ACP permission replies are not available yet"))
+        let host = {
+            let slot = self.attached.lock().await;
+            slot.as_ref().map(|attached| Arc::clone(&attached.host))
+        };
+        let Some(host) = host else {
+            return Err(BridgeError::NotFound(format!(
+                "ACP host confirmation `{request_id}` is not pending"
+            )));
+        };
+        host.reply_permission(session_id, request_id, reply)
     }
 
-    async fn list_permissions(&self, _directory: Option<&str>) -> BridgeResult<Vec<PermissionRequest>> {
-        Ok(Vec::new())
+    async fn list_permissions(&self, directory: Option<&str>) -> BridgeResult<Vec<PermissionRequest>> {
+        let host = {
+            let slot = self.attached.lock().await;
+            slot.as_ref().map(|attached| Arc::clone(&attached.host))
+        };
+        Ok(host
+            .map(|host| host.list_permissions(directory))
+            .unwrap_or_default())
     }
 
     async fn list_questions(&self, _directory: Option<&str>) -> BridgeResult<Vec<QuestionRequest>> {

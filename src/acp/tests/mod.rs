@@ -10,6 +10,7 @@ use serde_json::json;
 
 mod agent;
 mod bridge;
+mod host;
 mod session;
 
 use super::client::AcpClient;
@@ -78,19 +79,17 @@ async fn initialize_sends_protocol_version_client_info_and_staged_capabilities()
         params["clientInfo"]["version"],
         json!(crate::version::release_version())
     );
-    // ADR-0147 Update (ticket #1602): the capability declaration is staged
-    // with its handlers, so this slice advertises none of the unimplemented ones.
+    // ADR-0147 Update (2026-12-29, #1602/#1592): capabilities are staged with
+    // the handlers this build implements; fs and terminal land here.
     let caps = &params["clientCapabilities"];
-    assert_eq!(caps, &json!({}));
-    for unhandled in [
-        "fs",
-        "terminal",
-        "plan",
-        "session",
-        "subagents",
-        "elicitation",
-        "auth",
-    ] {
+    assert_eq!(
+        caps,
+        &json!({
+            "fs": { "readTextFile": true, "writeTextFile": true },
+            "terminal": true,
+        })
+    );
+    for unhandled in ["plan", "session", "subagents", "elicitation", "auth"] {
         assert!(
             caps.get(unhandled).is_none(),
             "unimplemented capability `{unhandled}` must not be advertised: {caps}"

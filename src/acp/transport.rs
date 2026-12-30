@@ -3,6 +3,8 @@
 //! when the process dies instead of hanging (ADR-0147).
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -43,6 +45,41 @@ struct Pending {
 /// follows them wakes its waiter.
 pub(crate) type NotificationHandler = Arc<dyn Fn(Value) + Send + Sync>;
 
+/// A JSON-RPC error returned by a client-side request handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RpcError {
+    pub(crate) code: i64,
+    pub(crate) message: String,
+}
+
+impl RpcError {
+    pub(crate) fn new(code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn method_not_found(method: &str) -> Self {
+        Self::new(-32601, format!("client method `{method}` is not supported"))
+    }
+
+    pub(crate) fn invalid_params(detail: impl Into<String>) -> Self {
+        Self::new(-32602, detail)
+    }
+
+    pub(crate) fn failed(detail: impl Into<String>) -> Self {
+        Self::new(-32000, detail)
+    }
+}
+
+type RequestFuture = Pin<Box<dyn Future<Output = std::result::Result<Value, RpcError>> + Send>>;
+
+/// Async handler for one agent-initiated JSON-RPC request. The transport
+/// preserves the request id (number or string) and writes the matching
+/// response through its writer queue.
+pub(crate) type RequestHandler = Arc<dyn Fn(Value, String, Value) -> RequestFuture + Send + Sync>;
+
 /// State shared with the reader, writer, stderr and watcher tasks.
 struct ProcessShared {
     command: String,
@@ -52,6 +89,7 @@ struct ProcessShared {
     next_id: AtomicU64,
     outgoing: mpsc::Sender<Value>,
     notifications: NotificationHandler,
+    requests: RequestHandler,
 }
 
 impl ProcessShared {
@@ -138,7 +176,11 @@ impl AcpProcess {
     /// perform ACP `initialize`; [`crate::acp::client::AcpClient`] owns that
     /// handshake. `notifications` receives each `session/update` payload in
     /// arrival order from the reader task.
-    pub(crate) async fn spawn(settings: &AcpConfig, notifications: NotificationHandler) -> Result<Arc<Self>> {
+    pub(crate) async fn spawn(
+        settings: &AcpConfig,
+        notifications: NotificationHandler,
+        requests: RequestHandler,
+    ) -> Result<Arc<Self>> {
         let command_line = settings.command_line();
         let program = super::client::resolve_command(&settings.command, &settings.env).ok_or_else(|| {
             AcpError::Spawn {
@@ -215,6 +257,7 @@ impl AcpProcess {
             next_id: AtomicU64::new(1),
             outgoing,
             notifications,
+            requests,
         });
         let child = Arc::new(Mutex::new(Some(ChildSlot {
             child,
@@ -952,22 +995,34 @@ fn handle_inbound(shared: &Weak<ProcessShared>, object: &serde_json::Map<String,
     let Some(shared) = shared.upgrade() else {
         return;
     };
-    let id = object.get("id").and_then(Value::as_u64);
+    let id_value = object.get("id").filter(|value| !value.is_null()).cloned();
     if let Some(method) = object.get("method").and_then(Value::as_str) {
         let method_log = bounded_log_snippet(method, MAX_DEBUG_LOG_SNIPPET_BYTES);
-        if let Some(id) = id {
-            tracing::debug!(
-                "ACP agent `{}` sent request `{method_log}` before callbacks are wired",
-                shared.command
-            );
-            let response = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("client method `{method}` is not supported yet") },
-            });
+        if let Some(id) = id_value.clone() {
+            let params = object.get("params").cloned().unwrap_or(Value::Null);
+            let handler = Arc::clone(&shared.requests);
             let sender = shared.outgoing.clone();
+            let command = shared.command.clone();
+            let method = method.to_string();
             tokio::spawn(async move {
-                let _ = sender.send(response).await;
+                let result = handler(id.clone(), method, params).await;
+                let response = match result {
+                    Ok(result) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result,
+                    }),
+                    Err(error) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": error.code, "message": error.message },
+                    }),
+                };
+                if sender.send(response).await.is_err() {
+                    tracing::debug!(
+                        "ACP agent `{command}` connection closed before a client response could be sent"
+                    );
+                }
             });
         } else {
             let params = object
@@ -986,7 +1041,7 @@ fn handle_inbound(shared: &Weak<ProcessShared>, object: &serde_json::Map<String,
         }
         return;
     }
-    let Some(id) = id else {
+    let Some(id) = id_value.and_then(|value| value.as_u64()) else {
         return;
     };
     let Some(call) = shared.pending.lock().expect("acp pending requests").remove(&id) else {
