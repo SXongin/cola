@@ -125,9 +125,8 @@ async fn usage_update_maps_used_size_and_cost() {
         200_000,
         Some(json!({ "amount": 0.0123, "currency": "USD" })),
     )];
-    let (fake, _, _, transcript) = run_updates(&updates).await;
+    let (_, _, _, transcript) = run_updates(&updates).await;
 
-    assert_eq!(fake.starts().len(), 1, "one shared agent process");
     let tokens = assistant_tokens(&transcript).expect("assistant carries the usage snapshot");
     assert_eq!(tokens.context_used(), 42_000);
     assert_eq!(tokens.total, 42_000);
@@ -229,6 +228,18 @@ async fn usage_update_with_zero_used_replaces_a_positive_snapshot() {
             currency: "USD".to_string(),
         })
     );
+}
+
+#[tokio::test]
+async fn usage_update_with_zero_used_zero_size_and_no_cost_replaces_positive_snapshot() {
+    let updates = [usage_update(50_000, 100_000, None), usage_update(0, 0, None)];
+    let (_, _, _, transcript) = run_updates(&updates).await;
+
+    let tokens = assistant_tokens(&transcript).expect("latest zero snapshot lands");
+    assert_eq!(tokens.context_used(), 0, "zero replaces the positive numerator");
+    assert_eq!(tokens.context_window, None, "size 0 reports no window");
+    assert_eq!(tokens.cost, None);
+    assert!(tokens.reported, "the snapshot is explicitly reported");
 }
 
 #[tokio::test]

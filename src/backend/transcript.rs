@@ -1123,6 +1123,10 @@ pub struct TokenUsage {
     pub context_window: Option<i64>,
     /// Optional cost the client reported with this usage snapshot.
     pub cost: Option<TokenCost>,
+    /// Whether this snapshot was explicitly reported by the client rather than
+    /// being an all-zero in-flight placeholder. ACP's `usage_update` sets this
+    /// so even an explicit `used: 0` snapshot replaces footer state.
+    pub reported: bool,
 }
 
 /// One reported cost: an amount with its currency or unit (e.g. `USD`,

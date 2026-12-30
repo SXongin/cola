@@ -468,6 +468,7 @@ fn hash_slice_content(
                     usage.cache_read.hash(hasher);
                     usage.cache_write.hash(hasher);
                     usage.context_window.hash(hasher);
+                    usage.reported.hash(hasher);
                     match &usage.cost {
                         Some(cost) => {
                             cost.amount.to_bits().hash(hasher);
@@ -2301,15 +2302,14 @@ impl StreamAccumulator {
     /// context tokens, a client-reported context window and the optional cost.
     /// Existing clients carry neither of the last two, so their footer bytes
     /// stay unchanged; a synthetic all-zero in-flight step does not wipe the
-    /// last completed figure, while an explicit snapshot with a reported window
-    /// or cost replaces the numerator even when its used count is zero.
+    /// last completed figure, while an explicitly reported snapshot replaces
+    /// the numerator even when its used count is zero.
     pub(super) fn observe_usage(&mut self, tokens: &crate::backend::TokenUsage) {
         if self.capabilities().usage == crate::backend::UsageMode::None {
             return;
         }
         let used = tokens.context_used();
-        let reported = tokens.context_window.is_some() || tokens.cost.is_some();
-        if used > 0 || reported {
+        if used > 0 || tokens.reported {
             self.set_context_tokens(used);
         }
         self.reported_context_window = tokens.context_window.filter(|window| *window > 0);
@@ -6610,6 +6610,7 @@ mod tests {
                     amount: 0.5,
                     currency: "USD".into(),
                 }),
+                reported: false,
             }),
             ..compaction("xyz")
         };
@@ -6728,8 +6729,8 @@ mod tests {
         assert!(text.contains("💰 0.0123 USD"), "reported cost missing: {text}");
     }
 
-    /// ADR-0106: a cost is part of the usage axis, and an absent cost leaves
-    /// the footer byte-identical to the pre-change expected rendering.
+    /// ADR-0147: a cost rides the usage axis (ADR-0106), and an absent cost
+    /// leaves the footer byte-identical to the pre-change expected rendering.
     #[test]
     fn card_footer_omits_cost_when_absent_and_keeps_the_old_footer_bytes() {
         let mut acc = StreamAccumulator::new("test");
@@ -6781,6 +6782,7 @@ mod tests {
                 amount: 2.0,
                 currency: "USD".into(),
             }),
+            reported: true,
             ..Default::default()
         });
         let text = acc.build_card().to_string();
@@ -6793,7 +6795,31 @@ mod tests {
         assert!(text.contains("💰 2 USD"), "the new cost snapshot renders: {text}");
     }
 
-    /// Observe_usage clears a prior cost when the next snapshot omits it.
+    /// An explicit zero snapshot with size 0 and no cost still clears the
+    /// stale numerator, because the reported signal is independent of optional
+    /// window/cost fields.
+    #[test]
+    fn observe_usage_explicit_zero_without_window_or_cost_clears_stale_context() {
+        let mut acc = StreamAccumulator::new("test");
+        acc.card_state = CardState::Done;
+        acc.observe_usage(&crate::backend::TokenUsage {
+            total: 50_000,
+            context_window: Some(100_000),
+            ..Default::default()
+        });
+        assert!(acc.build_card().to_string().contains("50k/100k (50%)"));
+
+        acc.observe_usage(&crate::backend::TokenUsage {
+            reported: true,
+            ..Default::default()
+        });
+        let text = acc.build_card().to_string();
+        assert_eq!(acc.context_tokens, 0, "reported zero replaces the numerator");
+        assert!(!text.contains("50k"), "stale numerator leaked: {text}");
+        assert!(!text.contains("📊"), "stale context segment leaked: {text}");
+    }
+
+    /// observe_usage clears a prior cost when the next snapshot omits it.
     #[test]
     fn observe_usage_clears_cost_when_the_next_snapshot_omits_it() {
         let mut acc = StreamAccumulator::new("test");
