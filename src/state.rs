@@ -231,6 +231,13 @@ impl StateLayout {
         self.state_dir.join("authored_turns.json")
     }
 
+    /// The ACP adapter's session metadata (neutral id, wire id, cwd, title,
+    /// timestamps) per client, so a mapped Session can be resumed/loaded after
+    /// a cola restart (ADR-0147).
+    pub(crate) fn acp_sessions(&self) -> PathBuf {
+        self.state_dir.join("acp_sessions.json")
+    }
+
     // ---- Process-owned files: under `~/.cola` ----
 
     /// The default append log (`~/.cola/cola.log`); `--log-file` overrides it.

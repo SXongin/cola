@@ -59,6 +59,12 @@ pub enum BridgeError {
     #[error("session not found: {0}")]
     SessionNotFound(String),
 
+    /// A mapped Session could not be restored after a restart or runtime
+    /// respawn, and the client will not pretend it survived: the remedy is a
+    /// fresh `/new` Session.
+    #[error("session `{session_id}` was lost: {detail}; use `/new` to start a fresh session")]
+    SessionLost { session_id: String, detail: String },
+
     /// The addressed request/resource no longer exists on the backend (a
     /// request-reply endpoint returned 404). Distinct from `SessionNotFound`:
     /// this is the benign "already resolved elsewhere" case, not a stale

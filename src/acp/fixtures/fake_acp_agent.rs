@@ -2,6 +2,7 @@
 //! with `rustc`. It records its startup and every request to a trace file and
 //! answers `initialize` as configured.
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, Write};
 
@@ -25,6 +26,19 @@ fn main() {
     let mut exit_before_initialize = false;
     let mut initialize_delay_ms = 0u64;
     let mut ignore_stdin_eof = false;
+    let mut load_session = false;
+    let mut session_capabilities: Vec<String> = Vec::new();
+    let mut listed_sessions: Vec<String> = Vec::new();
+    let mut static_list_snapshot = false;
+    let mut load_replay: Vec<String> = Vec::new();
+    let mut list_page_size: Option<usize> = None;
+    let mut close_delay_ms = 0u64;
+    let mut set_title_delay_ms = 0u64;
+    let mut set_title_updated_at: Option<String> = None;
+    let mut delete_delay_ms = 0u64;
+    let mut new_session_title: Option<String> = None;
+    let mut title_overrides: HashMap<String, String> = HashMap::new();
+    let mut updated_at_overrides: HashMap<String, String> = HashMap::new();
     let mut session_prefix = "fake-session".to_string();
     let mut fixed_session_id: Option<String> = None;
     let mut hang_on_method: Option<String> = None;
@@ -34,9 +48,11 @@ fn main() {
     let mut cancel_stop_reason = "cancelled".to_string();
     let mut prompt_error = None;
     let mut fail_method = None;
+    let mut fail_method_remaining: Option<u32> = None;
     let mut fail_message = "scripted method failure".to_string();
     let mut prompt_wait_for_cancel = false;
     let mut prompt_delay_ms = 0u64;
+    let mut prompt_updated_at: Option<String> = None;
     let mut hang_prompt_remaining: Option<u64> = None;
     let mut cancel_updates: Vec<String> = Vec::new();
     let mut cancel_delay_ms = 0u64;
@@ -86,6 +102,39 @@ fn main() {
                 initialize_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
             }
             "--ignore-stdin-eof" => ignore_stdin_eof = true,
+            "--load-session" => load_session = true,
+            "--session-capability" => {
+                if let Some(capability) = arguments.next() {
+                    session_capabilities.push(capability);
+                }
+            }
+            "--listed-session" => {
+                if let Some(session) = arguments.next() {
+                    listed_sessions.push(session);
+                }
+            }
+            "--static-list-snapshot" => static_list_snapshot = true,
+            "--load-replay" => {
+                if let Some(update) = arguments.next() {
+                    load_replay.push(update);
+                }
+            }
+            "--list-page-size" => {
+                list_page_size = arguments.next().and_then(|value| value.parse().ok());
+            }
+            "--close-delay-ms" => {
+                close_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+            }
+            "--set-title-delay-ms" => {
+                set_title_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+            }
+            "--set-title-updated-at" => {
+                set_title_updated_at = arguments.next();
+            }
+            "--delete-delay-ms" => {
+                delete_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+            }
+            "--new-session-title" => new_session_title = arguments.next(),
             "--session-id-prefix" => {
                 session_prefix = arguments.next().unwrap_or_else(|| "fake-session".to_string());
             }
@@ -104,6 +153,9 @@ fn main() {
             }
             "--prompt-error" => prompt_error = arguments.next(),
             "--fail-method" => fail_method = arguments.next(),
+            "--fail-method-times" => {
+                fail_method_remaining = arguments.next().and_then(|value| value.parse().ok());
+            }
             "--fail-message" => {
                 fail_message = arguments
                     .next()
@@ -112,6 +164,9 @@ fn main() {
             "--prompt-wait-for-cancel" => prompt_wait_for_cancel = true,
             "--prompt-delay-ms" => {
                 prompt_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+            }
+            "--prompt-updated-at" => {
+                prompt_updated_at = arguments.next();
             }
             "--hang-prompt-times" => {
                 hang_prompt_remaining = arguments.next().and_then(|value| value.parse().ok());
@@ -165,6 +220,11 @@ fn main() {
     if exit_before_initialize {
         std::process::exit(2);
     }
+    let session_capabilities_json = session_capabilities
+        .iter()
+        .map(|capability| format!("\"{}\":{{}}", escape(capability)))
+        .collect::<Vec<_>>()
+        .join(",");
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut pending_prompts: Vec<(String, String)> = Vec::new();
@@ -322,7 +382,7 @@ fn main() {
                 None => {
                     let render = |pad: &str| {
                         format!(
-                            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":{protocol_version},\"agentCapabilities\":{{\"loadSession\":false,\"promptCapabilities\":{{\"image\":false}},\"mcpCapabilities\":{{\"http\":false,\"sse\":false}},\"sessionCapabilities\":{{}}}},\"agentInfo\":{{\"name\":\"{}\",\"version\":\"{}\"}},\"authMethods\":[],\"pad\":\"{pad}\"}}}}",
+                            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":{protocol_version},\"agentCapabilities\":{{\"loadSession\":{load_session},\"promptCapabilities\":{{\"image\":false}},\"mcpCapabilities\":{{\"http\":false,\"sse\":false}},\"sessionCapabilities\":{{{session_capabilities_json}}}}},\"agentInfo\":{{\"name\":\"{}\",\"version\":\"{}\"}},\"authMethods\":[],\"pad\":\"{pad}\"}}}}",
                             escape(&agent_name),
                             escape(&agent_version)
                         )
@@ -334,7 +394,12 @@ fn main() {
                     }
                 }
             }
-        } else if fail_method.as_deref() == Some(method.as_str()) {
+        } else if fail_method.as_deref() == Some(method.as_str())
+            && fail_method_remaining.is_none_or(|remaining| remaining > 0)
+        {
+            if let Some(remaining) = fail_method_remaining.as_mut() {
+                *remaining -= 1;
+            }
             format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"{}\"}}}}",
                 escape(&fail_message)
@@ -347,12 +412,94 @@ fn main() {
                     format!("{}-{}-{}", session_prefix, std::process::id(), next_session)
                 }
             };
+            let cwd = string_field(line, "cwd").unwrap_or_default();
+            let title = new_session_title
+                .as_ref()
+                .map(|title| format!(",\"title\":\"{}\"", escape(title)))
+                .unwrap_or_default();
+            listed_sessions.push(format!(
+                "{{\"sessionId\":\"{}\",\"cwd\":\"{}\"{title}}}",
+                escape(&session_id),
+                escape(&cwd)
+            ));
             format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"{}\"}}}}",
                 escape(&session_id)
             )
+        } else if method == "session/list" {
+            let start = string_field(line, "cursor")
+                .and_then(|cursor| cursor.parse::<usize>().ok())
+                .unwrap_or(0);
+            let end = match list_page_size {
+                Some(size) if size > 0 => (start + size).min(listed_sessions.len()),
+                _ => listed_sessions.len(),
+            };
+            let slice = if start < listed_sessions.len() {
+                &listed_sessions[start..end]
+            } else {
+                &[]
+            };
+            let sessions = slice
+                .iter()
+                .map(|row| {
+                    if static_list_snapshot {
+                        row.clone()
+                    } else {
+                        apply_row_overrides(row, &title_overrides, &updated_at_overrides)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let next_cursor = (end < listed_sessions.len())
+                .then(|| format!(",\"nextCursor\":\"{}\"", escape(&end.to_string())))
+                .unwrap_or_default();
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessions\":[{sessions}]{next_cursor}}}}}"
+            )
+        } else if method == "session/set_title" {
+            let session_id = string_field(line, "sessionId").unwrap_or_default();
+            let title = string_field(line, "title").unwrap_or_default();
+            title_overrides.insert(session_id.clone(), title.clone());
+            updated_at_overrides.insert(
+                session_id,
+                set_title_updated_at.clone().unwrap_or_else(current_rfc3339_ms),
+            );
+            if set_title_delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(set_title_delay_ms));
+            }
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"title\":\"{}\"}}}}",
+                escape(&title)
+            )
+        } else if method == "session/delete" {
+            if delete_delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delete_delay_ms));
+            }
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}")
+        } else if method == "session/close" {
+            if close_delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(close_delay_ms));
+            }
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}")
+        } else if method == "session/load" {
+            let session_id = string_field(line, "sessionId").unwrap_or_default();
+            for update in &load_replay {
+                let frame = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"{}\",\"update\":{}}}}}",
+                    escape(&session_id),
+                    update
+                );
+                if writeln!(stdout, "{frame}").is_err() || stdout.flush().is_err() {
+                    return;
+                }
+            }
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}")
         } else if method == "session/prompt" {
             let session_id = string_field(line, "sessionId").unwrap_or_default();
+            updated_at_overrides.insert(
+                session_id.clone(),
+                prompt_updated_at.clone().unwrap_or_else(current_rfc3339_ms),
+            );
             if let Some(remaining) = hang_prompt_remaining.as_mut()
                 && *remaining > 0
             {
@@ -445,6 +592,100 @@ fn id_token(line: &str) -> Option<&str> {
         .find(|character: char| !character.is_ascii_digit())
         .unwrap_or(rest.len());
     (length > 0).then(|| &rest[..length])
+}
+
+fn apply_row_overrides(
+    row: &str,
+    title_overrides: &HashMap<String, String>,
+    updated_at_overrides: &HashMap<String, String>,
+) -> String {
+    let Some(session_id) = string_field(row, "sessionId") else {
+        return row.to_string();
+    };
+    let mut updated = row.to_string();
+    if let Some(title) = title_overrides.get(&session_id) {
+        updated = replace_json_string_field(&updated, "title", title);
+    }
+    if let Some(updated_at) = updated_at_overrides.get(&session_id) {
+        updated = replace_json_string_field(&updated, "updatedAt", updated_at);
+    }
+    updated
+}
+
+fn current_rfc3339_ms() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let duration = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let seconds = duration.as_secs() as i64;
+    let millis = duration.subsec_millis();
+    let days = seconds.div_euclid(86_400);
+    let day_seconds = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = day_seconds / 3_600;
+    let minute = (day_seconds % 3_600) / 60;
+    let second = day_seconds % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    (year, month as u32, day as u32)
+}
+
+fn replace_json_string_field(row: &str, key: &str, value: &str) -> String {
+    let pattern = format!("\"{key}\":");
+    if let Some(start) = row.find(&pattern) {
+        let bytes = row.as_bytes();
+        let mut index = start + pattern.len();
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index < bytes.len() && bytes[index] == b'"' {
+            let value_start = index;
+            index += 1;
+            let mut escaped = false;
+            while index < bytes.len() {
+                if escaped {
+                    escaped = false;
+                } else if bytes[index] == b'\\' {
+                    escaped = true;
+                } else if bytes[index] == b'"' {
+                    index += 1;
+                    break;
+                }
+                index += 1;
+            }
+            return format!("{}\"{}\"{}", &row[..value_start], escape(value), &row[index..]);
+        }
+        if row[index..].starts_with("null") {
+            return format!(
+                "{}{}{}",
+                &row[..index],
+                format!("\"{}\"", escape(value)),
+                &row[index + 4..]
+            );
+        }
+    }
+    if let Some(end) = row.rfind('}') {
+        let prefix = &row[..end];
+        let separator = if prefix.trim_end().ends_with('{') { "" } else { "," };
+        return format!(
+            "{prefix}{separator}\"{key}\":\"{}\"{}",
+            escape(value),
+            &row[end..]
+        );
+    }
+    row.to_string()
 }
 
 fn escape(value: &str) -> String {

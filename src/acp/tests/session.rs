@@ -760,8 +760,12 @@ async fn cola_restart_without_restore_fails_lost_session_visibly() {
 fn reused_wire_ids_keep_generations_isolated_in_the_store() {
     use crate::acp::session::{AcpSessionStore, StopReason};
     let store = AcpSessionStore::new();
-    let old = store.insert("reused".into(), "/old".into(), 1, 1_000);
-    let new = store.insert("reused".into(), "/new".into(), 2, 2_000);
+    let old = store
+        .insert("reused".into(), "/old".into(), 1, 1_000)
+        .expect("insert old");
+    let new = store
+        .insert("reused".into(), "/new".into(), 2, 2_000)
+        .expect("insert new");
     assert_eq!(old, "reused");
     assert_ne!(new, old, "a reused wire id gets a distinct neutral id");
     assert_eq!(store.wire_id(&old).as_deref(), Some("reused"));
@@ -1858,4 +1862,572 @@ async fn delayed_stop_past_prompt_deadline_abandons_when_cancel_is_ignored() {
         .anchor_of_user("msg_cola_fresh_race")
         .expect("fresh anchor");
     assert_eq!(transcript.settle(Some(&anchor)), TurnSettle::Complete);
+}
+
+fn arg(value: &str) -> String {
+    value.to_string()
+}
+
+fn request_count(fake: &FakeAcpAgent, method: &str) -> usize {
+    fake.requests()
+        .into_iter()
+        .filter(|(seen, _)| seen == method)
+        .count()
+}
+
+fn persistent_client(fake: &FakeAcpAgent, args: &[String], path: &Path) -> AcpClient {
+    AcpClient::with_sessions_file(
+        config_with_args(fake, args),
+        Authorship::in_memory(),
+        path.to_path_buf(),
+        "acp",
+    )
+    .expect("persistent ACP client")
+}
+
+#[tokio::test]
+async fn list_sessions_maps_advertised_rows_and_follows_pages() {
+    let fake = FakeAcpAgent::new();
+    let cwd_a = fake.dir().join("project-a").to_string_lossy().into_owned();
+    let cwd_b = fake.dir().join("project-b").to_string_lossy().into_owned();
+    let row_a = json!({
+        "sessionId": "acp-listed-a",
+        "cwd": cwd_a,
+        "title": "ACP 会话 A",
+        "updatedAt": "2025-10-29T14:22:15Z"
+    })
+    .to_string();
+    let row_b = json!({
+        "sessionId": "acp-listed-b",
+        "cwd": cwd_b,
+        "updatedAt": "2025-10-28T16:45:30Z"
+    })
+    .to_string();
+    let args = vec![
+        arg("--session-capability"),
+        arg("list"),
+        arg("--list-page-size"),
+        arg("1"),
+        arg("--listed-session"),
+        row_a,
+        arg("--listed-session"),
+        row_b,
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let list = client
+        .list_sessions(crate::backend::types::SessionListQuery::default())
+        .await
+        .expect("session/list");
+    assert_eq!(list.sessions.len(), 2);
+    assert!(!list.truncated);
+    assert_eq!(list.sessions[0].id, "acp-listed-a");
+    assert_eq!(list.sessions[0].title, "ACP 会话 A");
+    assert_eq!(list.sessions[0].directory, cwd_a);
+    assert_eq!(list.sessions[1].id, "acp-listed-b");
+    assert_eq!(list.sessions[1].title, "");
+    assert_eq!(list.sessions[1].directory, cwd_b);
+    assert_eq!(
+        request_count(&fake, "session/list"),
+        2,
+        "cursor pagination follows both pages"
+    );
+}
+
+#[tokio::test]
+async fn list_sessions_without_capability_is_empty_without_session_list_wire() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+    let list = client
+        .list_sessions(crate::backend::types::SessionListQuery::default())
+        .await
+        .expect("unadvertised list is empty");
+    assert!(list.sessions.is_empty());
+    assert_eq!(request_count(&fake, "session/list"), 0);
+}
+
+#[tokio::test]
+async fn update_session_title_calls_set_title_and_reflects_title() {
+    let fake = FakeAcpAgent::new();
+    let args = vec![arg("--session-capability"), arg("title")];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    client
+        .update_session_title(&session_id, "新标题")
+        .await
+        .expect("rename");
+    let request = fake
+        .requests()
+        .into_iter()
+        .find(|(method, _)| method == "session/set_title")
+        .map(|(_, request)| request)
+        .expect("set_title wire call");
+    assert_eq!(request["params"]["sessionId"], json!(session_id));
+    assert_eq!(request["params"]["title"], json!("新标题"));
+    let info = client
+        .session_info(&session_id, None)
+        .await
+        .expect("session info");
+    assert_eq!(info.title.as_deref(), Some("新标题"));
+}
+
+#[tokio::test]
+async fn update_session_title_without_capability_reports_unsupported_without_wire() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    let error = client
+        .update_session_title(&session_id, "新标题")
+        .await
+        .expect_err("title unsupported");
+    assert!(error.to_string().contains("session/set_title"), "{error}");
+    assert_eq!(request_count(&fake, "session/set_title"), 0);
+}
+
+#[tokio::test]
+async fn delete_session_calls_delete_and_removes_the_mapped_session() {
+    let fake = FakeAcpAgent::new();
+    let args = vec![arg("--session-capability"), arg("delete")];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    client.delete_session(&session_id).await.expect("delete");
+    let request = fake
+        .requests()
+        .into_iter()
+        .find(|(method, _)| method == "session/delete")
+        .map(|(_, request)| request)
+        .expect("session/delete wire call");
+    assert_eq!(request["params"]["sessionId"], json!(session_id));
+    assert!(client.transcript(&session_id).await.is_err());
+}
+
+#[tokio::test]
+async fn delete_session_without_capability_errors_without_wire() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    let error = client
+        .delete_session(&session_id)
+        .await
+        .expect_err("delete unsupported");
+    assert!(error.to_string().contains("session/delete"), "{error}");
+    assert_eq!(request_count(&fake, "session/delete"), 0);
+}
+
+#[tokio::test]
+async fn release_idle_session_closes_idle_when_close_is_advertised() {
+    let fake = FakeAcpAgent::new();
+    let args = vec![arg("--session-capability"), arg("close")];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    assert!(
+        client
+            .release_idle_session(&session_id)
+            .await
+            .expect("idle release")
+    );
+    let request = fake
+        .requests()
+        .into_iter()
+        .find(|(method, _)| method == "session/close")
+        .map(|(_, request)| request)
+        .expect("session/close wire call");
+    assert_eq!(request["params"]["sessionId"], json!(session_id));
+    assert_eq!(request_count(&fake, "session/delete"), 0);
+}
+
+#[tokio::test]
+async fn adopted_list_session_closes_when_idle_before_any_prompt() {
+    let fake = FakeAcpAgent::new();
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let listed = json!({
+        "sessionId": "acp-listed-close",
+        "cwd": directory,
+        "title": "列表关闭",
+        "updatedAt": "2025-10-29T14:22:15Z"
+    })
+    .to_string();
+    let args = vec![
+        arg("--session-capability"),
+        arg("list"),
+        arg("--session-capability"),
+        arg("close"),
+        arg("--listed-session"),
+        listed,
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let list = client
+        .list_sessions(crate::backend::types::SessionListQuery::default())
+        .await
+        .expect("list");
+    let id = list.sessions[0].id.clone();
+    assert!(
+        client.release_idle_session(&id).await.expect("idle close"),
+        "a listed live session adopted before another operation still closes"
+    );
+    assert_eq!(request_count(&fake, "session/close"), 1);
+}
+
+#[tokio::test]
+async fn release_idle_session_skips_unadvertised_or_busy_and_release_session_is_noop() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let unadvertised = create_session(&client, &directory).await;
+    assert!(
+        !client
+            .release_idle_session(&unadvertised)
+            .await
+            .expect("unadvertised close")
+    );
+    client
+        .release_session(&unadvertised)
+        .await
+        .expect("release_session no-op");
+    assert_eq!(request_count(&fake, "session/close"), 0);
+    assert_eq!(request_count(&fake, "session/delete"), 0);
+
+    let busy_fake = FakeAcpAgent::new();
+    let busy_args = vec![
+        arg("--session-capability"),
+        arg("close"),
+        arg("--session-capability"),
+        arg("delete"),
+        arg("--prompt-wait-for-cancel"),
+    ];
+    let busy_client = AcpClient::new(config_with_args(&busy_fake, &busy_args));
+    let busy_dir = busy_fake.dir().to_string_lossy().into_owned();
+    let busy = create_session(&busy_client, &busy_dir).await;
+    prompt(&busy_client, &busy, "忙", "msg_cola_busy_close").await;
+    busy_fake.wait_for_requests("session/prompt", 1).await;
+    assert!(
+        !busy_client
+            .release_idle_session(&busy)
+            .await
+            .expect("busy session skipped")
+    );
+    assert_eq!(request_count(&busy_fake, "session/close"), 0);
+    busy_client.interrupt(&busy).await.expect("stop busy");
+    wait_idle(&busy_client, &busy).await;
+}
+
+#[tokio::test]
+async fn agent_process_respawn_resumes_without_list_capability() {
+    let fake = FakeAcpAgent::new();
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let args = vec![
+        arg("--fixed-session-id"),
+        arg("w"),
+        arg("--session-capability"),
+        arg("resume"),
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session_id = create_session(&client, &directory).await;
+    prompt(&client, &session_id, "第一问", "msg_cola_resume_1").await;
+    wait_idle(&client, &session_id).await;
+    assert_eq!(
+        client.restart_server().await.expect("restart"),
+        RestartOutcome::Restarted
+    );
+    prompt(&client, &session_id, "第二问", "msg_cola_resume_2").await;
+    wait_idle(&client, &session_id).await;
+    assert_eq!(request_count(&fake, "session/list"), 0);
+    assert_eq!(request_count(&fake, "session/resume"), 1);
+    assert_eq!(request_count(&fake, "session/load"), 0);
+    assert_eq!(request_count(&fake, "session/prompt"), 2);
+}
+
+#[tokio::test]
+async fn cola_restart_resumes_the_mapped_session_when_resume_is_advertised() {
+    let fake = FakeAcpAgent::new();
+    let session_file = fake.dir().join("acp_sessions.json");
+    let args = vec![arg("--load-session"), arg("--session-capability"), arg("resume")];
+    let directory = fake.dir().join("project");
+    std::fs::create_dir_all(&directory).expect("project directory");
+    let directory = directory.to_string_lossy().into_owned();
+    let first = persistent_client(&fake, &args, &session_file);
+    let session_id = create_session(&first, &directory).await;
+    drop(first);
+
+    let restarted = persistent_client(&fake, &args, &session_file);
+    prompt(&restarted, &session_id, "重启后继续", "msg_cola_restart_resume").await;
+    wait_idle(&restarted, &session_id).await;
+    assert_eq!(request_count(&fake, "session/resume"), 1);
+    assert_eq!(request_count(&fake, "session/load"), 0);
+    let transcript = restarted.transcript(&session_id).await.expect("transcript");
+    assert!(
+        transcript
+            .messages
+            .iter()
+            .any(|message| message.text() == "重启后继续")
+    );
+}
+
+#[tokio::test]
+async fn cola_restart_loads_the_session_and_replays_history_when_resume_is_absent() {
+    let fake = FakeAcpAgent::new();
+    let session_file = fake.dir().join("acp_sessions.json");
+    let args = vec![
+        arg("--load-session"),
+        arg("--load-replay"),
+        update(json!({
+            "sessionUpdate": "user_message_chunk",
+            "content": { "type": "text", "text": "旧问题" }
+        })),
+        arg("--load-replay"),
+        update(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "旧回答" }
+        })),
+    ];
+    let directory = fake.dir().join("project");
+    std::fs::create_dir_all(&directory).expect("project directory");
+    let directory = directory.to_string_lossy().into_owned();
+    let first = persistent_client(&fake, &args, &session_file);
+    let session_id = create_session(&first, &directory).await;
+    drop(first);
+
+    let restarted = persistent_client(&fake, &args, &session_file);
+    prompt(&restarted, &session_id, "继续", "msg_cola_restart_load").await;
+    wait_idle(&restarted, &session_id).await;
+    let load = fake
+        .requests()
+        .into_iter()
+        .find(|(method, _)| method == "session/load")
+        .map(|(_, request)| request)
+        .expect("session/load wire call");
+    assert_eq!(load["params"]["sessionId"], json!(session_id));
+    assert_eq!(request_count(&fake, "session/resume"), 0);
+    let transcript = restarted.transcript(&session_id).await.expect("transcript");
+    let texts: Vec<String> = transcript.messages.iter().map(|message| message.text()).collect();
+    for expected in ["旧问题", "旧回答", "继续"] {
+        assert!(texts.iter().any(|text| text == expected), "{texts:?}");
+    }
+}
+
+#[tokio::test]
+async fn cola_restart_without_resume_or_load_returns_typed_lost_session_new_remedy() {
+    let fake = FakeAcpAgent::new();
+    let session_file = fake.dir().join("acp_sessions.json");
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let first = persistent_client(&fake, &[], &session_file);
+    let session_id = create_session(&first, &directory).await;
+    drop(first);
+
+    let restarted = persistent_client(&fake, &[], &session_file);
+    let error = restarted
+        .transcript(&session_id)
+        .await
+        .expect_err("lost session cannot read as success");
+    assert!(
+        matches!(
+            &error,
+            crate::error::BridgeError::SessionLost { session_id: id, .. } if id == &session_id
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("lost"), "{error}");
+    assert!(error.to_string().contains("/new"), "{error}");
+    let prompt_error = restarted
+        .prompt(
+            &session_id,
+            "继续",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_lost_after_restart"),
+        )
+        .await
+        .expect_err("lost session refuses prompt");
+    assert!(
+        matches!(
+            &prompt_error,
+            crate::error::BridgeError::SessionLost { session_id: id, .. } if id == &session_id
+        ),
+        "{prompt_error:?}"
+    );
+    assert!(prompt_error.to_string().contains("/new"));
+    assert_eq!(request_count(&fake, "session/resume"), 0);
+    assert_eq!(request_count(&fake, "session/load"), 0);
+    assert_eq!(request_count(&fake, "session/prompt"), 0);
+}
+
+#[tokio::test]
+async fn failed_resume_reports_lost_session_instead_of_false_success() {
+    let fake = FakeAcpAgent::new();
+    let args = vec![
+        arg("--session-capability"),
+        arg("resume"),
+        arg("--fail-method"),
+        arg("session/resume"),
+        arg("--fail-message"),
+        arg("resume unavailable"),
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    assert_eq!(
+        client.restart_server().await.expect("restart"),
+        RestartOutcome::Restarted
+    );
+    let error = client
+        .prompt(
+            &session_id,
+            "继续",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_failed_resume"),
+        )
+        .await
+        .expect_err("failed resume is lost");
+    assert!(
+        matches!(
+            &error,
+            crate::error::BridgeError::SessionLost { session_id: id, .. } if id == &session_id
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("resume unavailable"), "{error}");
+    assert!(error.to_string().contains("/new"), "{error}");
+    assert_eq!(request_count(&fake, "session/prompt"), 0);
+}
+
+#[tokio::test]
+async fn delete_only_mapped_session_deletes_after_respawn() {
+    let fake = FakeAcpAgent::new();
+    let session_file = fake.dir().join("acp_sessions.json");
+    let args = vec![arg("--session-capability"), arg("delete")];
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let client = persistent_client(&fake, &args, &session_file);
+    let session_id = create_session(&client, &directory).await;
+    assert_eq!(
+        client.restart_server().await.expect("restart"),
+        RestartOutcome::Restarted
+    );
+    client
+        .delete_session(&session_id)
+        .await
+        .expect("delete-only mapped session deletes after respawn");
+    let request = fake
+        .requests()
+        .into_iter()
+        .find(|(method, _)| method == "session/delete")
+        .map(|(_, request)| request)
+        .expect("session/delete wire call");
+    assert_eq!(request["params"]["sessionId"], json!(session_id));
+    assert_eq!(request_count(&fake, "session/resume"), 0);
+    assert_eq!(request_count(&fake, "session/load"), 0);
+}
+
+#[test]
+fn acp_capabilities_keep_diffs_mcp_and_background_absent() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+    let capabilities = client.capabilities();
+    assert!(!capabilities.diffs);
+    assert!(!capabilities.mcp);
+    assert!(!capabilities.background_runs);
+}
+
+#[tokio::test]
+async fn advertised_fork_capability_is_never_called() {
+    let fake = FakeAcpAgent::new();
+    let args = vec![
+        arg("--session-capability"),
+        arg("fork"),
+        arg("--session-capability"),
+        arg("list"),
+        arg("--session-capability"),
+        arg("title"),
+        arg("--session-capability"),
+        arg("delete"),
+        arg("--session-capability"),
+        arg("close"),
+        arg("--load-session"),
+        arg("--session-capability"),
+        arg("resume"),
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    client
+        .update_session_title(&session_id, "Fork stays unwired")
+        .await
+        .expect("title");
+    client
+        .list_sessions(crate::backend::types::SessionListQuery::default())
+        .await
+        .expect("list");
+    assert!(client.release_idle_session(&session_id).await.expect("close"));
+    client
+        .delete_session(&session_id)
+        .await
+        .expect("delete after close");
+    assert_eq!(request_count(&fake, "session/fork"), 0);
+}
+
+#[tokio::test]
+async fn delete_only_persisted_session_deletes_after_cola_restart() {
+    let fake = FakeAcpAgent::new();
+    let session_file = fake.dir().join("acp_sessions.json");
+    let args = vec![arg("--session-capability"), arg("delete")];
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let first = persistent_client(&fake, &args, &session_file);
+    let session_id = create_session(&first, &directory).await;
+    drop(first);
+
+    let restarted = persistent_client(&fake, &args, &session_file);
+    restarted
+        .delete_session(&session_id)
+        .await
+        .expect("delete-only persisted session deletes after cola restart");
+    assert_eq!(request_count(&fake, "session/delete"), 1);
+    assert_eq!(request_count(&fake, "session/resume"), 0);
+    assert_eq!(request_count(&fake, "session/load"), 0);
+}
+
+#[tokio::test]
+async fn title_and_delete_without_capabilities_after_restart_report_unsupported_without_session_wire() {
+    let fake = FakeAcpAgent::new();
+    let session_file = fake.dir().join("acp_sessions.json");
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let first = persistent_client(&fake, &[], &session_file);
+    let session_id = create_session(&first, &directory).await;
+    drop(first);
+
+    let restarted = persistent_client(&fake, &[], &session_file);
+    let title_error = restarted
+        .update_session_title(&session_id, "标题")
+        .await
+        .expect_err("title unsupported after restart");
+    assert!(
+        title_error.to_string().contains("session/set_title"),
+        "{title_error}"
+    );
+    let delete_error = restarted
+        .delete_session(&session_id)
+        .await
+        .expect_err("delete unsupported after restart");
+    assert!(
+        delete_error.to_string().contains("session/delete"),
+        "{delete_error}"
+    );
+    for method in [
+        "session/set_title",
+        "session/delete",
+        "session/resume",
+        "session/load",
+        "session/list",
+    ] {
+        assert_eq!(request_count(&fake, method), 0, "{method} must not be sent");
+    }
 }

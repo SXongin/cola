@@ -441,6 +441,49 @@ async fn report_topic_adoption_failure(
     }
 }
 
+/// `/name` on an active Session: rename it on the backend, invalidate the
+/// session-list cache, sync a cover-rooted topic's cover card, and reply. A
+/// backend that does not support renaming reports the refusal to the user
+/// instead of dropping the command silently.
+pub(crate) async fn rename_active_session(
+    handles: &crate::bridge::handles::CommandHandles,
+    id: &str,
+    name: &str,
+    message_id: &str,
+) -> crate::error::Result<()> {
+    let result = handles.flow.backend.update_session_title(id, name).await;
+    // A failed response can still have applied the remote title (e.g. a
+    // timeout after the agent stored it), and the adapter may already hold the
+    // requested title locally — never serve a stale `/switch` cache.
+    handles.flow.sessions.invalidate_cache().await;
+    if result.is_ok() || result.is_err() {
+        sync_topic_cover_title(
+            &handles.flow.cards,
+            &handles.flow.sessions,
+            &handles.flow.backend,
+            id,
+        )
+        .await;
+    }
+    match result {
+        Ok(()) => {
+            handles
+                .flow
+                .platform
+                .reply_text(message_id, &format!("Renamed to \"{name}\"."))
+                .await?;
+        }
+        Err(error) => {
+            handles
+                .flow
+                .platform
+                .reply_text(message_id, &format!("⚠️ 设置会话标题失败：{error}"))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 /// ADR-0023: when the server's session title differs from the one shown on the
 /// topic cover card, rebuild the card in place. The cover card is the thread
 /// root, so this is what the chat-list topic entry displays — the patch keeps
