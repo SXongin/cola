@@ -678,6 +678,44 @@ async fn compaction_updates_and_summary_chunks_patch_the_neutral_entry() {
 }
 
 #[tokio::test]
+async fn same_kind_edit_locations_update_refreshes_the_file_detail() {
+    let updates = vec![
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_edit_locations",
+            "title": "Edit file",
+            "kind": "edit",
+            "status": "in_progress",
+            "locations": [{ "path": "/old", "line": 1 }],
+        }),
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_edit_locations",
+            "locations": [{ "path": "/new", "line": 2 }],
+        }),
+    ];
+    let (_fake, transcript) = run_updates(&updates).await;
+    let call = tool_call(&transcript, "call_edit_locations");
+    assert_eq!(call.locations[0].path, "/new");
+    let ToolDetail::FileEdits(edits) = &call.detail else {
+        panic!("the same-kind edit keeps FileEdits detail: {:?}", call.detail);
+    };
+    assert_eq!(edits.len(), 1);
+    assert_eq!(
+        edits[0].path, "/new",
+        "locations update refreshes synthesized edit detail"
+    );
+    assert_eq!(call.status, ToolStatus::Running);
+    let card = CardBuilder::new()
+        .with_state(CardState::Streaming)
+        .with_tool(ToolPanel::new(call.clone()))
+        .build();
+    let text = crate::bridge::test_support::card_text(&card);
+    assert!(text.contains("/new"), "{text}");
+    assert!(!text.contains("/old"), "{text}");
+}
+
+#[tokio::test]
 async fn opaque_tool_title_update_refreshes_identity_without_name() {
     let updates = vec![
         json!({
