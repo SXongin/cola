@@ -286,7 +286,7 @@ The staged client-capability declaration now advertises `fs.readTextFile`,
 existing stdio JSON-RPC transport:
 
 - `fs/read_text_file` honors `line`/`limit` and `fs/write_text_file` creates a
-  missing file; `terminal/create` spawns without a shell with `args`, `env`,
+  missing file (missing parent directories fail closed without creation); `terminal/create` spawns without a shell with `args`, `env`,
   `cwd` and `outputByteLimit`, and `terminal/output`, `terminal/wait_for_exit`,
   `terminal/kill` and `terminal/release` own the child lifecycle, reaping it on
   release and on process shutdown/death/detach. Returned terminal output has
@@ -298,9 +298,11 @@ existing stdio JSON-RPC transport:
   Session Root Set, then open component-verified without following a swapped
   symlink or moved parent (Linux resolves the full relative path in one
   `openat2` call from an anchored root descriptor with `BENEATH|NO_SYMLINKS|
-  NO_MAGICLINKS`; other Unix fails closed; Windows holds no-delete directory
-  handles and rejects every reparse-point component, including the terminal
-  cwd), failing closed on resolution or open errors. An out-of-root
+  NO_MAGICLINKS`; macOS resolves the full relative path from an anchored root
+  descriptor with `O_NOFOLLOW_ANY`; unsupported Unix targets fail closed;
+  Windows holds no-delete directory handles and rejects every reparse-point
+  component, including the terminal cwd), failing closed on resolution or
+  open errors. An out-of-root
   path/cwd raises a cola-initiated confirmation using the neutral
   `allow_once`/`reject` Permission Options and `PermissionDecision::Explicit`,
   so `/autoaccept` never answers it; rejection returns a JSON-RPC error to the

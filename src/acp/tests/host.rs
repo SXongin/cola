@@ -82,7 +82,7 @@ async fn fs_callbacks_read_with_line_limit_and_create_missing_file_inside_root()
     std::fs::create_dir_all(&project).expect("project dir");
     let hello = project.join("hello.txt");
     std::fs::write(&hello, "one\ntwo\nthree\nfour\n").expect("seed file");
-    let created = project.join("nested").join("deep").join("created.txt");
+    let created = project.join("created.txt");
     let args = script_args(&[
         (
             "fs/read_text_file",
@@ -118,6 +118,61 @@ async fn fs_callbacks_read_with_line_limit_and_create_missing_file_inside_root()
             .await
             .expect("permissions")
             .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn fs_write_missing_parent_fails_closed_without_creating_directories() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let missing_parent = project.join("nested");
+    let target = missing_parent.join("deep").join("created.txt");
+    let args = script_args(&[(
+        "fs/write_text_file",
+        session_params(json!({
+            "path": target.to_string_lossy(),
+            "content": "should not write",
+        })),
+    )]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_trigger_missing_parent").await;
+    let responses = fake.wait_for_client_responses(1).await;
+    assert!(
+        responses[0].get("error").is_some(),
+        "a missing parent must fail closed: {responses:?}"
+    );
+    assert!(
+        !missing_parent.exists(),
+        "no missing parent directory may be created"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn safe_write_missing_parent_creates_no_directory_even_with_symlink() {
+    use std::os::unix::fs::symlink;
+
+    use super::super::safe_fs::write_file_verified;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let anchor = std::fs::canonicalize(dir.path())
+        .expect("canonical temp")
+        .join("project");
+    let outside = anchor.parent().expect("parent").join("outside");
+    std::fs::create_dir_all(&anchor).expect("project dir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+
+    let target = anchor.join("nested").join("deep").join("created.txt");
+    write_file_verified(&anchor, &target, "no").expect_err("missing parent must fail");
+    assert!(!anchor.join("nested").exists(), "no directory side effect");
+
+    symlink(&outside, anchor.join("nested")).expect("swap nested to symlink");
+    write_file_verified(&anchor, &target, "no").expect_err("symlinked missing parent must fail closed");
+    assert!(
+        !outside.join("deep").exists(),
+        "no directory may be created outside through the swapped parent"
     );
 }
 
@@ -1481,8 +1536,7 @@ fn safe_open_rejects_parent_swaps_for_read_and_write() {
     let write_target = project.join(".claude").join("settings.json");
     std::fs::remove_dir(project.join(".claude")).expect("remove claude");
     symlink(&outside, project.join(".claude")).expect("swap claude to symlink");
-    write_file_verified(&project, &write_target, "escape", false)
-        .expect_err("write must refuse a swapped parent");
+    write_file_verified(&project, &write_target, "escape").expect_err("write must refuse a swapped parent");
     assert!(
         !outside.join("settings.json").exists(),
         "no write may escape through a swapped parent"
@@ -1556,8 +1610,7 @@ fn windows_safe_open_rejects_parent_and_leaf_reparse_points() {
     let write_target = project.join(".claude").join("settings.json");
     std::fs::remove_dir(project.join(".claude")).expect("remove claude");
     symlink_dir(&outside, project.join(".claude")).expect("swap claude to reparse");
-    write_file_verified(&project, &write_target, "escape", false)
-        .expect_err("write must reject a reparse parent");
+    write_file_verified(&project, &write_target, "escape").expect_err("write must reject a reparse parent");
     assert!(!outside.join("settings.json").exists());
 
     let leaf = project.join("leaf.txt");
