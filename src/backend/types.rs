@@ -2205,6 +2205,21 @@ mod tests {
             None,
             "minLength:1 still rejects an explicit empty string"
         );
+        let optional_min = QuestionInfo {
+            key: "optional_min".into(),
+            kind: FormFieldKind::String,
+            min_length: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(
+            field_answer(&optional_min, &["ab".into()]),
+            None,
+            "an optional string still enforces minLength when supplied"
+        );
+        assert_eq!(
+            field_answer(&optional_min, &["abc".into()]),
+            Some(FormValue::Text("abc".into()))
+        );
         // The positional wire form keeps the integer integral.
         assert_eq!(decoded[0].value.as_ref().unwrap().to_strings(), vec!["3"]);
 

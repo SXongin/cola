@@ -58,8 +58,8 @@ enum FieldConstraint {
         values: Option<Vec<f64>>,
     },
     Integer {
-        minimum: Option<f64>,
-        maximum: Option<f64>,
+        minimum: Option<IntegerBound>,
+        maximum: Option<IntegerBound>,
         values: Option<Vec<i64>>,
     },
     Boolean {
@@ -80,6 +80,64 @@ impl FieldConstraint {
             Self::Integer { .. } => FormFieldKind::Integer,
             Self::Boolean { .. } => FormFieldKind::Boolean,
             Self::Multiselect { .. } => FormFieldKind::Multiselect,
+        }
+    }
+}
+
+/// `i64::MIN` as an f64 (`-2^63`): the inclusive lower edge of the integer
+/// range for fractional-bound threshold clamping.
+const INTEGER_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
+/// The exclusive upper edge (`2^63`) for fractional-bound threshold clamping.
+const INTEGER_LIMIT_F64: f64 = 9_223_372_036_854_775_808.0;
+
+/// One numeric integer-schema bound: exact integer JSON values stay `i128` so
+/// bounds above 2^53 compare without f64 rounding; fractional (or otherwise
+/// float-parsed) bounds use floor/ceil integer thresholds with saturation.
+#[derive(Debug, Clone, Copy)]
+enum IntegerBound {
+    Exact(i128),
+    Float(f64),
+}
+
+impl IntegerBound {
+    fn violates_minimum(self, integer: i64) -> bool {
+        match self {
+            Self::Exact(bound) => (integer as i128) < bound,
+            Self::Float(bound) => {
+                let threshold = bound.ceil();
+                if threshold <= INTEGER_MIN_F64 {
+                    false
+                } else if threshold >= INTEGER_LIMIT_F64 {
+                    true
+                } else {
+                    integer < threshold as i64
+                }
+            }
+        }
+    }
+
+    fn violates_maximum(self, integer: i64) -> bool {
+        match self {
+            Self::Exact(bound) => (integer as i128) > bound,
+            Self::Float(bound) => {
+                let threshold = bound.floor();
+                if threshold < INTEGER_MIN_F64 {
+                    true
+                } else if threshold >= INTEGER_LIMIT_F64 {
+                    false
+                } else {
+                    integer > threshold as i64
+                }
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for IntegerBound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exact(bound) => write!(f, "{bound}"),
+            Self::Float(bound) => write!(f, "{bound}"),
         }
     }
 }
@@ -342,8 +400,8 @@ fn parse_number_field(
 fn parse_integer_field(
     raw: &Map<String, Value>,
 ) -> Result<(FieldConstraint, Vec<QuestionOption>, bool, Option<FormValue>), String> {
-    let minimum = optional_f64(raw, "minimum")?;
-    let maximum = optional_f64(raw, "maximum")?;
+    let minimum = optional_integer_bound(raw, "minimum")?;
+    let maximum = optional_integer_bound(raw, "maximum")?;
     let values = parse_integer_values(raw)?;
     let default_value = match raw.get("default") {
         None | Some(Value::Null) => None,
@@ -362,11 +420,15 @@ fn parse_integer_field(
         {
             return Err("integer default is not one of the allowed values".to_string());
         }
-        if minimum.is_some_and(|min| (integer as f64) < min) {
-            return Err(format!("integer default is below the minimum {minimum:?}"));
+        if let Some(min) = minimum
+            && min.violates_minimum(integer)
+        {
+            return Err(format!("integer default is below the minimum {min}"));
         }
-        if maximum.is_some_and(|max| (integer as f64) > max) {
-            return Err(format!("integer default is above the maximum {maximum:?}"));
+        if let Some(max) = maximum
+            && max.violates_maximum(integer)
+        {
+            return Err(format!("integer default is above the maximum {max}"));
         }
     }
     Ok((
@@ -780,6 +842,25 @@ fn optional_f64(object: &Map<String, Value>, key: &str) -> Result<Option<f64>, S
     }
 }
 
+fn optional_integer_bound(object: &Map<String, Value>, key: &str) -> Result<Option<IntegerBound>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let number = value
+                .as_number()
+                .ok_or_else(|| format!("`{key}` must be a finite number"))?;
+            if let Some(integer) = number.as_i128() {
+                return Ok(Some(IntegerBound::Exact(integer)));
+            }
+            let float = number
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| format!("`{key}` must be a finite number"))?;
+            Ok(Some(IntegerBound::Float(float)))
+        }
+    }
+}
+
 fn optional_usize(object: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> {
     match object.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -886,8 +967,8 @@ fn validate_number_value(
 }
 
 fn validate_integer_value(
-    minimum: Option<f64>,
-    maximum: Option<f64>,
+    minimum: Option<IntegerBound>,
+    maximum: Option<IntegerBound>,
     values: Option<&[i64]>,
     value: &FormValue,
 ) -> Result<Value, String> {
@@ -899,11 +980,15 @@ fn validate_integer_value(
     {
         return Err(format!("`{integer}` is not one of the allowed values"));
     }
-    if minimum.is_some_and(|min| (*integer as f64) < min) {
-        return Err(format!("integer is below the minimum {minimum:?}"));
+    if let Some(min) = minimum
+        && min.violates_minimum(*integer)
+    {
+        return Err(format!("integer is below the minimum {min}"));
     }
-    if maximum.is_some_and(|max| (*integer as f64) > max) {
-        return Err(format!("integer is above the maximum {maximum:?}"));
+    if let Some(max) = maximum
+        && max.violates_maximum(*integer)
+    {
+        return Err(format!("integer is above the maximum {max}"));
     }
     Ok(json!(integer))
 }

@@ -613,6 +613,85 @@ async fn fractional_numeric_bounds_validate_defaults_when_blank() {
 }
 
 #[tokio::test]
+async fn large_integer_bounds_compare_exactly_above_f64_precision() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "大整数边界",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "maxed": { "type": "integer", "title": "上限", "maximum": 9_007_199_254_740_992_i64 },
+                "mined": { "type": "integer", "title": "下限", "minimum": 9_007_199_254_740_992_i64 }
+            }
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project_text).await;
+    trigger(&client, &session, "msg_large_integer_bounds").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    let request_id = &pending[0].id;
+    let directory = Some(project_text.as_str());
+    let answers = |maxed: i64, mined: i64| {
+        vec![
+            answer("maxed", FormValue::Integer(maxed)),
+            answer("mined", FormValue::Integer(mined)),
+        ]
+    };
+    let above = client
+        .reply_question(
+            &session,
+            request_id,
+            &answers(9_007_199_254_740_993, 9_007_199_254_740_992),
+            directory,
+        )
+        .await
+        .expect_err("2^53 + 1 must not round down to the 2^53 maximum");
+    assert!(above.to_string().contains("above the maximum"), "{above}");
+    let below = client
+        .reply_question(
+            &session,
+            request_id,
+            &answers(9_007_199_254_740_992, 9_007_199_254_740_991),
+            directory,
+        )
+        .await
+        .expect_err("2^53 - 1 must not round up to the 2^53 minimum");
+    assert!(below.to_string().contains("below the minimum"), "{below}");
+    assert_eq!(
+        client.list_questions(None).await.expect("list").len(),
+        1,
+        "rejected exact-bound answers leave the elicitation pending"
+    );
+    client
+        .reply_question(
+            &session,
+            request_id,
+            &answers(9_007_199_254_740_992, 9_007_199_254_740_992),
+            directory,
+        )
+        .await
+        .expect("inclusive 2^53 bounds accept 2^53 exactly");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({
+            "action": "accept",
+            "content": {
+                "maxed": 9_007_199_254_740_992_i64,
+                "mined": 9_007_199_254_740_992_i64
+            }
+        }),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
 async fn form_elicitation_decline_and_cancel_reply_matching_actions() {
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join("project");
@@ -2537,6 +2616,36 @@ async fn malformed_elicitation_requests_refused_with_invalid_params() {
                 }
             }
         }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "integer default above 2^53 maximum",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "count": {
+                        "type": "integer",
+                        "maximum": 9_007_199_254_740_992_i64,
+                        "default": 9_007_199_254_740_993_i64
+                    }
+                }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "integer default below 2^53 minimum",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "count": {
+                        "type": "integer",
+                        "minimum": 9_007_199_254_740_992_i64,
+                        "default": 9_007_199_254_740_991_i64
+                    }
+                }
+            }
+        }),
     ];
     let scripted = requests
         .iter()
@@ -2735,7 +2844,7 @@ async fn required_string_card_min_length_rejects_empty_before_reply() {
         "message": "姓名",
         "requestedSchema": {
             "type": "object",
-            "properties": { "name": { "type": "string", "title": "姓名", "minLength": 1 } },
+            "properties": { "name": { "type": "string", "title": "姓名", "minLength": 3 } },
             "required": ["name"]
         }
     });
@@ -2782,6 +2891,28 @@ async fn required_string_card_min_length_rejects_empty_before_reply() {
         client.list_questions(None).await.expect("list").len(),
         1,
         "the elicitation remains pending after the rejected empty submit"
+    );
+    let short = custom_answer_submit_callback(&cards[0], json!({ "custom_0": "ab" }));
+    let result = app
+        .host_action_on_message(short, &message_id)
+        .await
+        .expect("minLength validation toast for a short value");
+    assert!(
+        result
+            .toast
+            .as_deref()
+            .is_some_and(|toast| toast.contains("至少需要 3 个字符")),
+        "the user sees the exact minLength message: {:?}",
+        result.toast
+    );
+    assert!(
+        fake.client_responses().is_empty(),
+        "a too-short value is rejected before replying accept"
+    );
+    assert_eq!(
+        client.list_questions(None).await.expect("list").len(),
+        1,
+        "the elicitation remains pending after the too-short submit"
     );
 }
 
