@@ -1261,7 +1261,6 @@ async fn read_loop(stdout: ChildStdout, shared: Weak<ProcessShared>) {
 }
 
 fn spawn_inbound_request(shared: &Arc<ProcessShared>, id: Value, method: &str, params: Value) {
-    let arrival = (shared.requests.arrival)(method, &params);
     let (delivery, ack) = ResponseDelivery::channel();
     let permission_guard = (method == "session/request_permission")
         .then(|| {
@@ -1272,6 +1271,7 @@ fn spawn_inbound_request(shared: &Arc<ProcessShared>, id: Value, method: &str, p
         })
         .flatten()
         .map(|session_id| ActivePermissionResponse::begin(Arc::clone(shared), session_id));
+    let arrival = (shared.requests.arrival)(method, &params);
     let future = (shared.requests.handle)(id.clone(), method.to_string(), params, arrival, delivery);
     let sender = shared.outgoing.clone();
     let command = shared.command.clone();

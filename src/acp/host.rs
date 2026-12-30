@@ -60,6 +60,17 @@ struct CancellingSession {
     deliveries: Vec<(String, ResponseDelivery)>,
 }
 
+pub(crate) struct CancellationWindowGuard {
+    host: Arc<AcpHost>,
+    session_id: String,
+}
+
+impl Drop for CancellationWindowGuard {
+    fn drop(&mut self) {
+        self.host.abort_cancellation_window(&self.session_id);
+    }
+}
+
 #[derive(Default)]
 struct Confirmations {
     pending: BTreeMap<String, PendingPermission>,
@@ -301,6 +312,28 @@ impl AcpHost {
         };
         deliver_cancel(pending.responder, request_id)?;
         await_permission_delivery(request_id, pending.delivery).await
+    }
+
+    /// Cancellation-safe guard for a cancellation window: if the owning future
+    /// is dropped before `finish_cancellation_window`, removing the window here
+    /// keeps later permissions from being cancelled forever.
+    pub(crate) fn begin_cancellation_window_guard(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> CancellationWindowGuard {
+        self.begin_cancellation_window(session_id);
+        CancellationWindowGuard {
+            host: Arc::clone(self),
+            session_id: session_id.to_string(),
+        }
+    }
+
+    fn abort_cancellation_window(&self, session_id: &str) {
+        self.confirmations
+            .lock()
+            .expect("acp host confirmations")
+            .cancelling
+            .remove(session_id);
     }
 
     /// Open a cancellation window for `session_id`: any permission arriving
@@ -883,7 +916,10 @@ pub(crate) fn request_handler(host: Arc<AcpHost>) -> RequestHandler {
                 let started = host.start_permission_request(&params, arrival, delivery);
                 Box::pin(async move {
                     match started {
-                        StartedPermission::Immediate(result) => result,
+                        StartedPermission::Immediate(result) => {
+                            host.pause_permission_gate().await;
+                            result
+                        }
                         StartedPermission::Waiting(answer) => host.await_permission_answer(answer).await,
                     }
                 })

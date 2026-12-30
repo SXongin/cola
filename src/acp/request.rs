@@ -8,7 +8,6 @@ use serde_json::Value;
 use super::error::AcpError;
 use super::host::AcpHost;
 use super::transport::{AcpProcess, WaitStep};
-use crate::error::Result as BridgeResult;
 
 pub(crate) enum RpcFailure {
     /// The request was refused before it entered the outgoing queue.
@@ -36,7 +35,7 @@ pub(crate) async fn request_classified_after_permissions(
     request_classified_inner(process, method, params, Some(permissions_session), timeout).await
 }
 
-pub(crate) async fn request_classified_inner(
+async fn request_classified_inner(
     process: &AcpProcess,
     method: &str,
     params: Value,
@@ -68,14 +67,11 @@ pub(crate) async fn request_classified_inner(
     }
 }
 
-pub(crate) async fn finish_cancellation_window_result<T>(
-    host: &AcpHost,
-    session_id: &str,
-    result: BridgeResult<T>,
-) -> BridgeResult<T> {
-    let finished = host.finish_cancellation_window(session_id).await;
-    match result {
-        Err(error) => Err(error),
-        Ok(value) => finished.map(|_| value),
+pub(crate) async fn finish_cancellation_window_after_control(host: &AcpHost, session_id: &str) {
+    if let Err(error) = host.finish_cancellation_window(session_id).await {
+        tracing::warn!(
+            session = %session_id,
+            "ACP permission cancellation cleanup after control failed: {error}"
+        );
     }
 }
