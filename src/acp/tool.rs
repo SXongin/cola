@@ -86,6 +86,10 @@ pub(crate) fn decode_tool_call(update: &Value, started_at: i64) -> Option<ToolCa
 /// their previous value; `content` and `locations` replace their collections.
 pub(crate) fn apply_tool_update(call: &mut ToolCall, update: &Value) {
     let title_derives_identity = identity_derived_from_title(call);
+    let kind_changed = update
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| decode_kind(Some(kind)) != call.kind);
     if let Some(kind) = update.get("kind").and_then(Value::as_str) {
         call.kind = decode_kind(Some(kind));
     }
@@ -122,10 +126,12 @@ pub(crate) fn apply_tool_update(call: &mut ToolCall, update: &Value) {
     let location_items = update.get("locations").and_then(Value::as_array);
     if let Some(content) = update.get("content").and_then(Value::as_array) {
         items = decode_content(content);
-    } else if location_items.is_some() && edits_are_location_only(call) {
+    } else if edits_are_location_only(call) && (location_items.is_some() || kind_changed) {
         // The FileEdits detail was synthesized from the old locations, not
-        // from tool content; rebuilding from the new locations replaces it.
-        items.clear();
+        // from tool content; a locations or kind update derives the new shape
+        // from the updated locations instead of turning the placeholder into
+        // fake diff text.
+        items.retain(|item| !matches!(item, DecodedItem::Diff(_)));
     }
     if let Some(locations) = location_items {
         call.locations = decode_locations(locations);

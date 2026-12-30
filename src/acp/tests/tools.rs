@@ -11,7 +11,7 @@ use crate::acp::session::AcpSessionStore;
 use crate::backend::types::{CreateSessionInput, Location, SessionStatus};
 use crate::backend::{
     Backend, CompactionReason, CompactionStatus, ContentBlock, FileAction, MessageRole, Part,
-    ServerLifecycle, SessionTranscript, ToolDetail, ToolKind, ToolStatus,
+    ServerLifecycle, SessionTranscript, ToolDetail, ToolKind, ToolOutput, ToolStatus,
 };
 use crate::feishu::card::CardState;
 use crate::feishu::card::shell::CardBuilder;
@@ -579,6 +579,65 @@ async fn plan_removed_of_an_unknown_plan_is_ignored() {
 }
 
 #[tokio::test]
+async fn kind_change_from_location_only_edit_to_read_does_not_leak_fake_diff() {
+    let updates = vec![
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_edit_to_read",
+            "title": "Edit then read",
+            "kind": "edit",
+            "status": "in_progress",
+            "locations": [{ "path": "/work/item.rs", "line": 1 }],
+        }),
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_edit_to_read",
+            "kind": "read",
+        }),
+    ];
+    let (_fake, transcript) = run_updates(&updates).await;
+    let call = tool_call(&transcript, "call_edit_to_read");
+    assert!(matches!(
+        &call.detail,
+        ToolDetail::Read { path: Some(path), .. } if path == "/work/item.rs"
+    ));
+    assert!(
+        call.output.blocks.is_empty(),
+        "a location-only edit must not become diff content on a read panel: {:?}",
+        call.output.blocks
+    );
+    let card = CardBuilder::new()
+        .with_state(CardState::Streaming)
+        .with_tool(ToolPanel::new(call.clone()))
+        .build();
+    let text = crate::bridge::test_support::card_text(&card);
+    assert!(text.contains("/work/item.rs"), "{text}");
+    assert!(!text.contains("@@"), "no fake diff on the read panel: {text}");
+}
+
+#[tokio::test]
+async fn markdown_plan_update_keeps_prose_with_checklist_steps() {
+    let updates = vec![json!({
+        "sessionUpdate": "plan_update",
+        "plan": {
+            "type": "markdown",
+            "planId": "plan-prose",
+            "content": "Keep the deployment safe.\n- [ ] Update config",
+        },
+    })];
+    let (_fake, transcript) = run_updates(&updates).await;
+    let anchor = transcript.anchor_of_user("msg_anchor").expect("anchor");
+    let todo = transcript.turn_for_user(&anchor).todo.expect("todo list");
+    assert_eq!(todo.steps.len(), 1);
+    assert_eq!(todo.steps[0].text, "Update config");
+    assert_eq!(
+        todo.explanation.as_deref(),
+        Some("Keep the deployment safe."),
+        "the prose beside checklist items stays on the plan surface"
+    );
+}
+
+#[tokio::test]
 async fn markdown_plan_update_maps_checklist_steps() {
     let updates = vec![json!({
         "sessionUpdate": "plan_update",
@@ -1059,6 +1118,23 @@ fn compaction_updates_advance_session_updated_time() {
         updated_ms(&store, &id) > chunked,
         "a compaction patch advances updated time"
     );
+}
+
+#[test]
+fn tool_output_text_includes_terminal_and_session_reference_blocks() {
+    let output = ToolOutput {
+        raw: None,
+        blocks: vec![
+            ContentBlock::Terminal {
+                terminal_id: "term_1".into(),
+                output: "terminal output".into(),
+                truncated: false,
+            },
+            ContentBlock::SessionReference("ses_child_1".into()),
+        ],
+        error: None,
+    };
+    assert_eq!(output.text().as_deref(), Some("terminal outputses_child_1"));
 }
 
 #[test]
