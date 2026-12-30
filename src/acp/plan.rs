@@ -123,11 +123,13 @@ fn decode_entries(entries: &[Value]) -> TodoList {
     }
 }
 
-/// A Markdown plan has no structured steps on the wire; a checklist line
-/// (`- [ ]` / `- [x]`) becomes its matching step, and a prose-only plan stays
-/// visible as one pending step instead of being silently dropped.
+/// A Markdown plan has no structured steps on the wire; checklist lines
+/// (`- [ ]` / `- [x]`) become their matching steps, non-checklist prose rides
+/// as the list explanation beside them, and a prose-only plan stays visible as
+/// one pending step instead of being silently dropped.
 fn markdown_plan(content: &str) -> TodoList {
     let mut steps = Vec::new();
+    let mut prose = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim_start();
         let (status, text) = if let Some(text) = trimmed
@@ -143,6 +145,10 @@ fn markdown_plan(content: &str) -> TodoList {
         {
             (TodoStatus::Completed, text)
         } else {
+            let line = line.trim_end();
+            if !line.trim().is_empty() {
+                prose.push(line.trim().to_string());
+            }
             continue;
         };
         if !text.trim().is_empty() {
@@ -160,9 +166,13 @@ fn markdown_plan(content: &str) -> TodoList {
                 status: TodoStatus::Pending,
             });
         }
+        return TodoList {
+            explanation: None,
+            steps,
+        };
     }
     TodoList {
-        explanation: None,
+        explanation: (!prose.is_empty()).then(|| prose.join("\n")),
         steps,
     }
 }
