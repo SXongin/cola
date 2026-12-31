@@ -227,6 +227,8 @@ impl AcpClient {
         let Some(session_id) = session_id else {
             return Vec::new();
         };
+        let session_lock = self.session_lock(session_id);
+        let _operation = session_lock.lock().await;
         let _ = self.ensure_session_live(session_id).await;
         if let Some(option) = self.session_mode_option(session_id) {
             return option
@@ -262,6 +264,8 @@ impl AcpClient {
     }
 
     pub(crate) async fn agent_for_session(&self, session_id: &str) -> Option<String> {
+        let session_lock = self.session_lock(session_id);
+        let _operation = session_lock.lock().await;
         let _ = self.ensure_session_live(session_id).await;
         if let Some(option) = self.session_mode_option(session_id)
             && let Some(current) = option.current_value.as_select()
@@ -280,6 +284,44 @@ impl AcpClient {
             .find(|mode| mode.id == modes.current_mode_id)
             .map(|mode| mode.name.clone())
             .or_else(|| (!modes.current_mode_id.is_empty()).then(|| modes.current_mode_id.clone()))
+    }
+
+    pub(crate) async fn session_model_supported(&self, session_id: Option<&str>) -> bool {
+        let Some(session_id) = session_id else {
+            return false;
+        };
+        let session_lock = self.session_lock(session_id);
+        let _operation = session_lock.lock().await;
+        let _ = self.ensure_session_live(session_id).await;
+        self.sessions
+            .config_options(session_id)
+            .is_some_and(|options| options.iter().any(|option| option.is_model()))
+    }
+
+    pub(crate) async fn session_agent_supported(&self, session_id: Option<&str>) -> bool {
+        let Some(session_id) = session_id else {
+            return false;
+        };
+        let session_lock = self.session_lock(session_id);
+        let _operation = session_lock.lock().await;
+        let _ = self.ensure_session_live(session_id).await;
+        self.session_mode_option(session_id).is_some()
+            || self
+                .sessions
+                .legacy_modes(session_id)
+                .is_some_and(|modes| !modes.available_modes.is_empty())
+    }
+
+    pub(crate) async fn session_settings_supported(&self, session_id: Option<&str>) -> bool {
+        let Some(session_id) = session_id else {
+            return false;
+        };
+        let session_lock = self.session_lock(session_id);
+        let _operation = session_lock.lock().await;
+        let _ = self.ensure_session_live(session_id).await;
+        self.sessions
+            .config_options(session_id)
+            .is_some_and(|options| options.iter().any(|option| option.belongs_to_settings()))
     }
 
     pub(crate) async fn config_options_for_session(
@@ -323,6 +365,8 @@ impl AcpClient {
         let Some(session_id) = query.session_id else {
             return ModelSurface::default();
         };
+        let session_lock = self.session_lock(session_id);
+        let _operation = session_lock.lock().await;
         let _ = self.ensure_session_live(session_id).await;
         let options = self.sessions.config_options(session_id).unwrap_or_default();
         let Some(option) = options.into_iter().find(|option| option.is_model()) else {
@@ -494,10 +538,14 @@ impl AcpClient {
             }
         };
         if let Some(options) = config_options_field(&result) {
+            let options = (!options.is_empty()).then_some(options);
             let _ =
                 self.sessions
                     .replace_config_options_for_generation(session_id, generation, options.clone());
-            return Ok(Some(options));
+            if let Some(options) = options {
+                return Ok(Some(options));
+            }
+            return Ok(None);
         }
         self.sessions.apply_config_value(session_id, &option.id, value);
         Ok(self.sessions.config_options(session_id))

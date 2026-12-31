@@ -2,18 +2,20 @@
 //! bridge/card tests (ADR-0147 ticket #1597).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::acp::client::AcpClient;
-use crate::backend::Backend;
 use crate::backend::types::ModelSurfaceQuery;
 use crate::backend::types::{
     CreateSessionInput, Location, SessionConfigOptionKind, SessionConfigOptionValue, SessionStatus,
 };
+use crate::backend::{Backend, ServerLifecycle};
 use crate::bridge::handler::App;
 use crate::bridge::test_support::{
-    HostCardAction, RecordingPlatform, card_buttons, card_text, seed_session, send_command, test_config,
+    HostCardAction, PlatformCall, RecordingPlatform, card_buttons, card_text, seed_pending, seed_session,
+    send_command, test_config,
 };
 use crate::state::StateLayout;
 
@@ -962,4 +964,606 @@ async fn help_lists_settings_and_missing_categories_leave_surfaces_absent() {
             "{command} on an optionless ACP agent reports unavailable: {texts:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn empty_and_malformed_config_options_degrade_to_not_applicable() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(config_with_args(&fake, &[arg("--empty-config-options")]));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    assert_eq!(
+        client
+            .session_config_options(&session_id, Some(&directory))
+            .await
+            .expect("empty options read"),
+        None,
+        "an empty configOptions array is not-applicable, not Some(empty)"
+    );
+    assert!(!client.capabilities().settings);
+
+    let fake = FakeAcpAgent::new();
+    let options = vec![
+        r#"{"id":"","name":"Empty id","type":"select","currentValue":"x","options":[]}"#.to_string(),
+        r#"{"id":"bad","name":"Bad type","type":"number","currentValue":"x"}"#.to_string(),
+        boolean_option("keep", "Keep", "other", true),
+    ];
+    let args = config_args(&options);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    let state = client
+        .session_config_options(&session_id, Some(&directory))
+        .await
+        .expect("filtered read")
+        .expect("valid option remains");
+    assert_eq!(state.len(), 1, "malformed options are skipped: {state:?}");
+    assert_eq!(state[0].id, "keep");
+}
+
+#[tokio::test]
+async fn set_response_without_config_options_falls_back_to_local_current_value() {
+    let fake = FakeAcpAgent::new();
+    let options = vec![select_option(
+        "speed",
+        "Speed",
+        "other",
+        "fast",
+        choices(&[("fast", "Fast"), ("balanced", "Balanced")]),
+    )];
+    let mut args = config_args(&options);
+    args.push(arg("--config-set-omit-options"));
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    let updated = client
+        .set_session_config_option(
+            &session_id,
+            "speed",
+            &SessionConfigOptionValue::Select("balanced".to_string()),
+            Some(&directory),
+        )
+        .await
+        .expect("write")
+        .expect("local fallback options");
+    assert_eq!(
+        updated[0].current_value,
+        SessionConfigOptionValue::Select("balanced".to_string())
+    );
+    assert_eq!(request_count(&fake, "session/set_config_option"), 1);
+}
+
+#[tokio::test]
+async fn current_mode_update_updates_legacy_mode_current() {
+    let fake = FakeAcpAgent::new();
+    let modes = json!({
+        "currentModeId": "code",
+        "availableModes": [
+            { "id": "code", "name": "Code" },
+            { "id": "architect", "name": "Architect" }
+        ],
+    });
+    let args = vec![
+        arg("--config-modes"),
+        modes.to_string(),
+        arg("--prompt-update"),
+        update(json!({
+            "sessionUpdate": "current_mode_update",
+            "currentModeId": "architect"
+        })),
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    client
+        .prompt(
+            &session_id,
+            "hi",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_current_mode"),
+        )
+        .await
+        .expect("prompt");
+    wait_idle(&client, &session_id).await;
+    assert_eq!(
+        client.session_agent(&session_id).await.as_deref(),
+        Some("Architect")
+    );
+}
+
+fn persistent_client(fake: &FakeAcpAgent, args: &[String], path: &std::path::Path) -> AcpClient {
+    AcpClient::with_sessions_file(
+        config_with_args(fake, args),
+        crate::codex::Authorship::in_memory(),
+        path.to_path_buf(),
+        "acp",
+    )
+    .expect("persistent ACP client")
+}
+
+async fn resume_restart_seeds_options_and_modes(load_only: bool) {
+    let fake = FakeAcpAgent::new();
+    let options = vec![
+        select_option(
+            "model",
+            "Model",
+            "model",
+            "model-a",
+            choices(&[("model-a", "Model A"), ("model-b", "Model B")]),
+        ),
+        select_option(
+            "mode",
+            "Mode",
+            "mode",
+            "code",
+            choices(&[("code", "Code"), ("architect", "Architect")]),
+        ),
+        boolean_option("auto_approve", "Auto approve", "other", true),
+    ];
+    let modes = json!({
+        "currentModeId": "code",
+        "availableModes": [
+            { "id": "code", "name": "Code" },
+            { "id": "architect", "name": "Architect" }
+        ],
+    });
+    let mut args = config_args(&options);
+    args.extend([arg("--config-modes"), modes.to_string()]);
+    if load_only {
+        args.push(arg("--load-session"));
+    } else {
+        args.extend([arg("--session-capability"), arg("resume")]);
+    }
+    let session_file = fake.dir().join("acp_sessions.json");
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let first = persistent_client(&fake, &args, &session_file);
+    let session_id = create_session(&first, &directory).await;
+    first.detach(Duration::from_secs(1)).await;
+
+    let restarted = persistent_client(&fake, &args, &session_file);
+    assert!(
+        !restarted.capabilities().models,
+        "restored metadata has no options before resume/load"
+    );
+    let state = restarted
+        .session_config_options(&session_id, Some(&directory))
+        .await
+        .expect("restore read")
+        .expect("restore seeds options");
+    assert_eq!(state.len(), 3);
+    assert!(state.iter().any(|option| option.is_model()));
+    assert!(state.iter().any(|option| option.is_mode()));
+    assert!(restarted.capabilities().settings);
+    assert_eq!(
+        restarted.session_agent(&session_id).await.as_deref(),
+        Some("Code")
+    );
+    assert_eq!(
+        request_count(
+            &fake,
+            if load_only {
+                "session/load"
+            } else {
+                "session/resume"
+            }
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn resume_seeds_options_and_modes_after_restart() {
+    resume_restart_seeds_options_and_modes(false).await;
+}
+
+#[tokio::test]
+async fn load_seeds_options_and_modes_after_restart() {
+    resume_restart_seeds_options_and_modes(true).await;
+}
+
+#[tokio::test]
+async fn mixed_sessions_and_lost_sessions_do_not_leak_capabilities() {
+    let fake = FakeAcpAgent::new();
+    let options = vec![
+        select_option(
+            "model",
+            "Model",
+            "model",
+            "model-a",
+            choices(&[("model-a", "Model A")]),
+        ),
+        boolean_option("auto_approve", "Auto approve", "other", true),
+    ];
+    let args = config_args(&options);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let first = create_session(&client, &directory).await;
+    assert!(client.capabilities().models);
+    assert!(client.capabilities().settings);
+
+    let _ = &first;
+    let store = crate::acp::session::AcpSessionStore::new();
+    let abandoned = store
+        .insert("wire-abandoned".into(), "/work".into(), 1, 1)
+        .expect("insert store session");
+    store.set_initial_config_options(
+        &abandoned,
+        Some(
+            client
+                .session_config_options(&first, Some(&directory))
+                .await
+                .unwrap()
+                .unwrap(),
+        ),
+    );
+    assert!(store.observed_config_capabilities().models);
+    store.mark_lost(&abandoned, "lost").expect("mark lost");
+    assert!(!store.observed_config_capabilities().models);
+
+    let abandoned_store = crate::acp::session::AcpSessionStore::new();
+    let running = abandoned_store
+        .insert("wire-running".into(), "/work".into(), 1, 1)
+        .expect("insert running session");
+    abandoned_store.set_initial_config_options(
+        &running,
+        Some(
+            client
+                .session_config_options(&first, Some(&directory))
+                .await
+                .unwrap()
+                .unwrap(),
+        ),
+    );
+    assert!(abandoned_store.observed_config_capabilities().models);
+    let (turn, _cancel_rx) = abandoned_store
+        .begin_prompt(&running, 1, "msg_abandon", "hi")
+        .expect("begin prompt");
+    abandoned_store.timeout_prompt(
+        &running,
+        1,
+        turn,
+        crate::backend::MessageError::unclassified("timed out"),
+    );
+    assert!(abandoned_store.abandon_active_turn(&running, 1, turn));
+    assert!(
+        !abandoned_store.observed_config_capabilities().models,
+        "an abandoned Session must not keep capabilities alive"
+    );
+
+    // An update on one Session replaces only that Session's options.
+    let update_args = {
+        let mut args = config_args(&options);
+        args.push(arg("--prompt-update"));
+        args.push(update(json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": []
+        })));
+        args
+    };
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(config_with_args(&fake, &update_args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let a = create_session(&client, &directory).await;
+    let b = create_session(&client, &directory).await;
+    client
+        .prompt(
+            &b,
+            "clear options",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_clear_b"),
+        )
+        .await
+        .expect("prompt B");
+    wait_idle(&client, &b).await;
+    assert!(client.session_supports_model(Some(&a), Some(&directory)).await);
+    assert!(!client.session_supports_model(Some(&b), Some(&directory)).await);
+    assert!(!client.session_supports_settings(Some(&b), Some(&directory)).await);
+    assert_eq!(
+        client.session_config_options(&b, Some(&directory)).await.unwrap(),
+        None
+    );
+    assert!(
+        client
+            .session_config_options(&a, Some(&directory))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        !client.capabilities().models,
+        "mixed Sessions do not leak globally"
+    );
+    assert!(!client.capabilities().settings);
+}
+
+#[tokio::test]
+async fn optionless_and_pending_model_text_refuses_instead_of_legacy_success() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project = project.to_string_lossy().into_owned();
+    let client = Arc::new(AcpClient::new(fake.config(&[])));
+    let session = client
+        .create_session(&CreateSessionInput {
+            id: None,
+            agent: None,
+            model: None,
+            location: Some(Location {
+                directory: project.clone(),
+            }),
+            origin: crate::config::ThreadOrigin::Unknown,
+        })
+        .await
+        .expect("session");
+    let cfg = test_config(&fake.dir().join("sessions.json"));
+    let layout = StateLayout::from_config(&cfg);
+    let platform = Arc::new(RecordingPlatform::new());
+    let platform_dyn: Arc<dyn crate::feishu::Platform> = Arc::clone(&platform) as _;
+    let app = Arc::new(
+        App::with_layout(
+            cfg,
+            layout,
+            fake.dir().join("cola.toml"),
+            Arc::clone(&client) as Arc<dyn Backend>,
+            platform_dyn,
+        )
+        .expect("app"),
+    );
+    seed_session(&app, &session.id, &project).await;
+    send_command(&app, "/model provider/model", "msg_model_text").await;
+    let texts = platform.texts().await.join("\n");
+    assert!(
+        texts.contains("不提供模型选择") && texts.contains("`/model` 不可用"),
+        "optionless session refuses /model text: {texts}"
+    );
+    assert!(!texts.contains("生效"), "no fake legacy success: {texts}");
+
+    let pending_cfg = test_config(&fake.dir().join("pending_sessions.json"));
+    let pending_platform = Arc::new(RecordingPlatform::new());
+    let pending_platform_dyn: Arc<dyn crate::feishu::Platform> = Arc::clone(&pending_platform) as _;
+    let app_pending = Arc::new(
+        App::with_layout(
+            pending_cfg.clone(),
+            StateLayout::from_config(&pending_cfg),
+            fake.dir().join("pending_cola.toml"),
+            Arc::clone(&client) as Arc<dyn Backend>,
+            pending_platform_dyn,
+        )
+        .expect("pending app"),
+    );
+    seed_pending(
+        &app_pending,
+        crate::bridge::session::PendingEntry::new(
+            crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
+            project.clone(),
+        ),
+    )
+    .await;
+    send_command(&app_pending, "/model provider/model", "msg_pending_model").await;
+    let texts = pending_platform.texts().await.join("\n");
+    assert!(
+        texts.contains("不提供模型选择") && texts.contains("`/model` 不可用"),
+        "pending session refuses /model text: {texts}"
+    );
+}
+
+fn cold_start_app(fake: &FakeAcpAgent, client: Arc<AcpClient>) -> (Arc<App>, Arc<RecordingPlatform>) {
+    let cfg = test_config(&fake.dir().join("sessions.json"));
+    let layout = StateLayout::from_config(&cfg);
+    let platform = Arc::new(RecordingPlatform::new());
+    let platform_dyn: Arc<dyn crate::feishu::Platform> = Arc::clone(&platform) as _;
+    let app = Arc::new(
+        App::with_layout(
+            cfg,
+            layout,
+            fake.dir().join("cola.toml"),
+            client as Arc<dyn Backend>,
+            platform_dyn,
+        )
+        .expect("app"),
+    );
+    (app, platform)
+}
+
+#[tokio::test]
+async fn cold_start_commands_restore_persisted_session_before_absence_check() {
+    let fake = FakeAcpAgent::new();
+    let options = vec![
+        select_option(
+            "model",
+            "Model",
+            "model",
+            "model-a",
+            choices(&[("model-a", "Model A"), ("model-b", "Model B")]),
+        ),
+        select_option(
+            "mode",
+            "Mode",
+            "mode",
+            "code",
+            choices(&[("code", "Code"), ("architect", "Architect")]),
+        ),
+        select_option(
+            "speed",
+            "Speed",
+            "other",
+            "fast",
+            choices(&[("fast", "Fast"), ("balanced", "Balanced")]),
+        ),
+    ];
+    let mut args = config_args(&options);
+    args.extend([arg("--session-capability"), arg("resume")]);
+    let session_file = fake.dir().join("acp_sessions.json");
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project = project.to_string_lossy().into_owned();
+    let first = persistent_client(&fake, &args, &session_file);
+    let session_id = create_session(&first, &project).await;
+    first.detach(Duration::from_secs(1)).await;
+
+    let restarted = Arc::new(persistent_client(&fake, &args, &session_file));
+    assert!(!restarted.capabilities().models);
+    let (app, platform) = cold_start_app(&fake, Arc::clone(&restarted));
+    seed_session(&app, &session_id, &project).await;
+
+    for (command, expected, message_id) in [
+        ("/model", "Model A", "msg_cold_model"),
+        ("/agent", "Architect", "msg_cold_agent"),
+        ("/settings", "Speed", "msg_cold_settings"),
+    ] {
+        send_command(&app, command, message_id).await;
+        let cards: Vec<Value> = platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .filter_map(|call| match call {
+                PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
+                _ => None,
+            })
+            .collect();
+        let card = cards.last().expect("a surface card after restore");
+        assert!(
+            card_text(card).contains(expected),
+            "{command} restored card missing {expected:?}: {}",
+            card_text(card)
+        );
+        assert!(
+            !card_text(card).contains("不可用"),
+            "{command} must not answer unavailable after restore"
+        );
+    }
+
+    let settings_card = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .rev()
+        .find_map(|call| match call {
+            PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
+            _ => None,
+        })
+        .expect("settings card after restore");
+    let pick = card_buttons(&settings_card)
+        .into_iter()
+        .find(|button| button["value"]["option_id"] == "speed" && button["value"]["value"] == "balanced")
+        .expect("restored settings button")
+        .clone();
+    let ack = app
+        .host_action(pick["value"].clone())
+        .await
+        .expect("restored settings click acks");
+    assert!(ack.card.is_some(), "restored click rebuilds the settings card");
+    wait_until("restored settings config option write", || async {
+        fake.requests()
+            .into_iter()
+            .any(|(method, request)| {
+                method == "session/set_config_option"
+                    && request["params"]["configId"] == "speed"
+                    && request["params"]["value"] == "balanced"
+            })
+            .then_some(())
+    })
+    .await;
+
+    send_command(&app, "/card", "msg_cold_card").await;
+    let card = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .rev()
+        .find_map(|call| match call {
+            PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
+            _ => None,
+        })
+        .expect("Session Card after restart");
+    assert!(
+        card_text(&card).contains("**会话设置**"),
+        "the Session Card config entry works after restart: {}",
+        card_text(&card)
+    );
+}
+
+#[tokio::test]
+async fn acp_model_text_pick_writes_config_option() {
+    let options = vec![select_option(
+        "model",
+        "Model",
+        "model",
+        "claude-sonnet",
+        choices(&[("claude-sonnet", "Claude Sonnet"), ("openai/gpt-5", "GPT-5")]),
+    )];
+    let args = config_args(&options);
+    let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+    send_command(&app, "/model GPT-5", "msg_model_text_pick").await;
+    wait_until("config option model text write", || async {
+        fake.requests()
+            .into_iter()
+            .any(|(method, request)| {
+                method == "session/set_config_option"
+                    && request["params"]["configId"] == "model"
+                    && request["params"]["value"] == "openai/gpt-5"
+            })
+            .then_some(())
+    })
+    .await;
+    let texts = platform.texts().await.join("\n");
+    assert!(texts.contains("Model: GPT-5（已更新）"), "{texts}");
+}
+
+#[tokio::test]
+async fn agent_pick_times_out_when_backend_hangs() {
+    let options = vec![select_option(
+        "mode",
+        "Mode",
+        "mode",
+        "code",
+        choices(&[("code", "Code"), ("architect", "Architect")]),
+    )];
+    let mut args = config_args(&options);
+    args.push(arg("--hang-on-method"));
+    args.push(arg("session/set_config_option"));
+    let (_fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+    send_command(&app, "/agent", "msg_agent_hang_card").await;
+    let card = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .rev()
+        .find_map(|call| match call {
+            PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
+            _ => None,
+        })
+        .expect("agent card");
+    let pick = card_buttons(&card)
+        .into_iter()
+        .find(|button| button["value"]["action"] == "agent" && button["value"]["value"] == "Architect")
+        .expect("agent mode button")
+        .clone();
+    let started = std::time::Instant::now();
+    let ack = tokio::time::timeout(Duration::from_secs(3), app.host_action(pick["value"].clone()))
+        .await
+        .expect("hung agent pick must return within the callback budget")
+        .expect("hung agent pick still acks");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "agent pick must be bounded by the callback deadline"
+    );
+    assert!(ack.card.is_none());
+    assert!(
+        ack.toast.as_deref().unwrap_or_default().contains("超时"),
+        "{:?}",
+        ack.toast
+    );
 }

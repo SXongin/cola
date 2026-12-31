@@ -964,7 +964,7 @@ impl AcpSessionStore {
         }
         if kind == "config_option_update" {
             if let Some(options) = update_config_options(params) {
-                session.config_options = Some(options);
+                session.config_options = (!options.is_empty()).then_some(options);
                 session.touch_updated();
             }
             return;
@@ -1308,7 +1308,7 @@ impl AcpSessionStore {
         &self,
         session_id: &str,
         generation: u64,
-        options: Vec<SessionConfigOption>,
+        options: Option<Vec<SessionConfigOption>>,
     ) -> bool {
         let mut state = self.state.lock().expect("acp sessions");
         let Some(session) = state.sessions.get_mut(session_id) else {
@@ -1317,7 +1317,7 @@ impl AcpSessionStore {
         if session.generation != generation || session.lost.is_some() || session.abandoned {
             return false;
         }
-        session.config_options = Some(options);
+        session.config_options = options;
         session.touch_updated();
         true
     }
@@ -1404,16 +1404,34 @@ impl AcpSessionStore {
             .and_then(|session| session.legacy_modes.clone())
     }
 
-    /// Which optional config-option surfaces any known Session exposes.
+    /// Whether every currently live, restored Session exposes each optional
+    /// config-option surface. Per-Session commands are still the authority; a
+    /// restored Session that has not resumed yet is not counted until it is
+    /// live, and an abandoned Session cannot keep its flags alive.
     pub(crate) fn observed_config_capabilities(&self) -> ObservedConfigCapabilities {
         let state = self.state.lock().expect("acp sessions");
-        let mut observed = ObservedConfigCapabilities::default();
-        for session in state.sessions.values().filter(|session| session.lost.is_none()) {
+        let live: Vec<&AcpSession> = state
+            .sessions
+            .values()
+            .filter(|session| {
+                session.lost.is_none() && !session.abandoned && session.generation != 0 && !session.restored
+            })
+            .collect();
+        if live.is_empty() {
+            return ObservedConfigCapabilities::default();
+        }
+        let mut observed = ObservedConfigCapabilities {
+            models: true,
+            modes: true,
+            settings: true,
+        };
+        for session in live {
+            let mut flags = ObservedConfigCapabilities::default();
             if let Some(options) = &session.config_options {
                 for option in options {
-                    observed.models |= option.is_model();
-                    observed.modes |= option.is_mode();
-                    observed.settings |= option.belongs_to_settings();
+                    flags.models |= option.is_model();
+                    flags.modes |= option.is_mode();
+                    flags.settings |= option.belongs_to_settings();
                 }
             }
             if session
@@ -1421,8 +1439,11 @@ impl AcpSessionStore {
                 .as_ref()
                 .is_some_and(|modes| !modes.available_modes.is_empty())
             {
-                observed.modes = true;
+                flags.modes = true;
             }
+            observed.models &= flags.models;
+            observed.modes &= flags.modes;
+            observed.settings &= flags.settings;
         }
         observed
     }

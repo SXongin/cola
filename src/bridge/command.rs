@@ -98,7 +98,7 @@ pub enum Command {
     Model(String),
     /// `/model` (no args) — interactive model-picker card.
     ModelCard,
-    /// `/settings` — generic Session Config Option card (ADR-0147, #1597).
+    /// `/settings` — generic Session Config Option card.
     SettingsCard,
     /// `/mode` (no args) — interactive Codex thread-mode control card
     /// (ADR-0142, #1476).
@@ -1758,6 +1758,67 @@ async fn handle_restart_runtime(
     }
 }
 
+/// The `/agent`, `/model` and `/settings` surfaces are judged per Session
+/// after the client has had the chance to restore a persisted Session; an
+/// absent category answers 不可用 instead of rendering an empty picker.
+async fn refuse_unsupported_surface(
+    handles: &CommandHandles,
+    cmd: &Command,
+    thread_key: &ThreadKey,
+    message_id: &str,
+) -> crate::error::Result<bool> {
+    let refusal = match cmd {
+        Command::AgentCard | Command::Agent(_) => Some(("不提供 Agent 选择", "/agent")),
+        Command::ModelCard | Command::Model(_) => Some(("不提供模型选择", "/model")),
+        Command::SettingsCard => Some(("不提供会话设置", "/settings")),
+        _ => None,
+    };
+    let Some((refusal, command)) = refusal else {
+        return Ok(false);
+    };
+    let settings = handles.flow.sessions.session_settings(thread_key).await;
+    let session_id = settings
+        .as_ref()
+        .and_then(|settings| settings.session_id.as_deref());
+    let directory = settings
+        .as_ref()
+        .map(|settings| settings.directory.as_str())
+        .filter(|directory| !directory.is_empty());
+    let supported = match cmd {
+        Command::AgentCard | Command::Agent(_) => {
+            handles
+                .flow
+                .backend
+                .session_supports_agent(session_id, directory)
+                .await
+        }
+        Command::ModelCard | Command::Model(_) => {
+            handles
+                .flow
+                .backend
+                .session_supports_model(session_id, directory)
+                .await
+        }
+        Command::SettingsCard => {
+            handles
+                .flow
+                .backend
+                .session_supports_settings(session_id, directory)
+                .await
+        }
+        _ => true,
+    };
+    if supported {
+        return Ok(false);
+    }
+    handles
+        .flow
+        .platform
+        .reply_text(message_id, &capability_unavailable(handles, refusal, command))
+        .await?;
+    Ok(true)
+}
+
 /// Execute a parsed slash command against the shared handles. Unrecognized
 /// `/command`s are intercepted by the message coordinator (which owns the
 /// prompt pipeline), so this never forwards — the `Command::Forward` arm below
@@ -1789,40 +1850,7 @@ pub(crate) async fn handle_command(
             return Ok(());
         }
     }
-    // `/agent` is one surface: both the picker and the direct selection are
-    // unsupported on a client without agent selection, so the gate runs once
-    // before the dispatch instead of in each arm.
-    if matches!(&cmd, Command::AgentCard | Command::Agent(_)) && !handles.flow.backend.capabilities().modes {
-        handles
-            .flow
-            .platform
-            .reply_text(
-                message_id,
-                &capability_unavailable(handles, "不提供 Agent 选择", "/agent"),
-            )
-            .await?;
-        return Ok(());
-    }
-    if matches!(&cmd, Command::ModelCard | Command::Model(_)) && !handles.flow.backend.capabilities().models {
-        handles
-            .flow
-            .platform
-            .reply_text(
-                message_id,
-                &capability_unavailable(handles, "不提供模型选择", "/model"),
-            )
-            .await?;
-        return Ok(());
-    }
-    if matches!(&cmd, Command::SettingsCard) && !handles.flow.backend.capabilities().settings {
-        handles
-            .flow
-            .platform
-            .reply_text(
-                message_id,
-                &capability_unavailable(handles, "不提供会话设置", "/settings"),
-            )
-            .await?;
+    if refuse_unsupported_surface(handles, &cmd, &thread_key, message_id).await? {
         return Ok(());
     }
     if crate::bridge::pending_gate::refuse_frozen_command(handles, message_id, &cmd).await? {

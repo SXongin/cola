@@ -1283,6 +1283,28 @@ pub trait Backend: ServerLifecycle + Send + Sync {
         Ok(None)
     }
 
+    /// Whether this Session currently exposes the **Model Surface**
+    /// (`/model`). The default follows the attachment capability; ACP ensures
+    /// the Session is live and checks its own `model`-category option, so a
+    /// persisted Session can restore before the surface is judged absent.
+    async fn session_supports_model(&self, _session_id: Option<&str>, _directory: Option<&str>) -> bool {
+        self.capabilities().models
+    }
+
+    /// Whether this Session currently exposes agent/mode selection (`/agent`).
+    /// The default follows the attachment capability; ACP ensures the Session
+    /// is live and checks its mode option or legacy modes.
+    async fn session_supports_agent(&self, _session_id: Option<&str>, _directory: Option<&str>) -> bool {
+        self.capabilities().modes
+    }
+
+    /// Whether this Session currently exposes generic Session Config Options
+    /// (`/settings`). The default follows the attachment capability; ACP
+    /// ensures the Session is live and checks for a non-model/mode option.
+    async fn session_supports_settings(&self, _session_id: Option<&str>, _directory: Option<&str>) -> bool {
+        self.capabilities().settings
+    }
+
     /// The registered skills, for the `/skill` picker and the `/skill <id>`
     /// resolution (spec #652, ticket #656). V2 reads `GET /api/skill`
     /// (`Skill.Info[]`); V1 reads its own `GET /skill`, whose identity IS the
