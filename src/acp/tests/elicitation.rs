@@ -2917,6 +2917,187 @@ async fn required_string_card_min_length_rejects_empty_before_reply() {
 }
 
 #[tokio::test]
+async fn integer_enum_card_accepts_large_exact_input_and_rejects_wrong_value() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "大整数枚举",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer",
+                    "title": "数量",
+                    "enum": [9_007_199_254_740_993_i64]
+                }
+            }
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[("chat_own", &session, &project_text)],
+    )
+    .await;
+    trigger(&client, &session, "msg_large_enum_card").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_own").await;
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("standalone large-enum form record")
+        .message_id
+        .clone();
+    for invalid in ["9007199254740992.5", "9223372036854775808"] {
+        let submit = custom_answer_submit_callback(&cards[0], json!({ "custom_0": invalid }));
+        let result = app
+            .host_action_on_message(submit, &message_id)
+            .await
+            .expect("invalid integer edit returns a validation toast");
+        assert!(
+            result
+                .toast
+                .as_deref()
+                .is_some_and(|toast| toast.contains("整数")),
+            "the user sees the integer validation error for {invalid}: {:?}",
+            result.toast
+        );
+        assert!(
+            fake.client_responses().is_empty(),
+            "{invalid} must not reply accept"
+        );
+        assert_eq!(
+            client.list_questions(None).await.expect("list").len(),
+            1,
+            "{invalid} leaves the elicitation pending"
+        );
+    }
+    let wrong = custom_answer_submit_callback(&cards[0], json!({ "custom_0": "9007199254740992" }));
+    let result = app
+        .host_action_on_message(wrong, &message_id)
+        .await
+        .expect("off-enum integer returns a failure result");
+    assert!(
+        result.toast.is_some(),
+        "the wrong enum value fails validation: {:?}",
+        result.toast
+    );
+    assert!(
+        fake.client_responses().is_empty(),
+        "off-enum integer must not accept"
+    );
+    assert_eq!(
+        client.list_questions(None).await.expect("list").len(),
+        1,
+        "off-enum integer leaves the elicitation pending"
+    );
+    let valid = custom_answer_submit_callback(&cards[0], json!({ "custom_0": "9007199254740993" }));
+    app.host_action_on_message(valid, &message_id)
+        .await
+        .expect("exact large enum value submits");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({
+            "action": "accept",
+            "content": { "count": 9_007_199_254_740_993_i64 }
+        }),
+        "the card path preserves 2^53 + 1 exactly: {responses:?}"
+    );
+}
+
+#[tokio::test]
+async fn large_integer_bounds_card_accept_exact_bound_and_reject_adjacent_values() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "大整数边界卡片",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer",
+                    "title": "数量",
+                    "minimum": 9_007_199_254_740_992_i64,
+                    "maximum": 9_007_199_254_740_992_i64
+                }
+            }
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[("chat_own", &session, &project_text)],
+    )
+    .await;
+    trigger(&client, &session, "msg_large_bounds_card").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_own").await;
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("standalone large-bounds form record")
+        .message_id
+        .clone();
+    for (invalid, bound_message) in [
+        ("9007199254740991", "below the minimum"),
+        ("9007199254740993", "above the maximum"),
+    ] {
+        let submit = custom_answer_submit_callback(&cards[0], json!({ "custom_0": invalid }));
+        let result = app
+            .host_action_on_message(submit, &message_id)
+            .await
+            .expect("out-of-bound large integer returns a failure result");
+        assert!(
+            result.toast.is_some(),
+            "the card path enforces the {bound_message} for {invalid}: {:?}",
+            result.toast
+        );
+        assert!(fake.client_responses().is_empty(), "{invalid} must not accept");
+        assert_eq!(
+            client.list_questions(None).await.expect("list").len(),
+            1,
+            "{invalid} leaves the elicitation pending"
+        );
+    }
+    let valid = custom_answer_submit_callback(&cards[0], json!({ "custom_0": "9007199254740992" }));
+    app.host_action_on_message(valid, &message_id)
+        .await
+        .expect("exact large bound submits");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({
+            "action": "accept",
+            "content": { "count": 9_007_199_254_740_992_i64 }
+        }),
+        "the card path accepts the exact inclusive bound: {responses:?}"
+    );
+}
+
+#[tokio::test]
 async fn optional_only_form_with_defaults_submits_blank_and_accepts_defaults() {
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join("project");
