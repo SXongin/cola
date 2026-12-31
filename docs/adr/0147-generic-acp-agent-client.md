@@ -878,3 +878,14 @@ facts without adding a subagent card:
   successful cancel for a live child the local child state records the
   cancelled outcome so the run settles even if the agent emits no follow-up
   `subagent_update`.
+
+
+## Update (2027-01-01, ticket #1600 gate R1): child cancel race revalidation
+
+`interrupt` on a running/`requires_action` child revalidates the child's live
+state and cancel capability after every await boundary — the attached-process
+lock and pending permission/elicitation cancellation — and immediately before
+sending `session/cancel`. If the child became idle/terminal/unknown/stopped or
+disappeared meanwhile, no `session/cancel` is sent, `interrupt` succeeds without
+error, the child keeps its own terminal outcome, and no local cancelled state
+is recorded unless the cancel frame was actually sent.

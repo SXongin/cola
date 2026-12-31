@@ -93,6 +93,14 @@ pub(crate) struct AcpClient {
     next_generation: AtomicU64,
     connection_nonce: String,
     pass: tokio::sync::Mutex<()>,
+    /// Optional test seam: pauses one child-cancel flow after its initial live
+    /// snapshot, before the final revalidation and wire send. `None` in production.
+    pub(crate) child_cancel_gate: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     detaching: tokio::sync::watch::Sender<bool>,
     _detaching_keepalive: tokio::sync::watch::Receiver<bool>,
     tasks: TasksHandle,
@@ -134,6 +142,7 @@ impl AcpClient {
             next_generation: AtomicU64::new(0),
             connection_nonce: connection_nonce(),
             pass: tokio::sync::Mutex::new(()),
+            child_cancel_gate: std::sync::Mutex::new(None),
             detaching,
             _detaching_keepalive: detaching_keepalive,
             tasks: TasksHandle::new(),

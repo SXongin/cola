@@ -2,6 +2,9 @@
 //! transcript/activity attribution, state mapping, cancellation gating and
 //! connection-loss semantics (#1600).
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use serde_json::{Value, json};
 
 use crate::acp::client::AcpClient;
@@ -1649,4 +1652,104 @@ async fn failed_load_persist_failure_is_not_live_and_retries_load_before_prompt(
         loads[1] < prompts[1],
         "the retried session/load precedes the post-recovery prompt: {methods:?}"
     );
+}
+
+#[tokio::test]
+async fn child_cancel_race_revalidates_and_skips_cancel_after_child_becomes_idle() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let project = project.to_string_lossy().into_owned();
+    let args = vec![
+        "--prompt-update".to_string(),
+        update(json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child_1",
+            "title": "Racing child",
+            "capabilities": { "cancel": {} },
+            "state": { "state": "running" }
+        })),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let parent = create_session(&client, &project).await;
+    run_prompt(&client, &parent).await;
+
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *client.child_cancel_gate.lock().expect("cancel gate") = Some((reached_tx, release_rx));
+    let task_client = Arc::clone(&client);
+    let task = tokio::spawn(async move { task_client.interrupt("child_1").await });
+    tokio::time::timeout(Duration::from_secs(5), reached_rx)
+        .await
+        .expect("cancel gate reached")
+        .expect("cancel gate sender");
+    let generation = client.sessions.generation(&parent).expect("parent generation");
+    let parent_wire = client.sessions.wire_id(&parent).expect("parent wire id");
+    client.sessions.apply_update(
+        generation,
+        &json!({
+            "sessionId": parent_wire,
+            "update": {
+                "sessionUpdate": "subagent_update",
+                "sessionId": "child_1",
+                "state": { "state": "idle", "stopReason": "end_turn" }
+            }
+        }),
+    );
+    release_tx.send(()).expect("release cancel gate");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("interrupt completes")
+        .expect("interrupt task");
+    outcome.expect("interrupt succeeds after child became terminal");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let cancels = fake
+        .requests()
+        .into_iter()
+        .filter(|(method, _)| method == "session/cancel")
+        .count();
+    assert_eq!(
+        cancels, 0,
+        "a child that became idle before the final check is never sent session/cancel"
+    );
+    let transcript = client.transcript(&parent).await.unwrap();
+    assert_eq!(
+        transcript.runs[0].status,
+        RunStatus::Completed,
+        "the child keeps its own terminal outcome"
+    );
+}
+
+#[tokio::test]
+async fn requires_action_child_is_live_for_activity_and_cancel() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let project = project.to_string_lossy().into_owned();
+    let args = vec![
+        "--prompt-update".to_string(),
+        update(json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child_1",
+            "title": "Needs action",
+            "capabilities": { "cancel": {} },
+            "state": { "state": "requires_action" }
+        })),
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let parent = create_session(&client, &project).await;
+    run_prompt(&client, &parent).await;
+    let transcript = client.transcript(&parent).await.unwrap();
+    let run = &transcript.runs[0];
+    assert_eq!(run.status, RunStatus::Running);
+    let activity = run.activity.as_ref().expect("requires_action is live activity");
+    assert_eq!(activity.phase, Some(crate::backend::Phase::Waiting));
+    assert!(activity.call.is_none());
+    client
+        .interrupt("child_1")
+        .await
+        .expect("requires_action child cancel");
+    fake.wait_for_requests("session/cancel", 1).await;
+    let transcript = client.transcript(&parent).await.unwrap();
+    assert_eq!(transcript.runs[0].status, RunStatus::Cancelled);
 }
