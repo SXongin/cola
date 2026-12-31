@@ -143,7 +143,15 @@ async fn pick_inner(
         PickReply::Applied { .. } => {}
         PickReply::Failed(text) => return toast(text),
     }
-    let (card, _error) = crate::feishu::card::command::agent_card(&core.command_handles(), &thread_key).await;
+    let (card, error) = crate::feishu::card::command::agent_card(&core.command_handles(), &thread_key).await;
+    if card.is_none()
+        && let Some(error) = error
+    {
+        return Some(CardActionResult {
+            card: Some(crate::feishu::card::picker::build_agent_error_card(&error)),
+            toast: Some(error),
+        });
+    }
     Some(CardActionResult {
         card,
         toast: Some(if clear {

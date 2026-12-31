@@ -28,6 +28,8 @@ use crate::backend::{
 };
 use crate::error::{BridgeError, Result as BridgeResult};
 
+mod default_mode;
+
 use super::compaction::{
     append_summary_chunk, apply_compaction_update as apply_compaction_patch, decode_compaction_update,
     in_progress_compaction, summary_chunk_text,
@@ -150,6 +152,8 @@ struct PersistedAcpSession {
     updated_ms: i64,
     #[serde(default)]
     lost: Option<String>,
+    #[serde(default)]
+    default_mode: Option<String>,
 }
 
 impl PersistedAcpSession {
@@ -161,6 +165,7 @@ impl PersistedAcpSession {
             created_ms: session.created_ms,
             updated_ms: session.updated_ms,
             lost: session.lost.clone(),
+            default_mode: session.default_mode.clone(),
         }
     }
 }
@@ -1322,26 +1327,6 @@ impl AcpSessionStore {
         true
     }
 
-    pub(crate) fn set_initial_config_options(
-        &self,
-        session_id: &str,
-        options: Option<Vec<SessionConfigOption>>,
-    ) {
-        let mut state = self.state.lock().expect("acp sessions");
-        if let Some(session) = state.sessions.get_mut(session_id) {
-            session.config_options = options;
-        }
-    }
-
-    pub(crate) fn set_legacy_modes(&self, session_id: &str, modes: Option<AcpLegacyModes>) {
-        let mut state = self.state.lock().expect("acp sessions");
-        if let Some(session) = state.sessions.get_mut(session_id)
-            && modes.is_some()
-        {
-            session.legacy_modes = modes;
-        }
-    }
-
     pub(crate) fn apply_config_value(
         &self,
         session_id: &str,
@@ -1501,6 +1486,9 @@ struct AcpSession {
     config_options: Option<Vec<SessionConfigOption>>,
     /// The legacy `modes` state, used only when no mode config option exists.
     legacy_modes: Option<AcpLegacyModes>,
+    /// The server default mode recorded at session/new and persisted across
+    /// restarts; `/agent --reset` returns to this exact value.
+    default_mode: Option<String>,
 }
 
 impl AcpSession {
@@ -1534,6 +1522,7 @@ impl AcpSession {
             usage: None,
             config_options: None,
             legacy_modes: None,
+            default_mode: None,
         }
     }
 
@@ -1567,6 +1556,7 @@ impl AcpSession {
             usage: None,
             config_options: None,
             legacy_modes: None,
+            default_mode: None,
         }
     }
 
@@ -1601,6 +1591,7 @@ impl AcpSession {
             usage: None,
             config_options: None,
             legacy_modes: None,
+            default_mode: record.default_mode,
         }
     }
 

@@ -181,6 +181,30 @@ fn decode_legacy_mode(value: &Value) -> Option<AcpLegacyMode> {
     })
 }
 
+/// The server default mode reported by `session/new`: the active mode config
+/// option's `currentValue` when it exists and names a real choice, else the
+/// legacy `currentModeId` when it names an available mode. `None` means the
+/// default is genuinely unknown and a reset must fail closed.
+pub(crate) fn default_mode_from_initial(
+    options: Option<&[SessionConfigOption]>,
+    modes: Option<&AcpLegacyModes>,
+) -> Option<String> {
+    if let Some(option) = options.and_then(|options| options.iter().find(|option| option.is_mode())) {
+        let current = option.current_value.as_select()?.trim();
+        if current.is_empty() || !option.choices().iter().any(|choice| choice.value == current) {
+            return None;
+        }
+        return Some(current.to_string());
+    }
+    let modes = modes?;
+    let current = modes.current_mode_id.trim();
+    if !current.is_empty() && modes.available_modes.iter().any(|mode| mode.id == current) {
+        Some(current.to_string())
+    } else {
+        None
+    }
+}
+
 /// Update one option's current value in place when a response carries no
 /// complete option list (a tolerate-extra fallback; ACP normally returns one).
 pub(crate) fn apply_current_value(
@@ -223,15 +247,15 @@ use super::request::{RpcFailure, request_classified_with_origin};
 use super::transport::AcpProcess;
 
 impl AcpClient {
-    pub(crate) async fn agents_for_session(&self, session_id: Option<&str>) -> Vec<AgentInfo> {
+    pub(crate) async fn agents_for_session(&self, session_id: Option<&str>) -> BridgeResult<Vec<AgentInfo>> {
         let Some(session_id) = session_id else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let session_lock = self.session_lock(session_id);
         let _operation = session_lock.lock().await;
-        let _ = self.ensure_session_live(session_id).await;
+        self.ensure_session_live(session_id).await?;
         if let Some(option) = self.session_mode_option(session_id) {
-            return option
+            return Ok(option
                 .choices()
                 .into_iter()
                 .map(|choice| AgentInfo {
@@ -245,9 +269,10 @@ impl AcpClient {
                     mode: Some("primary".to_string()),
                     hidden: Some(false),
                 })
-                .collect();
+                .collect());
         }
-        self.sessions
+        Ok(self
+            .sessions
             .legacy_modes(session_id)
             .map(|modes| {
                 modes
@@ -262,30 +287,62 @@ impl AcpClient {
                     })
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
-    pub(crate) async fn agent_for_session(&self, session_id: &str) -> Option<String> {
+    pub(crate) async fn agent_for_session(&self, session_id: &str) -> BridgeResult<Option<String>> {
         let session_lock = self.session_lock(session_id);
         let _operation = session_lock.lock().await;
-        let _ = self.ensure_session_live(session_id).await;
+        self.ensure_session_live(session_id).await?;
         if let Some(option) = self.session_mode_option(session_id)
             && let Some(current) = option.current_value.as_select()
         {
-            return Some(
+            return Ok(Some(
                 option
                     .choice(current)
                     .map(|choice| choice.name.clone())
                     .unwrap_or_else(|| current.to_string()),
-            );
+            ));
         }
-        let modes = self.sessions.legacy_modes(session_id)?;
-        modes
+        let Some(modes) = self.sessions.legacy_modes(session_id) else {
+            return Ok(None);
+        };
+        Ok(modes
             .available_modes
             .iter()
             .find(|mode| mode.id == modes.current_mode_id)
             .map(|mode| mode.name.clone())
-            .or_else(|| (!modes.current_mode_id.is_empty()).then(|| modes.current_mode_id.clone()))
+            .or_else(|| (!modes.current_mode_id.is_empty()).then(|| modes.current_mode_id.clone())))
+    }
+
+    /// The recorded server default mode for `/agent --reset`, validated against
+    /// the current mode surface. An unrecorded or no-longer-valid default fails
+    /// closed (`None`) instead of selecting the first option.
+    pub(crate) async fn default_agent_mode_for_session(
+        &self,
+        session_id: &str,
+    ) -> BridgeResult<Option<String>> {
+        let session_lock = self.session_lock(session_id);
+        let _operation = session_lock.lock().await;
+        self.ensure_session_live(session_id).await?;
+        let Some(default) = self.sessions.default_mode(session_id) else {
+            return Ok(None);
+        };
+        if let Some(option) = self.session_mode_option(session_id) {
+            return Ok(option
+                .choices()
+                .into_iter()
+                .any(|choice| choice.value == default)
+                .then_some(default));
+        }
+        if let Some(modes) = self.sessions.legacy_modes(session_id) {
+            return Ok(modes
+                .available_modes
+                .iter()
+                .any(|mode| mode.id == default)
+                .then_some(default));
+        }
+        Ok(None)
     }
 
     pub(crate) async fn session_model_supported(&self, session_id: Option<&str>) -> BridgeResult<bool> {
@@ -373,54 +430,72 @@ impl AcpClient {
         let _operation = session_lock.lock().await;
         self.ensure_session_live(session_id).await?;
         let options = self.sessions.config_options(session_id).unwrap_or_default();
-        let Some(option) = options.into_iter().find(|option| option.is_model()) else {
-            return Ok(ModelSurface::default());
-        };
-        let current_value = option.current_value.as_select().unwrap_or_default().to_string();
-        let current_label = option
-            .choice(&current_value)
-            .map(|choice| choice.name.clone())
-            .unwrap_or_else(|| current_value.clone());
-        let scopes = option
-            .choices()
+        let model_options = options
             .into_iter()
-            .map(|choice| {
-                let group = if option.kind == SessionConfigOptionKind::GroupedSelect {
-                    option
-                        .groups
-                        .iter()
-                        .find(|group| group.options.iter().any(|entry| entry.value == choice.value))
-                        .map(|group| group.name.clone())
-                } else {
-                    None
-                };
-                ModelOption {
-                    id: choice.value.clone(),
-                    variants: Vec::new(),
-                    label: Some(choice.name.clone()),
-                    value: Some(choice.value.clone()),
-                    group,
-                    disabled: false,
-                    pick: None,
+            .filter(|option| option.is_model())
+            .collect::<Vec<_>>();
+        if model_options.is_empty() {
+            return Ok(ModelSurface::default());
+        }
+        let first = &model_options[0];
+        let first_current = first.current_value.as_select().unwrap_or_default().to_string();
+        let first_label = first
+            .choice(&first_current)
+            .map(|choice| choice.name.clone())
+            .unwrap_or_else(|| first_current.clone());
+        let scopes = model_options
+            .iter()
+            .map(|option| {
+                let current_value = option.current_value.as_select().unwrap_or_default().to_string();
+                let current_label = option
+                    .choice(&current_value)
+                    .map(|choice| choice.name.clone())
+                    .unwrap_or_else(|| current_value.clone());
+                let choices = option
+                    .choices()
+                    .into_iter()
+                    .map(|choice| {
+                        let group = if option.kind == SessionConfigOptionKind::GroupedSelect {
+                            option
+                                .groups
+                                .iter()
+                                .find(|group| group.options.iter().any(|entry| entry.value == choice.value))
+                                .map(|group| group.name.clone())
+                        } else {
+                            None
+                        };
+                        ModelOption {
+                            id: choice.value.clone(),
+                            variants: Vec::new(),
+                            label: Some(choice.name.clone()),
+                            value: Some(choice.value.clone()),
+                            group,
+                            disabled: false,
+                            pick: None,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                ModelScope {
+                    id: option.id.clone(),
+                    title: option.name.clone(),
+                    changeable: ChangeScope::ThisTurn,
+                    pick: crate::backend::types::PickKind::ConfigOption,
+                    options: choices,
+                    note: None,
+                    free_text: None,
+                    intro: Some(format!(
+                        "**选择 {}**（立即生效）：\n当前：{}",
+                        option.name, current_label
+                    )),
                 }
             })
             .collect::<Vec<_>>();
-        let scope = ModelScope {
-            id: option.id.clone(),
-            title: option.name.clone(),
-            changeable: ChangeScope::ThisTurn,
-            pick: crate::backend::types::PickKind::ConfigOption,
-            options: scopes,
-            note: None,
-            free_text: None,
-            intro: Some(format!("**选择 {}**（立即生效）：", option.name)),
-        };
         Ok(ModelSurface {
             current: Some(ModelSelection {
-                label: current_label,
-                reference: current_value,
+                label: first_label,
+                reference: first_current,
             }),
-            scopes: vec![scope],
+            scopes,
         })
     }
 

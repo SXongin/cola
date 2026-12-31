@@ -642,6 +642,11 @@ pub struct MockBackend {
     pub set_config_option_calls: Arc<tokio::sync::Mutex<Vec<SetConfigOptionCall>>>,
     /// When set, `session_config_options` fails with this message.
     pub fail_session_config_options: Arc<tokio::sync::Mutex<Option<String>>>,
+    /// When set, `try_model_surface` fails with a typed lost-session error.
+    pub fail_model_surface: Arc<tokio::sync::Mutex<Option<String>>>,
+    /// When set, `try_list_agents_for_session` / `try_session_agent` fail with a
+    /// typed lost-session error.
+    pub fail_agent_read: Arc<tokio::sync::Mutex<Option<String>>>,
     /// Holds only the next `session_supports_settings` check until released.
     pub session_supports_settings_gate: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
     /// Counts `session_supports_settings` calls that reached the gate.
@@ -970,6 +975,8 @@ impl MockBackend {
             session_config_options: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             set_config_option_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             fail_session_config_options: Arc::new(tokio::sync::Mutex::new(None)),
+            fail_model_surface: Arc::new(tokio::sync::Mutex::new(None)),
+            fail_agent_read: Arc::new(tokio::sync::Mutex::new(None)),
             session_supports_settings_gate: Arc::new(std::sync::Mutex::new(None)),
             session_supports_settings_gate_entered: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             fail_set_config_option: Arc::new(tokio::sync::Mutex::new(None)),

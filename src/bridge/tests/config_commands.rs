@@ -477,7 +477,9 @@ async fn drilled_model_page_does_not_resolve_the_current_selection() {
     .await;
 
     let handles = app.command_handles();
-    let root = crate::feishu::card::command::model_surface(&handles, &key, None, None, None).await;
+    let root = crate::feishu::card::command::model_surface(&handles, &key, None, None, None)
+        .await
+        .expect("model surface");
     assert!(
         root.current.is_some(),
         "the root page still shows the resolved current model"
@@ -496,7 +498,8 @@ async fn drilled_model_page_does_not_resolve_the_current_selection() {
         Some("opencode"),
         Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2)),
     )
-    .await;
+    .await
+    .expect("drilled model surface");
     assert!(
         drilled.current.is_none(),
         "a drilled page carries no current selection"

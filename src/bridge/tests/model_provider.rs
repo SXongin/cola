@@ -1517,7 +1517,9 @@ async fn the_model_card_shows_the_adapters_pending_for_a_live_thread() {
     .await;
 
     let handles = app.command_handles();
-    crate::feishu::card::command::model_surface(&handles, &key(), None, None, None).await;
+    let _ = crate::feishu::card::command::model_surface(&handles, &key(), None, None, None)
+        .await
+        .expect("model surface");
     let recorded = queries.lock().await;
     let last = recorded.last().expect("the model-surface read");
     assert_eq!(
@@ -1546,7 +1548,9 @@ async fn the_model_card_names_an_effort_only_pending_without_a_thread_model() {
     seed_entry(&app, entry()).await;
 
     let handles = app.command_handles();
-    crate::feishu::card::command::model_surface(&handles, &key(), None, None, None).await;
+    let _ = crate::feishu::card::command::model_surface(&handles, &key(), None, None, None)
+        .await
+        .expect("model surface");
     let recorded = queries.lock().await;
     let last = recorded.last().expect("the model-surface read");
     assert_eq!(
@@ -1584,7 +1588,9 @@ async fn a_pending_session_has_no_next_turn_pending_on_the_model_card() {
     );
 
     let handles = app.command_handles();
-    crate::feishu::card::command::model_surface(&handles, &key(), None, None, None).await;
+    let _ = crate::feishu::card::command::model_surface(&handles, &key(), None, None, None)
+        .await
+        .expect("model surface");
     let recorded = queries.lock().await;
     let last = recorded.last().expect("the model-surface read");
     assert_eq!(

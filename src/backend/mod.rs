@@ -1253,6 +1253,27 @@ pub trait Backend: ServerLifecycle + Send + Sync {
         None
     }
 
+    /// Fallible Session-scoped agent choices: a failed restore/read propagates
+    /// its typed error so `/agent` renders an error (with the `/new` remedy for
+    /// a lost Session) instead of cached/stale choices.
+    async fn try_list_agents_for_session(&self, session_id: Option<&str>) -> Result<Vec<AgentInfo>> {
+        Ok(self.list_agents_for_session(session_id).await)
+    }
+
+    /// Fallible current-agent read for the `/agent` card and header.
+    async fn try_session_agent(&self, session_id: &str) -> Result<Option<String>> {
+        Ok(self.session_agent(session_id).await)
+    }
+
+    /// The server default agent for `/agent --reset`, or `None` when the
+    /// client cannot establish one. ACP overrides this with its recorded
+    /// session/default mode; other clients keep the first visible primary
+    /// agent rule.
+    async fn default_agent_for_session(&self, session_id: &str) -> Result<Option<String>> {
+        let agents = self.try_list_agents_for_session(Some(session_id)).await?;
+        Ok(AgentInfo::default_agent(&agents))
+    }
+
     /// Whether a `/agent` pick switches the Session's agent immediately. The
     /// default matches [`Self::keeps_session_selection`] (V2 OpenCode); a
     /// client whose Session config options carry the selection overrides it.
@@ -1349,6 +1370,13 @@ pub trait Backend: ServerLifecycle + Send + Sync {
     /// decides how to spend it (Codex narrows its config and catalog reads and
     /// serves probe answers from cache only); OpenCode ignores it.
     async fn model_surface(&self, query: ModelSurfaceQuery<'_>) -> ModelSurface;
+
+    /// Fallible model-surface read: a failed restore/read propagates to the
+    /// card caller instead of degrading to an empty picker. Clients with an
+    /// infallible catalog inherit `Ok(model_surface(...))`.
+    async fn try_model_surface(&self, query: ModelSurfaceQuery<'_>) -> Result<ModelSurface> {
+        Ok(self.model_surface(query).await)
+    }
 
     /// Whether a `/model` provider option opens a real provider→model page.
     /// Codex's provider is a config fact, so stale provider-navigation clicks

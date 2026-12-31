@@ -16,6 +16,7 @@ mod request;
 mod safe_fs;
 mod session;
 mod terminal;
+mod timeouts;
 mod tool;
 mod transport;
 mod usage;
