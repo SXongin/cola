@@ -28,15 +28,17 @@ use crate::backend::{
 };
 use crate::error::{BridgeError, Result as BridgeResult};
 
+mod child;
 mod default_mode;
+mod update;
+
+use child::{ChildSession, child_runs_for, effective_workspace};
 
 use super::compaction::{
     append_summary_chunk, apply_compaction_update as apply_compaction_patch, decode_compaction_update,
     in_progress_compaction, summary_chunk_text,
 };
-use super::config_options::{
-    AcpLegacyModes, apply_current_value, update_config_options, update_current_mode,
-};
+use super::config_options::{AcpLegacyModes, apply_current_value};
 use super::plan::PlanBook;
 use super::tool::{apply_tool_update, decode_tool_call};
 use super::usage::decode_usage_update;
@@ -271,6 +273,8 @@ struct StoreState {
     /// identity contract for resume/load and `session/list`.
     routes: HashMap<(u64, String), String>,
     persisted: ClientScoped<PersistedAcpSession>,
+    clock: i64,
+    next_child_seq: u64,
 }
 
 impl AcpSessionStore {
@@ -562,7 +566,9 @@ impl AcpSessionStore {
         {
             return None;
         }
-        Some((neutral.clone(), session.cwd.clone()))
+        let (cwd, _) =
+            effective_workspace(&state, neutral).unwrap_or_else(|| (session.cwd.clone(), Vec::new()));
+        Some((neutral.clone(), cwd))
     }
 
     pub(crate) fn is_restored(&self, session_id: &str) -> bool {
@@ -595,6 +601,7 @@ impl AcpSessionStore {
         session.active_assistant = None;
         session.active_external_user = None;
         session.restored = false;
+        session.loading = false;
         session.discard_updates = false;
         let wire_id = session.wire_id.clone();
         state.routes.insert((generation, wire_id), session_id.to_string());
@@ -602,9 +609,11 @@ impl AcpSessionStore {
 
     pub(crate) fn begin_load(&self, session_id: &str, generation: u64) {
         let mut state = self.state.lock().expect("acp sessions");
+        Self::clear_children_state(&mut state, session_id);
         let Some(session) = state.sessions.get_mut(session_id) else {
             return;
         };
+        session.loading = true;
         session.reset_transcript();
         session.generation = generation;
         session.status = SessionStatus::Idle;
@@ -620,9 +629,11 @@ impl AcpSessionStore {
 
     pub(crate) fn fail_load(&self, session_id: &str, generation: u64) {
         let mut state = self.state.lock().expect("acp sessions");
+        Self::clear_children_state(&mut state, session_id);
         if let Some(session) = state.sessions.get_mut(session_id)
             && session.generation == generation
         {
+            session.loading = false;
             session.reset_transcript();
             session.generation = 0;
             session.status = SessionStatus::Idle;
@@ -665,6 +676,7 @@ impl AcpSessionStore {
         let state = self.state.lock().expect("acp sessions");
         let session = state.sessions.get(session_id)?;
         if generation == 0
+            || session.child.is_some()
             || session.lost.is_some()
             || session.status != SessionStatus::Idle
             || session.active_turn.is_some()
@@ -933,114 +945,6 @@ impl AcpSessionStore {
         Ok((turn_id, cancel_rx))
     }
 
-    /// Fold one `session/update` params payload emitted by `generation` into
-    /// the matching Session read model. An update can never reach a newer
-    /// generation's Session that reuses the same wire session id.
-    pub(crate) fn apply_update(&self, generation: u64, params: &Value) {
-        let Some(wire_session_id) = params.get("sessionId").and_then(Value::as_str) else {
-            return;
-        };
-        let Some(update) = params.get("update") else {
-            return;
-        };
-        let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
-            return;
-        };
-        let mut state = self.state.lock().expect("acp sessions");
-        let Some(neutral) = state
-            .routes
-            .get(&(generation, wire_session_id.to_string()))
-            .cloned()
-        else {
-            tracing::debug!(session = %wire_session_id, generation, "ACP update for unknown session");
-            return;
-        };
-        let Some(session) = state.sessions.get_mut(&neutral) else {
-            tracing::debug!(session = %neutral, "ACP update route has no session");
-            return;
-        };
-        if session.generation != generation || session.wire_id != wire_session_id {
-            tracing::debug!(session = %neutral, generation, "ACP update generation mismatch");
-            return;
-        }
-        if session.abandoned {
-            tracing::debug!(session = %neutral, "ignoring ACP update for an abandoned session");
-            return;
-        }
-        if kind == "config_option_update" {
-            if let Some(options) = update_config_options(params) {
-                session.config_options = (!options.is_empty()).then_some(options);
-                session.touch_updated();
-            }
-            return;
-        }
-        if kind == "current_mode_update" {
-            if let Some(mode_id) = update_current_mode(params) {
-                if let Some(modes) = session.legacy_modes.as_mut() {
-                    modes.current_mode_id = mode_id.clone();
-                }
-                if let Some(options) = session.config_options.as_mut()
-                    && let Some(option) = options.iter_mut().find(|option| option.is_mode())
-                {
-                    option.current_value = SessionConfigOptionValue::Select(mode_id);
-                }
-                session.touch_updated();
-            }
-            return;
-        }
-        if session.discard_updates
-            || session
-                .active_turn
-                .as_ref()
-                .is_some_and(|active| active.timed_out)
-        {
-            tracing::debug!(session = %neutral, "ignoring ACP update for a timed-out turn");
-            return;
-        }
-        match kind {
-            "agent_message_chunk" => {
-                session.active_external_user = None;
-                if let Some(text) = text_chunk(update) {
-                    session.append_assistant_chunk(ChunkKind::Text, &text);
-                }
-            }
-            "agent_thought_chunk" => {
-                session.active_external_user = None;
-                if let Some(text) = text_chunk(update) {
-                    session.append_assistant_chunk(ChunkKind::Reasoning, &text);
-                }
-            }
-            "user_message_chunk" => {
-                if let Some(text) = text_chunk(update) {
-                    session.append_external_user_chunk(&text);
-                }
-            }
-            other => {
-                // A non-user update ends a run of external user chunks, so two
-                // chunks separated by a tool call or compaction stay two
-                // distinct user messages rather than merging.
-                session.active_external_user = None;
-                match other {
-                    "tool_call" => session.apply_tool_call(update),
-                    "tool_call_update" => session.apply_tool_call_update(update),
-                    "plan" => session.apply_plan(update),
-                    "plan_update" => session.apply_plan_update(update),
-                    "plan_removed" => session.apply_plan_removed(update),
-                    "compaction_update" => session.apply_compaction_update(update),
-                    "compaction_summary_chunk" => session.apply_compaction_summary_chunk(update),
-                    "usage_update" => session.apply_usage_update(update),
-                    other => {
-                        tracing::debug!(
-                            session = %neutral,
-                            update = %other,
-                            "ignoring ACP session update not modelled in this slice"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
     /// Complete the outstanding Turn from its `session/prompt` stop reason.
     /// Only the matching generation, turn id and live turn are settled; a late
     /// result from another turn or generation is ignored.
@@ -1279,10 +1183,33 @@ impl AcpSessionStore {
     /// Build one Session's neutral read, refreshing every embedded terminal
     /// block from the terminal service while the process generation still owns
     /// it (or from its retained post-release snapshot).
+    #[allow(dead_code)]
     pub(crate) fn transcript_with_terminal(
         &self,
         session_id: &str,
         terminals: &dyn Fn(&str) -> Option<(String, bool)>,
+    ) -> Option<SessionTranscript> {
+        self.build_transcript(session_id, terminals, false, None)
+    }
+
+    /// Build one Session's neutral read knowing the live process generation,
+    /// so a child left over from a dead connection never presents its last
+    /// `running`/`requires_action` state as confirmed activity.
+    pub(crate) fn transcript_with_terminal_live(
+        &self,
+        session_id: &str,
+        live_generation: Option<u64>,
+        terminals: &dyn Fn(&str) -> Option<(String, bool)>,
+    ) -> Option<SessionTranscript> {
+        self.build_transcript(session_id, terminals, true, live_generation)
+    }
+
+    fn build_transcript(
+        &self,
+        session_id: &str,
+        terminals: &dyn Fn(&str) -> Option<(String, bool)>,
+        enforce_live: bool,
+        live_generation: Option<u64>,
     ) -> Option<SessionTranscript> {
         let mut state = self.state.lock().expect("acp sessions");
         let session = state.sessions.get_mut(session_id)?;
@@ -1291,6 +1218,8 @@ impl AcpSessionStore {
         for (message_id, todo) in &session.todo_lists {
             transcript = transcript.with_todo_list(MessageId::new(message_id.clone()), todo.clone());
         }
+        let child_runs = child_runs_for(&state, session_id, enforce_live, live_generation);
+        transcript.runs.extend(child_runs);
         Some(transcript)
     }
 
@@ -1399,7 +1328,11 @@ impl AcpSessionStore {
             .sessions
             .values()
             .filter(|session| {
-                session.lost.is_none() && !session.abandoned && session.generation != 0 && !session.restored
+                session.child.is_none()
+                    && session.lost.is_none()
+                    && !session.abandoned
+                    && session.generation != 0
+                    && !session.restored
             })
             .collect();
         if live.is_empty() {
@@ -1435,10 +1368,20 @@ impl AcpSessionStore {
 
     pub(crate) fn session_info(&self, session_id: &str) -> Option<SessionInfo> {
         let state = self.state.lock().expect("acp sessions");
-        state.sessions.get(session_id).map(|session| SessionInfo {
+        let session = state.sessions.get(session_id)?;
+        let (parent_id, directory) = match &session.child {
+            Some(child) => (
+                Some(child.parent_id.clone()),
+                effective_workspace(&state, session_id)
+                    .map(|(cwd, _)| cwd)
+                    .unwrap_or_else(|| session.cwd.clone()),
+            ),
+            None => (None, session.cwd.clone()),
+        };
+        Some(SessionInfo {
             id: session.id.clone(),
-            parent_id: None,
-            directory: session.cwd.clone(),
+            parent_id,
+            directory,
             title: session.title.clone(),
             agent: None,
             model: None,
@@ -1489,6 +1432,12 @@ struct AcpSession {
     /// The server default mode recorded at session/new and persisted across
     /// restarts; `/agent --reset` returns to this exact value.
     default_mode: Option<String>,
+    /// Present only for an ACP subagent child session announced through
+    /// `subagent_update` on its immediate parent.
+    child: Option<ChildSession>,
+    /// True while a `session/load` replay is in flight, so replayed child
+    /// state and capabilities are treated as historical.
+    loading: bool,
 }
 
 impl AcpSession {
@@ -1523,6 +1472,8 @@ impl AcpSession {
             config_options: None,
             legacy_modes: None,
             default_mode: None,
+            child: None,
+            loading: false,
         }
     }
 
@@ -1557,6 +1508,8 @@ impl AcpSession {
             config_options: None,
             legacy_modes: None,
             default_mode: None,
+            child: None,
+            loading: false,
         }
     }
 
@@ -1592,6 +1545,8 @@ impl AcpSession {
             config_options: None,
             legacy_modes: None,
             default_mode: record.default_mode,
+            child: None,
+            loading: false,
         }
     }
 
@@ -1944,7 +1899,7 @@ enum ChunkKind {
     Reasoning,
 }
 
-fn text_chunk(update: &Value) -> Option<String> {
+pub(super) fn text_chunk(update: &Value) -> Option<String> {
     let content = update.get("content")?;
     if content.get("type").and_then(Value::as_str) != Some("text") {
         return None;

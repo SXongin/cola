@@ -17,6 +17,7 @@ mod elicitation;
 mod host;
 mod permissions;
 mod session;
+mod subagents;
 mod tools;
 mod usage;
 
@@ -104,14 +105,15 @@ async fn initialize_sends_protocol_version_client_info_and_staged_capabilities()
         params["clientInfo"]["version"],
         json!(crate::version::release_version())
     );
-    // ADR-0147 Update (2026-12-31, #1598): the staged declaration adds
-    // agent-method authentication; auth.terminal stays unadvertised.
+    // ADR-0147 Update (2027-01-01, #1600): the staged declaration adds
+    // subagents; auth.terminal stays unadvertised.
     let caps = &params["clientCapabilities"];
     assert_eq!(
         caps,
         &json!({
             "fs": { "readTextFile": true, "writeTextFile": true },
             "terminal": true,
+            "subagents": {},
             "plan": {},
             "session": { "compaction": {}, "configOptions": { "boolean": {} } },
             "elicitation": { "form": {}, "url": {} },
@@ -122,9 +124,10 @@ async fn initialize_sends_protocol_version_client_info_and_staged_capabilities()
         caps["auth"].get("terminal").is_none(),
         "auth.terminal must not be advertised: {caps}"
     );
-    assert!(
-        caps.get("subagents").is_none(),
-        "unimplemented capability `subagents` must not be advertised: {caps}"
+    assert_eq!(
+        caps.get("subagents"),
+        Some(&json!({})),
+        "the implemented subagents capability must be advertised: {caps}"
     );
 
     let starts = fake.starts();

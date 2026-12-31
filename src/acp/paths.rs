@@ -23,15 +23,31 @@ pub(crate) struct RootSet {
 
 impl RootSet {
     /// Build a root set from a Session's `cwd` and resolve it now. A missing
-    /// or unreadable root fails closed rather than widening the scope. Child
-    /// session roots (`additionalDirectories`) are deferred to subagent work.
+    /// or unreadable root fails closed rather than widening the scope.
     pub(crate) fn new(cwd: &str) -> Result<Self, String> {
+        Self::new_with_additional(cwd, &[])
+    }
+
+    /// Build a root set from a Session's effective `cwd` and its
+    /// `additionalDirectories` (a child's own reported or inherited values).
+    /// Every additional directory must be absolute and resolvable; a broken
+    /// root fails closed rather than silently widening the scope.
+    pub(crate) fn new_with_additional(cwd: &str, additional: &[String]) -> Result<Self, String> {
         let base = absolute_path(Path::new(cwd))?;
-        let root = canonical_root(&base)?;
-        Ok(Self {
-            base,
-            roots: vec![root],
-        })
+        let mut roots = vec![canonical_root(&base)?];
+        for directory in additional {
+            let path = Path::new(directory);
+            if !path.is_absolute() {
+                return Err(format!(
+                    "additional directory `{directory}` must be an absolute path"
+                ));
+            }
+            let root = canonical_root(&absolute_path(path)?)?;
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        Ok(Self { base, roots })
     }
 
     /// Resolve `raw` against the Session `cwd` (relative paths only) and

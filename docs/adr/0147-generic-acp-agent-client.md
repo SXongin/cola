@@ -777,3 +777,56 @@ attachment's `initialize` response for each prompt:
 - Fake-agent wire, Backend conformance and bridge/card tests cover text-only
   prompts, image + `embeddedContext` agents, baseline-only agents, omitted
   capability objects, audio omission and the shared prompt/steer mapping.
+
+
+## Update (2027-01-01, ticket #1600): ACP subagents landed
+
+The staged client-capability declaration now also advertises `subagents: {}`,
+and exposed ACP child sessions map onto the neutral Agent Run / live-run ledger
+facts without adding a subagent card:
+
+- `initialize` advertises the `subagents` capability object. The adapter parses
+  `session/update` `subagent_update` on the immediate parent, registers a child
+  session per wire `sessionId` (never reparenting or inventing cycles), and
+  attributes later updates and requests carrying that child `sessionId` to the
+  child rather than the parent. Nested children attach to their immediate
+  child parent. `title`, `description`, `cwd`, `additionalDirectories`,
+  `capabilities` and `state` are patch fields (`null` clears, omission keeps).
+- Child updates (`agent_message_chunk`, `agent_thought_chunk`, tool calls,
+  plans, compaction, usage/cost, config updates, and parent/child
+  `session_message` / `session_message_chunk`) fold into the child's own
+  transcript and never rewrite the parent transcript. The child's effective
+  workspace is its reported `cwd` plus `additionalDirectories`, each inherited
+  separately from the immediate parent while unset; child fs/terminal requests
+  resolve against that child Root Set and their pending requests carry the
+  child `sessionId`. Child usage and cost stay session-scoped and never sum
+  into an ancestor.
+- Child `subagent_update.state` maps to the neutral Agent Run:
+  `running`/`requires_action` are live (`requires_action` keeps live activity),
+  `idle` with `cancelled` / `error` or `refusal` / ordinary stop reasons maps
+  to terminal Cancelled / Failed / Completed statuses, and `unknown`, a
+  cleared/unreported state, or an unrecognized state stays Unconfirmed/Unknown
+  with no fabricated idle and no live activity. Connection loss discards child
+  effective capabilities and clears an unconfirmed running state instead of
+  presenting stale running as confirmed; recorded terminal idle outcomes stay
+  visible. `session/load` replay state/capabilities are historical and never
+  confirm a child; `session/resume` and `session/load` start children with
+  unconfirmed state and empty capabilities, and `session/load` only applies
+  post-response state.
+- Each child's neutral `AgentRun` uses the child id as `run_id`, `child_id` and
+  `task_run_id`; title (else the description's first line, else the child id)
+  is the label, state changes carry clocks, and live activity is derived from
+  the child transcript with a waiting-phase fallback. `Backend::child_evidence`
+  reports Terminal for idle children with a terminal stop reason and
+  Unfinished for live/unknown/disconnected ones. The attachment declares
+  `child_agents = ChildSessions` and `child_evidence = true` while keeping
+  `background_runs = false`, so `reports_live_runs()` is true and a child-only
+  run retires through the existing live-run ledger and completion entry.
+- Restricted child methods follow ACP's allowlist: the adapter never sends
+  `session/prompt`, `session/load`, `session/resume`, `session/close`,
+  `session/delete`, `session/set_title`, `session/set_config_option` or mode
+  changes for a child, and sends `session/cancel` for a child only while its
+  advertised `capabilities.cancel` object exists. Child session reads
+  (`transcript`, `session_status`, `session_info` with its `parent_id`) work
+  without loading or resuming the child, and `release_idle_session` never
+  closes one.

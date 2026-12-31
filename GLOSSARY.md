@@ -549,7 +549,7 @@ An **Elicitation** whose MCP connection belongs to a directory rather than to a 
 _Avoid_: Session-less question, global form (the wire sentinel, not the concept)
 
 **Root Set**:
-The workspace scope of an ACP **Session** — its `cwd` plus any `additionalDirectories` cola sent — that bounds the host file and terminal work cola performs for that Session. Operations inside it run directly; an out-of-root request or a write to an execution-controlling file asks the user through a **Permission** confirmation card (ADR-0147).
+The workspace scope of an ACP **Session** — its effective `cwd` plus any `additionalDirectories` (for an ACP child session, the directories reported or inherited through `subagent_update`) — that bounds the host file and terminal work cola performs for that Session. Operations inside it run directly; an out-of-root request or a write to an execution-controlling file asks the user through a **Permission** confirmation card (ADR-0147).
 _Avoid_: sandbox (the agent process itself is not confined), workspace roots (that is the ACP spelling)
 
 **Permission Option**:
