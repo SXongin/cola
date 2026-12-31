@@ -35,6 +35,11 @@
 > `context_window`, ACP `usage_update` maps `used`/`size`/`cost` into the
 > Session's own usage snapshot (never a foreign Session's or the model-keyed
 > window read), and the Turn Footer renders the reported cost unit.
+> **Amended (2026-12-31, #1596, URL card budget)**: URL consent card
+> displayability is measured from the actual serialized card against
+> `MAX_CARD_JSON_CHARS`, with a platform-bound fail-closed `-32602` past that
+> fit; the old fixed conservative URL cap is removed.
+>
 > **Amended (2026-12-31, #1596, secret formats)**: ACP string fields with
 > `format: "password"` or `"secret"` are collected through Feishu's masked
 > password input with post-submit redaction (`QuestionInfo.masked`), not made
@@ -456,8 +461,16 @@ handlers:
   replies `{"action":"accept"}`; the callback result card also carries the
   clickable link. Decline/cancel return their matching actions. cola never
   prefetches or opens the URL before the user clicks, and oversized URLs are
-  never shown truncated with an accept control. The agent's
-  `elicitation/complete` notification clears the matching outstanding
+  never shown truncated with an accept control. Whether a URL is displayable is
+  derived from the actual serialized consent card measured against
+  `MAX_CARD_JSON_CHARS` — including the message/title, host line, chunked full
+  URL display, the `open_url` URL copy, routing controls/directory, and the
+  session identity subtitle — not a fixed conservative character reserve. A
+  URL that fits that actual card is accepted and displayed in full (both for
+  inspection and in `open_url`); a URL past the actual fit is refused with
+  `-32602` before any pending surface exists, and the card builder's defensive
+  branch still omits accept for oversized directly constructed cards. The
+  agent's `elicitation/complete` notification clears the matching outstanding
   `elicitationId`; unknown and replayed ids are ignored.
 - Session-scoped requests resolve through their ACP `sessionId` to the owning
   Chat. A request-scoped elicitation's `requestId` maps to the Session whose

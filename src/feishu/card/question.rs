@@ -1456,28 +1456,35 @@ fn url_elicitation_url_max_chars() -> usize {
     (MAX_CARD_JSON_CHARS - URL_ELICITATION_CARD_RESERVE_CHARS) / 2
 }
 
-/// Whether the full target host and full URL can both be displayed on a consent
-/// card. Anything false must never get an accept control: the user cannot
-/// consent to a destination they cannot inspect in full.
-pub(crate) fn url_elicitation_displayable(url: &str) -> bool {
+/// Whether the URL has a renderable host within the consent-card host bound.
+fn url_elicitation_shape_ok(url: &str) -> bool {
     let host = url_elicitation_host(url);
-    if host.is_empty() || host.chars().count() > URL_ELICITATION_HOST_MAX_CHARS {
+    !host.is_empty() && host.chars().count() <= URL_ELICITATION_HOST_MAX_CHARS
+}
+
+/// Whether a serialized card fits Feishu's measured JSON budget.
+fn url_card_fits(card: &serde_json::Value) -> bool {
+    serde_json::to_string(card).is_ok_and(|json| json.len() <= MAX_CARD_JSON_CHARS)
+}
+
+/// Whether the full target host and full URL can both be displayed on the
+/// actual consent card for this request and directory (including the title,
+/// chunked URL copy, open_url behavior and controls). Anything false must never
+/// get an accept control.
+pub(crate) fn url_elicitation_fits_card(
+    req: &crate::backend::types::QuestionRequest,
+    directory: &str,
+    session_title: Option<&str>,
+) -> bool {
+    let Some(url) = req.url.as_deref() else {
+        return false;
+    };
+    if !url_elicitation_shape_ok(url) || url.chars().count() > MAX_CARD_JSON_CHARS {
         return false;
     }
-    if url.chars().count() > url_elicitation_url_max_chars() {
-        return false;
-    }
-    // The URL appears twice in the card JSON (inert display and open_url
-    // behavior); charge both copies using the actual JSON-escaped length plus
-    // per-element overhead against the card budget reserved for the rest.
-    let escaped = super::tool_render::json_escaped_len(url);
-    let chunks = url
-        .chars()
-        .count()
-        .div_ceil(URL_ELICITATION_URL_CHUNK_CHARS)
-        .max(1);
-    let cost = escaped.saturating_mul(2).saturating_add(chunks * 128);
-    cost <= MAX_CARD_JSON_CHARS - URL_ELICITATION_CARD_RESERVE_CHARS
+    let mut card = url_elicitation_card(req, directory, true);
+    name_session(&mut card, &req.session_id, directory, session_title);
+    url_card_fits(&card)
 }
 
 /// The full target host of a URL elicitation: host plus any explicit port, so
@@ -1538,6 +1545,23 @@ pub fn build_url_elicitation_card(
     let Some(url) = req.url.as_deref() else {
         return serde_json::json!({});
     };
+    if url_elicitation_shape_ok(url) && url.chars().count() <= MAX_CARD_JSON_CHARS {
+        let candidate = url_elicitation_card(req, directory, true);
+        if url_card_fits(&candidate) {
+            return candidate;
+        }
+    }
+    url_elicitation_card(req, directory, false)
+}
+
+fn url_elicitation_card(
+    req: &crate::backend::types::QuestionRequest,
+    directory: &str,
+    displayable: bool,
+) -> serde_json::Value {
+    let Some(url) = req.url.as_deref() else {
+        return serde_json::json!({});
+    };
     let mut elements = Vec::new();
     if !req.title.is_empty() {
         let title = clip::clip(&req.title).cut(SurfaceBudget::chars(URL_ELICITATION_TEXT_MAX_CHARS));
@@ -1553,7 +1577,6 @@ pub fn build_url_elicitation_card(
     } else {
         format!("**目标主机**：{}", super::sanitize::inline_code_literal(&host))
     };
-    let displayable = url_elicitation_displayable(url);
     if displayable {
         // Code spans are opaque to Markdown and GFM bare-URL autolinking, so
         // the full URL stays visible without becoming clickable before
@@ -1642,19 +1665,17 @@ pub fn build_url_elicitation_accepted_card(url: &str) -> serde_json::Value {
     let fits = |card: &serde_json::Value| {
         serde_json::to_string(card).is_ok_and(|json| json.len() <= MAX_CARD_JSON_CHARS)
     };
-    let display_url = clip::clip(url).cut(SurfaceBudget::chars(url_elicitation_url_max_chars()));
-    if display_url == url {
-        let card = render(&super::sanitize::markdown_link(&display_url, url));
-        if fits(&card) {
-            return card;
-        }
-        // A URL whose escaped label would overflow the card still gets a
-        // clickable link with its exact destination under a short label.
-        let card = render(&super::sanitize::markdown_link("打开链接", url));
-        if fits(&card) {
-            return card;
-        }
+    let card = render(&super::sanitize::markdown_link(url, url));
+    if fits(&card) {
+        return card;
     }
+    // A URL whose escaped label would overflow the card still gets a
+    // clickable link with its exact destination under a short label.
+    let card = render(&super::sanitize::markdown_link("打开链接", url));
+    if fits(&card) {
+        return card;
+    }
+    let display_url = clip::clip(url).cut(SurfaceBudget::chars(url_elicitation_url_max_chars()));
     let link = super::fenced_code(&display_url, None);
     render(&link)
 }
@@ -4990,6 +5011,81 @@ mod tests {
                 "completion link decodes to the exact normalized URL for {raw}: {markdown}"
             );
         }
+    }
+
+    /// The consent-card URL limit is derived from the actual serialized card
+    /// (title/directory/host/chunks/open_url/controls), not a fixed reserve.
+    #[test]
+    fn url_elicitation_card_budget_tracks_the_actual_serialized_card() {
+        let request = |url: String| crate::backend::types::QuestionRequest {
+            id: "acp-elicitation-000000000000-1-1".into(),
+            session_id: "ses_boundary".into(),
+            title: "边界链接".into(),
+            url: Some(url),
+            supports_cancel: true,
+            ..Default::default()
+        };
+        let url_at = |len: usize| format!("https://auth.example.test/connect/{}", "a".repeat(len));
+        let fits = |len: usize| url_elicitation_fits_card(&request(url_at(len)), "/work", None);
+        let mut low = 0usize;
+        let mut high = MAX_CARD_JSON_CHARS;
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            if fits(mid) {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let max_url_chars = low;
+        assert!(
+            max_url_chars > 9_500,
+            "the actual-card budget must exceed the old fixed reserve cap: {max_url_chars}"
+        );
+        let fitting_url = url_at(max_url_chars);
+        let fitting_req = request(fitting_url.clone());
+        assert!(url_elicitation_fits_card(&fitting_req, "/work", None));
+        let card = build_url_elicitation_card(&fitting_req, "/work");
+        let card_json = serde_json::to_string(&card).expect("card JSON");
+        assert!(card_json.len() <= MAX_CARD_JSON_CHARS, "{}", card_json.len());
+        let accept = all_elements(&card)
+            .into_iter()
+            .find(|element| element["tag"] == "button" && element["value"]["reply"] == "accept")
+            .expect("accept control at the achievable maximum");
+        assert_eq!(accept["behaviors"][0]["default_url"], fitting_url);
+        let shown = markdown_contents(&card).join("");
+        assert!(
+            shown.chars().filter(|c| *c == 'a').count() >= max_url_chars,
+            "the full URL is displayed for inspection"
+        );
+        let accepted = build_url_elicitation_accepted_card(&fitting_url);
+        assert!(serde_json::to_string(&accepted).expect("accepted JSON").len() <= MAX_CARD_JSON_CHARS);
+        assert_eq!(
+            markdown_link_destination(&markdown_contents(&accepted).join("\n")),
+            fitting_url,
+            "the completion link keeps the exact near-budget URL"
+        );
+
+        let one_over_url = url_at(max_url_chars + 1);
+        assert!(
+            !url_elicitation_fits_card(&request(one_over_url), "/work", None),
+            "one character past the actual budget fails closed"
+        );
+        // The standalone builder also fails closed well past its own base
+        // serialized budget, without relying on the caller's subtitle pass.
+        let over_req = request(url_at(max_url_chars + 200));
+        let over_card = build_url_elicitation_card(&over_req, "/work");
+        assert!(serde_json::to_string(&over_card).expect("over card JSON").len() <= MAX_CARD_JSON_CHARS);
+        assert!(
+            !all_elements(&over_card)
+                .iter()
+                .any(|element| element["tag"] == "button" && element["value"]["reply"] == "accept"),
+            "an oversized direct construction omits accept: {over_card}"
+        );
+        assert!(
+            card_text(&over_card).contains("无法在卡片内完整显示"),
+            "{over_card}"
+        );
     }
 
     /// A valid URL longer than the old 2,000-character clip is shown in full
