@@ -877,7 +877,9 @@ pub(crate) async fn send_settings_card(
                     );
                 }
                 Err(error) => {
-                    handles.settings_pages.abort_page_sends(&page_token, index);
+                    handles
+                        .settings_pages
+                        .record_initial_send_failure(&page_token, index, &error);
                     return Err(error);
                 }
             }

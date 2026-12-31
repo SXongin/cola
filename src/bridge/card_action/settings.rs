@@ -427,7 +427,7 @@ async fn patch_settings_pages(patch: SettingsPagePatch) {
                 store.complete_page_slot(token, index, PageSlot::Written(id));
             }
             Err(error) => {
-                let slot = if error.is_definite_non_delivery() {
+                let slot = if error.is_definite_non_delivery() || error.is_rate_limited() {
                     PageSlot::Missing
                 } else {
                     PageSlot::Ambiguous

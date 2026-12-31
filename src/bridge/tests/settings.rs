@@ -1808,3 +1808,209 @@ async fn click_first_settings_page_while_later_page_is_still_sending() {
         "both pages are tracked after initial send: {slots:?}"
     );
 }
+
+fn settings_page_total(card: &serde_json::Value) -> usize {
+    let text = card_text(card);
+    let rest = text
+        .split("（第 1 / ")
+        .nth(1)
+        .expect("page 1 card carries a page hint")
+        .split(" 页）")
+        .next()
+        .expect("page hint closes");
+    rest.parse().expect("total page count")
+}
+
+fn settings_page_hint(page: usize, total: usize) -> String {
+    format!("（第 {} / {} 页）", page + 1, total)
+}
+
+async fn count_settings_reply_pages(platform: &RecordingPlatform, hint: &str) -> usize {
+    platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|call| match call {
+            PlatformCall::ReplyCard { card, .. } => card_text(card).contains(hint),
+            _ => false,
+        })
+        .count()
+}
+
+async fn initial_settings_fixture() -> (
+    tempfile::TempDir,
+    std::sync::Arc<crate::bridge::handler::App>,
+    std::sync::Arc<RecordingPlatform>,
+    std::sync::Arc<tokio::sync::Mutex<Vec<SetConfigOptionCall>>>,
+) {
+    let options = (0..100).map(bool_option).collect::<Vec<_>>();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.with_session_config_options("ses_test", options);
+    let calls = backend.set_config_option_calls.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+    for index in 0..12 {
+        platform
+            .reply_ids
+            .lock()
+            .unwrap()
+            .push_back(format!("msg_initial_settings_{index}"));
+    }
+    (dir, app, platform, calls)
+}
+
+#[tokio::test]
+async fn initial_settings_page_failures_are_ambiguous_or_retryable_not_missing_after_accept() {
+    let owner = crate::bridge::settings_pages::SettingsPageOwner::new(
+        &crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
+        "ses_test",
+    );
+
+    // Accepted-but-lost page 2: Ambiguous, later click retries only Missing pages.
+    {
+        let (_dir, app, platform, _calls) = initial_settings_fixture().await;
+        platform.given_reply_card_outcome(crate::bridge::test_support::ReplyOutcome::Lands);
+        platform.given_reply_card_outcome(crate::bridge::test_support::ReplyOutcome::AfterSend);
+        send_command(&app, "/settings", "msg_initial_settings_after_send").await;
+        let cards = platform.replied_cards().await;
+        assert!(cards.len() >= 2, "page 1 and the accepted page 2 are recorded");
+        let total = settings_page_total(&cards[0]);
+        assert!(total >= 3, "100 options page across several cards");
+        let token = card_buttons(&cards[0])
+            .into_iter()
+            .find_map(|button| button["value"]["page_token"].as_str().map(str::to_string))
+            .expect("settings page token");
+        let slots = app
+            .core
+            .settings_pages
+            .lookup(&token, &owner)
+            .expect("token tracked");
+        assert!(matches!(
+            slots.first(),
+            Some(crate::bridge::settings_pages::PageSlot::Written(id))
+                if id == "msg_initial_settings_0"
+        ));
+        assert_eq!(
+            slots.get(1),
+            Some(&crate::bridge::settings_pages::PageSlot::Ambiguous),
+            "accepted-but-lost initial page stays Ambiguous: {slots:?}"
+        );
+        assert!(
+            slots
+                .iter()
+                .skip(2)
+                .all(|slot| matches!(slot, crate::bridge::settings_pages::PageSlot::Missing)),
+            "unsent later pages are Missing, never InFlight: {slots:?}"
+        );
+        let page2_hint = settings_page_hint(1, total);
+        assert_eq!(count_settings_reply_pages(&platform, &page2_hint).await, 1);
+
+        let button = card_buttons(&cards[0])
+            .into_iter()
+            .find(|button| button["value"]["action"] == "settings")
+            .expect("page 1 control")
+            .clone();
+        let ack = app
+            .host_action_on_message(button["value"].clone(), "msg_initial_settings_0")
+            .await
+            .expect("later click acks");
+        assert!(ack.card.is_some());
+        wait_for("later Missing settings pages retried", || async {
+            let slots = app
+                .core
+                .settings_pages
+                .lookup(&token, &owner)
+                .expect("token tracked");
+            (slots.len() == total
+                && matches!(
+                    slots.get(1),
+                    Some(crate::bridge::settings_pages::PageSlot::Ambiguous)
+                )
+                && slots
+                    .iter()
+                    .skip(2)
+                    .all(|slot| matches!(slot, crate::bridge::settings_pages::PageSlot::Written(_))))
+            .then_some(())
+        })
+        .await;
+        assert_eq!(
+            count_settings_reply_pages(&platform, &page2_hint).await,
+            1,
+            "the ambiguous initial page 2 is never reposted"
+        );
+        for page in 2..total {
+            let hint = settings_page_hint(page, total);
+            assert_eq!(
+                count_settings_reply_pages(&platform, &hint).await,
+                1,
+                "Missing page {} is retried exactly once",
+                page + 1
+            );
+        }
+    }
+
+    // Definite page-2 refusal: Missing, later click retries every missing page once.
+    {
+        let (_dir, app, platform, _calls) = initial_settings_fixture().await;
+        platform.given_reply_card_outcome(crate::bridge::test_support::ReplyOutcome::Lands);
+        platform.given_reply_card_outcome(crate::bridge::test_support::ReplyOutcome::Refused(429));
+        send_command(&app, "/settings", "msg_initial_settings_refused").await;
+        let cards = platform.replied_cards().await;
+        assert_eq!(cards.len(), 1, "only page 1 of the initial settings deck lands");
+        let total = settings_page_total(&cards[0]);
+        assert!(total >= 2);
+        let token = card_buttons(&cards[0])
+            .into_iter()
+            .find_map(|button| button["value"]["page_token"].as_str().map(str::to_string))
+            .expect("settings page token");
+        let slots = app
+            .core
+            .settings_pages
+            .lookup(&token, &owner)
+            .expect("token tracked");
+        assert!(
+            slots
+                .iter()
+                .skip(1)
+                .all(|slot| matches!(slot, crate::bridge::settings_pages::PageSlot::Missing)),
+            "definite failure and unsent pages are Missing, never InFlight: {slots:?}"
+        );
+
+        let button = card_buttons(&cards[0])
+            .into_iter()
+            .find(|button| button["value"]["action"] == "settings")
+            .expect("page 1 control")
+            .clone();
+        let ack = app
+            .host_action_on_message(button["value"].clone(), "msg_initial_settings_0")
+            .await
+            .expect("retry click acks");
+        assert!(ack.card.is_some());
+        wait_for("definite failed settings pages retried", || async {
+            let slots = app
+                .core
+                .settings_pages
+                .lookup(&token, &owner)
+                .expect("token tracked");
+            (slots.len() == total
+                && slots
+                    .iter()
+                    .skip(1)
+                    .all(|slot| matches!(slot, crate::bridge::settings_pages::PageSlot::Written(_))))
+            .then_some(())
+        })
+        .await;
+        for page in 1..total {
+            let hint = settings_page_hint(page, total);
+            assert_eq!(
+                count_settings_reply_pages(&platform, &hint).await,
+                1,
+                "Missing page {} is retried exactly once",
+                page + 1
+            );
+        }
+    }
+}
