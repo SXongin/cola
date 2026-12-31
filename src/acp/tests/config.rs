@@ -714,6 +714,7 @@ async fn settings_card_renders_agent_order_labels_descriptions_and_writes_select
             "op",
             "option_id",
             "page",
+            "page_token",
             "session_id",
             "thread_id",
             "value"

@@ -55,19 +55,25 @@ pub(crate) fn run<'a>(
                     let Some(message_id) = open_message_id else {
                         return;
                     };
-                    let card = if is_config_option {
-                        model_card_for(&core, &thread_key).await
-                    } else {
-                        match result {
-                            Some(mut result) => result.card.take().or_else(|| {
-                                result
-                                    .toast
-                                    .map(|text| crate::feishu::card::picker::build_model_error_card(&text))
-                            }),
-                            None => Some(crate::feishu::card::picker::build_model_error_card(
-                                "当前 Agent Client 不提供模型选择，`/model` 不可用。",
-                            )),
+                    let card = match result {
+                        Some(mut result) => {
+                            let success = result
+                                .toast
+                                .as_deref()
+                                .is_some_and(|text| text.starts_with("Model:"));
+                            if is_config_option && success {
+                                model_card_for(&core, &thread_key).await.or(result.card.take())
+                            } else {
+                                result.card.take().or_else(|| {
+                                    result.toast.map(|text| {
+                                        crate::feishu::card::picker::build_model_error_card(&text)
+                                    })
+                                })
+                            }
                         }
+                        None => Some(crate::feishu::card::picker::build_model_error_card(
+                            "当前 Agent Client 不提供模型选择，`/model` 不可用。",
+                        )),
                     };
                     if let Some(card) = card {
                         let _ = platform.update_message(&message_id, &card).await;

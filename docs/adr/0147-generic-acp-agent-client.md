@@ -565,3 +565,17 @@ neutral read/write seam:
   empty capability object (`{}`). Empty `configOptions: []` reads as
   not-applicable, while a successful set response with `configOptions: []` is a
   valid empty state rather than an unsupported adapter.
+
+
+## Update (2026-12-31, #1597 final review): server-side settings page tracking
+
+`/settings` card payloads carry only a short `page_token` and page index; the
+Feishu message ids for each tracked page set live in process-local bridge state
+keyed by that token, never in button payloads. Every sent card (initial, ack,
+sibling patch, grown page) is built under the actual card byte/component
+ceilings with its token included. Clicking a page rebuilds and returns that
+clicked page updated; sibling pages are patched only when tracked, and a grown
+page set extends the tracked ids with the ids returned by the new sends so later
+clicks patch instead of reposting. Only the latest click action on a token
+patches its pages. New pages reply to the clicked message so a topic stays in
+its thread.

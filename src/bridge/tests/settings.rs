@@ -161,6 +161,7 @@ async fn settings_card_pins_json_callbacks_and_selection_write() {
             "op",
             "option_id",
             "page",
+            "page_token",
             "session_id",
             "thread_id",
             "value"
@@ -408,19 +409,11 @@ async fn large_settings_cards_split_within_feishu_limits() {
         );
     }
 
-    let page_two_card = platform
-        .calls
-        .lock()
-        .await
+    let page_two_card = cards
         .iter()
-        .rev()
-        .find_map(|call| match call {
-            PlatformCall::UpdateMessage { message_id, card } if message_id == "msg_page_1" => {
-                Some(card.clone())
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| cards[1].clone());
+        .find(|card| card_text(card).contains("（第 2 /"))
+        .cloned()
+        .expect("a second page card");
     let page_two_button = card_buttons(&page_two_card)
         .into_iter()
         .find(|button| button["value"]["action"] == "settings" && button["value"]["page"] == 1)
@@ -666,4 +659,230 @@ async fn slow_settings_and_model_config_picks_ack_early_and_patch_after_completi
         2,
         "both slow writes completed without being dropped"
     );
+}
+
+#[tokio::test]
+async fn settings_page_growth_tracks_new_pages_and_does_not_repost() {
+    let initial = (0..40).map(bool_option).collect::<Vec<_>>();
+    let grown = (0..100).map(bool_option).collect::<Vec<_>>();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.with_session_config_options("ses_test", initial);
+    *backend.set_config_option_result.lock().await = Some(grown);
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+    for index in 0..8 {
+        platform
+            .reply_ids
+            .lock()
+            .unwrap()
+            .push_back(format!("msg_g{index}"));
+    }
+    send_command(&app, "/settings", "msg_growth_start").await;
+    let initial_cards = platform.replied_cards().await;
+    let initial_pages = initial_cards.len();
+    assert_eq!(initial_pages, 2, "fixture starts with two pages");
+
+    let first_page = initial_cards[0].clone();
+    let trigger = card_buttons(&first_page)
+        .into_iter()
+        .find(|button| button["value"]["action"] == "settings")
+        .expect("first page control")
+        .clone();
+    let ack = app
+        .host_action_on_message(trigger["value"].clone(), "msg_g0")
+        .await
+        .expect("growth click acks");
+    assert!(ack.card.is_some());
+    wait_for("growth sends the new pages", || async {
+        (platform.replied_cards().await.len() >= 4).then_some(())
+    })
+    .await;
+    wait_for("growth page cards appear", || async {
+        let cards = platform.replied_cards().await;
+        cards
+            .iter()
+            .any(|card| card_text(card).contains("（第 3 / 4 页）"))
+            .then_some(())
+    })
+    .await;
+
+    let page_three_card = platform
+        .replied_cards()
+        .await
+        .into_iter()
+        .find(|card| card_text(card).contains("（第 3 / 4 页）"))
+        .expect("page 3 card");
+    let button = card_buttons(&page_three_card)
+        .into_iter()
+        .find(|button| button["value"]["action"] == "settings")
+        .expect("page 3 control")
+        .clone();
+    let posts_before = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                PlatformCall::ReplyCard { .. } | PlatformCall::SendCard { .. }
+            )
+        })
+        .count();
+    let sibling_updates_before = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                PlatformCall::UpdateMessage { message_id, .. } if message_id == "msg_g3"
+            )
+        })
+        .count();
+    let ack = app
+        .host_action_on_message(button["value"].clone(), "msg_g2")
+        .await
+        .expect("page 3 click acks");
+    let ack_card = ack.card.expect("updated page 3");
+    assert!(
+        card_text(&ack_card).contains("（第 3 / 4 页）"),
+        "clicking a grown page returns that page updated: {}",
+        card_text(&ack_card)
+    );
+    let posts_after = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                PlatformCall::ReplyCard { .. } | PlatformCall::SendCard { .. }
+            )
+        })
+        .count();
+    assert_eq!(
+        posts_before, posts_after,
+        "clicking a tracked grown page must not repost pages"
+    );
+    wait_for("grown sibling page is tracked and patched", || async {
+        let updates = platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .filter(|call| {
+                matches!(
+                    call,
+                    PlatformCall::UpdateMessage { message_id, .. } if message_id == "msg_g3"
+                )
+            })
+            .count();
+        (updates > sibling_updates_before).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn realistic_long_message_ids_stay_within_card_budget() {
+    let options = (0..70).map(bool_option).collect::<Vec<_>>();
+    let (_dir, app, platform, _handle) =
+        settings_fixture(crate::backend::AgentCapabilities::full(), Some(options)).await;
+    for index in 0..20 {
+        platform
+            .reply_ids
+            .lock()
+            .unwrap()
+            .push_back(format!("om_{}x{index:03}", "0123456789abcdef".repeat(4)));
+    }
+    send_command(&app, "/settings", "msg_long_ids").await;
+    let cards = platform.replied_cards().await;
+    assert!(cards.len() > 1);
+    all_fit(&cards).await;
+    let button = card_buttons(&cards[0])
+        .into_iter()
+        .find(|button| button["value"]["action"] == "settings")
+        .expect("settings control")
+        .clone();
+    assert!(
+        !button["value"].to_string().contains("page_messages"),
+        "tracked page ids stay out of card payloads: {}",
+        button["value"]
+    );
+    let ack = app
+        .host_action_on_message(button["value"].clone(), "om_long_click")
+        .await
+        .expect("long-id click acks");
+    if let Some(card) = ack.card {
+        assert!(
+            crate::feishu::card::session::fits_card(&card),
+            "ack card with long tracked ids must fit"
+        );
+    }
+}
+
+#[tokio::test]
+async fn slow_model_config_failure_patches_an_error_card() {
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.with_session_config_options("ses_test", sample_options());
+    backend
+        .set_config_option_delay_ms
+        .store(1500, std::sync::atomic::Ordering::SeqCst);
+    *backend.fail_set_config_option.lock().await = Some("model write failed".to_string());
+    backend.model_surface = Some(crate::backend::types::ModelSurface {
+        current: None,
+        scopes: vec![crate::backend::types::ModelScope {
+            id: "model".into(),
+            title: "Model".into(),
+            changeable: crate::backend::types::ChangeScope::ThisTurn,
+            pick: crate::backend::types::PickKind::ConfigOption,
+            options: vec![{
+                let mut option = crate::backend::types::ModelOption::new("model-a");
+                option.value = Some("model-a".into());
+                option
+            }],
+            note: None,
+            free_text: None,
+            intro: None,
+        }],
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+    let card = reply_card_after_command(&app, &platform, "/model", "msg_model_fail").await;
+    let pick = card_buttons(&card)
+        .into_iter()
+        .find(|button| button["value"]["action"] == "model")
+        .expect("model option button")
+        .clone();
+    let started = std::time::Instant::now();
+    let ack = app
+        .host_action_on_message(pick["value"].clone(), "msg_model_fail_click")
+        .await
+        .expect("slow failing model click acks");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(
+        card_text(ack.card.as_ref().expect("progress card")).contains("正在更新模型"),
+        "progress card on slow failing pick"
+    );
+    wait_for("slow model failure patches error card", || async {
+        platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .any(|call| match call {
+                PlatformCall::UpdateMessage { message_id, card } if message_id == "msg_model_fail_click" => {
+                    card_text(card).contains("切换模型失败")
+                }
+                _ => false,
+            })
+            .then_some(())
+    })
+    .await;
 }

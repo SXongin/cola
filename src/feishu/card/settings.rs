@@ -13,6 +13,7 @@ use crate::backend::types::{
 };
 use crate::config::ThreadKey;
 
+use super::MAX_CARD_JSON_CHARS;
 use super::budget::SurfaceBudget;
 use super::clip;
 use super::element::{CardElement, ElementTag, is};
@@ -74,7 +75,13 @@ fn option_heading(option: &SessionConfigOption) -> String {
     heading
 }
 
-fn select_payload(thread_key: &ThreadKey, session_id: &str, option_id: &str, value: Value) -> Value {
+fn select_payload(
+    thread_key: &ThreadKey,
+    session_id: &str,
+    option_id: &str,
+    value: Value,
+    page_token: &str,
+) -> Value {
     json!({
         "action": SETTINGS_ACTION,
         "op": SETTINGS_OP_SELECT,
@@ -84,6 +91,7 @@ fn select_payload(thread_key: &ThreadKey, session_id: &str, option_id: &str, val
         "option_id": option_id,
         "value": value,
         "page": 0,
+        "page_token": page_token,
     })
 }
 
@@ -92,6 +100,7 @@ fn choice_button(
     session_id: &str,
     option_id: &str,
     choice: &SessionConfigOptionChoice,
+    page_token: &str,
 ) -> Value {
     let raw_label = match choice
         .description
@@ -104,7 +113,7 @@ fn choice_button(
     CardElement::button(
         button_label(&raw_label),
         "default",
-        select_payload(thread_key, session_id, option_id, json!(choice.value)),
+        select_payload(thread_key, session_id, option_id, json!(choice.value), page_token),
     )
     .into_value()
 }
@@ -118,15 +127,16 @@ fn settings_blocks(
     thread_key: &ThreadKey,
     session_id: &str,
     options: &[SessionConfigOption],
+    page_token: &str,
 ) -> Vec<SettingsBlock> {
     let mut blocks = Vec::new();
     for option in options {
         let buttons = match option.kind {
-            SessionConfigOptionKind::Boolean => boolean_buttons(thread_key, session_id, option),
+            SessionConfigOptionKind::Boolean => boolean_buttons(thread_key, session_id, option, page_token),
             SessionConfigOptionKind::Select => option
                 .options
                 .iter()
-                .map(|choice| choice_button(thread_key, session_id, &option.id, choice))
+                .map(|choice| choice_button(thread_key, session_id, &option.id, choice, page_token))
                 .collect(),
             SessionConfigOptionKind::GroupedSelect => Vec::new(),
         };
@@ -158,7 +168,9 @@ fn settings_blocks(
                         buttons: group
                             .options
                             .iter()
-                            .map(|choice| choice_button(thread_key, session_id, &option.id, choice))
+                            .map(|choice| {
+                                choice_button(thread_key, session_id, &option.id, choice, page_token)
+                            })
                             .collect(),
                     });
                 }
@@ -172,14 +184,19 @@ fn settings_blocks(
     blocks
 }
 
-fn boolean_buttons(thread_key: &ThreadKey, session_id: &str, option: &SessionConfigOption) -> Vec<Value> {
+fn boolean_buttons(
+    thread_key: &ThreadKey,
+    session_id: &str,
+    option: &SessionConfigOption,
+    page_token: &str,
+) -> Vec<Value> {
     [("开启", true), ("关闭", false)]
         .into_iter()
         .map(|(label, value)| {
             CardElement::button(
                 label,
                 "default",
-                select_payload(thread_key, session_id, &option.id, json!(value)),
+                select_payload(thread_key, session_id, &option.id, json!(value), page_token),
             )
             .into_value()
         })
@@ -202,7 +219,8 @@ fn page_fits(session_id: &str, elements: &[Value]) -> bool {
     all.push(clipped_markdown(&intro));
     all.extend_from_slice(elements);
     let card = card_shell("⚙️ 会话设置", "blue", all);
-    super::session::fits_card(&card)
+    card.to_string().len() + button_count(elements) * 16 <= MAX_CARD_JSON_CHARS
+        && super::session::fits_card(&card)
 }
 
 fn button_count(elements: &[Value]) -> usize {
@@ -288,10 +306,11 @@ fn settings_pages(
     thread_key: &ThreadKey,
     session_id: &str,
     options: &[SessionConfigOption],
+    page_token: &str,
 ) -> Vec<Vec<Value>> {
     let mut pages = Vec::new();
     let mut current = Vec::new();
-    for block in settings_blocks(thread_key, session_id, options) {
+    for block in settings_blocks(thread_key, session_id, options, page_token) {
         append_block(&mut pages, &mut current, session_id, block);
     }
     if !current.is_empty() || pages.is_empty() {
@@ -306,10 +325,10 @@ pub(crate) fn build_settings_cards(
     thread_key: &ThreadKey,
     session_id: &str,
     options: &[SessionConfigOption],
-    page_messages: &[String],
+    page_token: &str,
 ) -> Vec<Value> {
     let options = settings_options(options).into_iter().cloned().collect::<Vec<_>>();
-    let pages = settings_pages(thread_key, session_id, &options);
+    let pages = settings_pages(thread_key, session_id, &options, page_token);
     let total = pages.len();
     pages
         .into_iter()
@@ -318,7 +337,7 @@ pub(crate) fn build_settings_cards(
             if options.is_empty() && index == 0 {
                 elements.push(clipped_markdown("_(没有可修改的会话设置)_"));
             }
-            annotate_buttons(&mut elements, index, page_messages);
+            annotate_buttons(&mut elements, index);
             let mut all = Vec::with_capacity(elements.len() + 1);
             all.push(clipped_markdown(&settings_intro(session_id, total, index)));
             all.extend(elements);
@@ -327,7 +346,7 @@ pub(crate) fn build_settings_cards(
         .collect()
 }
 
-fn annotate_buttons(elements: &mut [Value], page: usize, page_messages: &[String]) {
+fn annotate_buttons(elements: &mut [Value], page: usize) {
     for element in elements {
         if !is(element, ElementTag::Button) {
             continue;
@@ -336,24 +355,6 @@ fn annotate_buttons(elements: &mut [Value], page: usize, page_messages: &[String
             continue;
         };
         value["page"] = json!(page);
-        if !page_messages.is_empty() {
-            value["page_messages"] = json!(page_messages);
-        }
-    }
-}
-
-/// Add the tracked page message ids to already-built cards (the initial send
-/// learns the created message ids after the cards go out).
-pub(crate) fn attach_page_messages(cards: &mut [Value], page_messages: &[String]) {
-    for (page, card) in cards.iter_mut().enumerate() {
-        let Some(elements) = card
-            .get_mut("body")
-            .and_then(|body| body.get_mut("elements"))
-            .and_then(Value::as_array_mut)
-        else {
-            continue;
-        };
-        annotate_buttons(elements, page, page_messages);
     }
 }
 

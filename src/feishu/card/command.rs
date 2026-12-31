@@ -742,6 +742,7 @@ pub(crate) async fn send_agent_card(
 pub(crate) async fn settings_card_data(
     handles: &CommandHandles,
     thread_key: &ThreadKey,
+    page_token: &str,
 ) -> (Vec<Value>, Option<String>) {
     let Some(settings) = handles.flow.sessions.session_settings(thread_key).await else {
         return (
@@ -785,7 +786,7 @@ pub(crate) async fn settings_card_data(
         .await
     {
         Ok(Some(options)) if !super::settings::settings_options(&options).is_empty() => (
-            super::settings::build_settings_cards(thread_key, session_id, &options, &[]),
+            super::settings::build_settings_cards(thread_key, session_id, &options, page_token),
             None,
         ),
         Ok(_) => (
@@ -806,7 +807,8 @@ pub(crate) async fn send_settings_card(
     thread_key: &ThreadKey,
     message_id: &str,
 ) -> Result<()> {
-    let (mut cards, error) = settings_card_data(handles, thread_key).await;
+    let page_token = handles.settings_pages.allocate_token();
+    let (cards, error) = settings_card_data(handles, thread_key, &page_token).await;
     if cards.is_empty() {
         handles
             .flow
@@ -818,14 +820,7 @@ pub(crate) async fn send_settings_card(
         for card in &cards {
             message_ids.push(handles.flow.platform.reply_card(message_id, card).await?);
         }
-        if cards.len() > 1 && !message_ids.is_empty() {
-            super::settings::attach_page_messages(&mut cards, &message_ids);
-            for (message_id, card) in message_ids.iter().zip(cards.iter()) {
-                if let Err(error) = handles.flow.platform.update_message(message_id, card).await {
-                    tracing::warn!("settings page tracking update failed: {error}");
-                }
-            }
-        }
+        handles.settings_pages.set_pages(&page_token, message_ids);
     }
     Ok(())
 }
