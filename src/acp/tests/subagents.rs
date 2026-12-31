@@ -2185,3 +2185,161 @@ async fn child_cancel_admission_holds_store_lock_until_frame_is_sent() {
     let transcript = client.transcript(&parent).await.unwrap();
     assert_eq!(transcript.runs[0].status, RunStatus::Completed);
 }
+
+#[tokio::test]
+async fn child_cancel_admission_rechecks_permission_response_before_cancel() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    let child_dir = fake.dir().join("child");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&child_dir).unwrap();
+    let project_s = project.to_string_lossy().into_owned();
+    let child_s = child_dir.to_string_lossy().into_owned();
+    let release_request = fake.dir().join("release-client-request");
+    let release_agent = fake.dir().join("release-agent-stall");
+    let args = vec![
+        "--session-capability".to_string(),
+        "list".to_string(),
+        "--prompt-update".to_string(),
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child_1",
+            "title": "Permission ordering child",
+            "cwd": child_s,
+            "additionalDirectories": [],
+            "capabilities": { "cancel": {} },
+            "state": { "state": "running" }
+        })
+        .to_string(),
+        "--client-request-trigger".to_string(),
+        "never".to_string(),
+        "--client-request-session".to_string(),
+        "child_1".to_string(),
+        "--client-request-force-on".to_string(),
+        "session/list".to_string(),
+        "--client-request-until".to_string(),
+        release_request.to_string_lossy().into_owned(),
+        "--client-request".to_string(),
+        client_request(
+            "session/request_permission",
+            child_session_params(json!({
+                "toolCall": {
+                    "toolCallId": "call_child_admission",
+                    "title": "Run child command",
+                    "kind": "execute",
+                    "status": "pending",
+                    "rawInput": { "command": "cargo test" }
+                },
+                "options": [
+                    { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "reject-once", "name": "Reject", "kind": "reject_once" }
+                ]
+            })),
+        ),
+        "--stall-after-method".to_string(),
+        "session/list".to_string(),
+        "--stall-after-method-until".to_string(),
+        release_agent.to_string_lossy().into_owned(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let parent = create_session(&client, &project_s).await;
+    run_prompt(&client, &parent).await;
+    let process = super::process_of(&client).await;
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *process.admission_gate.lock().expect("admission gate") = Some((reached_tx, release_rx));
+    let task_client = Arc::clone(&client);
+    let task = tokio::spawn(async move { task_client.interrupt("child_1").await });
+    tokio::time::timeout(Duration::from_secs(5), reached_rx)
+        .await
+        .expect("admission gate reached")
+        .expect("admission gate sender");
+
+    let list_client = Arc::clone(&client);
+    let list_task = tokio::spawn(async move {
+        list_client
+            .list_sessions(SessionListQuery {
+                parent: ParentFilter::Any,
+                directory: None,
+                limit: None,
+            })
+            .await
+    });
+    wait_until("agent received session/list", || async {
+        fake.requests()
+            .iter()
+            .any(|(method, _)| method == "session/list")
+            .then_some(())
+    })
+    .await;
+
+    // While the cancel holds a reserved outgoing permit and the agent waits
+    // before sending its child permission request, fill the transport queue.
+    let pad = "x".repeat(16 * 1024);
+    let mut fill_count = 0usize;
+    while process
+        .notify_after_permissions(
+            "notifications/fill",
+            json!({ "pad": pad }),
+            &parent,
+            Duration::from_millis(20),
+        )
+        .await
+        .is_ok()
+    {
+        fill_count += 1;
+        assert!(fill_count < 500, "the stalled outgoing queue never filled");
+    }
+    assert!(fill_count > 0, "the outgoing queue accepted fill frames");
+
+    std::fs::write(&release_request, b"go").unwrap();
+    wait_until("child permission response blocked on the queue", || async {
+        (process.inbound_permission_count("child_1") > 0).then_some(())
+    })
+    .await;
+
+    // Releasing admission must recheck the permission count, drop the reserved
+    // permit so the cancelled permission response can queue first, and then
+    // wait to reserve a new outgoing slot.
+    release_tx.send(()).expect("release admission gate");
+    wait_until("permission response queued before cancel retry", || async {
+        (process.inbound_permission_count("child_1") == 0 && process.permission_ordered_waiters() >= 1)
+            .then_some(())
+    })
+    .await;
+
+    std::fs::write(&release_agent, b"go").unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("interrupt completes")
+        .expect("interrupt task");
+    outcome.expect("interrupt succeeds after permission response is ordered first");
+    tokio::time::timeout(Duration::from_secs(5), list_task)
+        .await
+        .expect("list task completes")
+        .expect("list task")
+        .expect("list sessions");
+    wait_until("cancel reaches the agent", || async {
+        fake.requests()
+            .iter()
+            .any(|(method, _)| method == "session/cancel")
+            .then_some(())
+    })
+    .await;
+
+    let events = fake.events();
+    let response_pos = events
+        .iter()
+        .position(|(event, payload)| {
+            event == "client_response" && payload.contains("\"outcome\":\"cancelled\"")
+        })
+        .expect("cancelled permission response reached the agent");
+    let cancel_pos = events
+        .iter()
+        .position(|(event, payload)| event == "request" && payload.contains("\"method\":\"session/cancel\""))
+        .expect("child cancel reached the agent");
+    assert!(
+        response_pos < cancel_pos,
+        "the cancelled permission response must be queued before session/cancel: {events:?}"
+    );
+}

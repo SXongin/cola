@@ -695,70 +695,17 @@ impl AcpProcess {
         method: &str,
         timeout: Duration,
     ) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if self.shared.closed.load(Ordering::SeqCst) {
-                return Err(AcpError::NotRunning {
-                    command: self.shared.command.clone(),
-                    detail: self.shared.current_close_detail(),
-                });
-            }
-            let permit =
-                match tokio::time::timeout_at(deadline, self.shared.outgoing.clone().reserve_owned()).await {
-                    Ok(Ok(permit)) => permit,
-                    Ok(Err(_)) => {
-                        return Err(AcpError::NotRunning {
-                            command: self.shared.command.clone(),
-                            detail: "the outgoing queue closed".to_string(),
-                        });
-                    }
-                    Err(_) => {
-                        return Err(AcpError::Timeout {
-                            command: self.shared.command.clone(),
-                            method: method.to_string(),
-                            millis: timeout.as_millis(),
-                        });
-                    }
-                };
-            {
-                let active = self
-                    .shared
-                    .inbound_permissions
-                    .lock()
-                    .expect("acp inbound permissions");
-                if active.get(permissions_session).copied().unwrap_or(0) == 0 {
-                    if self.shared.closed.load(Ordering::SeqCst) {
-                        return Err(AcpError::NotRunning {
-                            command: self.shared.command.clone(),
-                            detail: self.shared.current_close_detail(),
-                        });
-                    }
-                    permit.send(OutgoingFrame::plain(frame.clone()));
-                    return Ok(());
-                }
-            }
-            let notified = self.shared.inbound_permissions_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let count = {
-                let active = self
-                    .shared
-                    .inbound_permissions
-                    .lock()
-                    .expect("acp inbound permissions");
-                active.get(permissions_session).copied().unwrap_or(0)
-            };
-            if count == 0 {
-                continue;
-            }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return Err(AcpError::Timeout {
-                    command: self.shared.command.clone(),
-                    method: method.to_string(),
-                    millis: timeout.as_millis(),
-                });
-            }
-        }
+        self.enqueue_after_permission_responses_with(
+            OutgoingFrame::plain(frame),
+            permissions_session,
+            method,
+            timeout,
+            false,
+            |reserved| {
+                let _ = reserved.send();
+            },
+        )
+        .await
     }
 
     async fn pause_admission_gate(&self) {
@@ -770,18 +717,13 @@ impl AcpProcess {
         let _ = release.await;
     }
 
-    async fn enqueue_after_permission_responses_admit<F>(
+    async fn wait_for_permission_zero(
         &self,
-        frame: Value,
         permissions_session: &str,
         method: &str,
         timeout: Duration,
-        admit: F,
-    ) -> Result<bool>
-    where
-        F: FnOnce(ReservedFrame) -> bool + Send,
-    {
-        let deadline = tokio::time::Instant::now() + timeout;
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
         loop {
             if self.shared.closed.load(Ordering::SeqCst) {
                 return Err(AcpError::NotRunning {
@@ -789,6 +731,51 @@ impl AcpProcess {
                     detail: self.shared.current_close_detail(),
                 });
             }
+            let notified = self.shared.inbound_permissions_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let zero = self
+                .shared
+                .inbound_permissions
+                .lock()
+                .expect("acp inbound permissions")
+                .get(permissions_session)
+                .copied()
+                .unwrap_or(0)
+                == 0;
+            if zero {
+                return Ok(());
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Err(AcpError::Timeout {
+                    command: self.shared.command.clone(),
+                    method: method.to_string(),
+                    millis: timeout.as_millis(),
+                });
+            }
+        }
+    }
+
+    /// Wait for permission responses to clear, reserve an outgoing slot, and
+    /// run `admit` synchronously while holding the permission-order mutex
+    /// through the final count check, closed check and frame admission.
+    /// `pause_at_admission_gate` is a deterministic test seam.
+    async fn enqueue_after_permission_responses_with<R, F>(
+        &self,
+        frame: OutgoingFrame,
+        permissions_session: &str,
+        method: &str,
+        timeout: Duration,
+        pause_at_admission_gate: bool,
+        admit: F,
+    ) -> Result<R>
+    where
+        F: FnOnce(ReservedFrame) -> R + Send,
+    {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            self.wait_for_permission_zero(permissions_session, method, timeout, deadline)
+                .await?;
             self.shared
                 .permission_ordered_waiters
                 .fetch_add(1, Ordering::SeqCst);
@@ -813,57 +800,42 @@ impl AcpProcess {
                     });
                 }
             };
-            let active_zero = self
+            if self.shared.closed.load(Ordering::SeqCst) {
+                return Err(AcpError::NotRunning {
+                    command: self.shared.command.clone(),
+                    detail: self.shared.current_close_detail(),
+                });
+            }
+            if pause_at_admission_gate {
+                self.pause_admission_gate().await;
+            }
+            // Lock order: the permission-order lock precedes the caller's
+            // session-store lock inside `admit`; no path takes the store lock
+            // then this transport mutex. No await occurs while it is held.
+            let active = self
                 .shared
                 .inbound_permissions
                 .lock()
-                .expect("acp inbound permissions")
-                .get(permissions_session)
-                .copied()
-                .unwrap_or(0)
-                == 0;
-            if active_zero {
-                if self.shared.closed.load(Ordering::SeqCst) {
-                    return Err(AcpError::NotRunning {
-                        command: self.shared.command.clone(),
-                        detail: self.shared.current_close_detail(),
-                    });
-                }
-                self.pause_admission_gate().await;
-                if self.shared.closed.load(Ordering::SeqCst) {
-                    return Err(AcpError::NotRunning {
-                        command: self.shared.command.clone(),
-                        detail: self.shared.current_close_detail(),
-                    });
-                }
-                let reserved = ReservedFrame {
-                    permit,
-                    frame: OutgoingFrame::plain(frame),
-                    shared: Arc::clone(&self.shared),
-                };
-                return Ok(admit(reserved));
-            }
-            let notified = self.shared.inbound_permissions_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let count = {
-                let active = self
-                    .shared
-                    .inbound_permissions
-                    .lock()
-                    .expect("acp inbound permissions");
-                active.get(permissions_session).copied().unwrap_or(0)
-            };
-            if count == 0 {
+                .expect("acp inbound permissions");
+            if active.get(permissions_session).copied().unwrap_or(0) != 0 {
+                drop(active);
+                drop(permit);
                 continue;
             }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return Err(AcpError::Timeout {
+            if self.shared.closed.load(Ordering::SeqCst) {
+                return Err(AcpError::NotRunning {
                     command: self.shared.command.clone(),
-                    method: method.to_string(),
-                    millis: timeout.as_millis(),
+                    detail: self.shared.current_close_detail(),
                 });
             }
+            let reserved = ReservedFrame {
+                permit,
+                frame,
+                shared: Arc::clone(&self.shared),
+            };
+            let admitted = admit(reserved);
+            drop(active);
+            return Ok(admitted);
         }
     }
 
@@ -937,6 +909,17 @@ impl AcpProcess {
         self.shared.permission_ordered_waiters.load(Ordering::SeqCst)
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn inbound_permission_count(&self, session_id: &str) -> usize {
+        self.shared
+            .inbound_permissions
+            .lock()
+            .expect("acp inbound permissions")
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub(crate) fn close_watcher(&self) -> ProcessCloseWatcher {
         ProcessCloseWatcher {
             shared: Arc::downgrade(&self.shared),
@@ -993,8 +976,15 @@ impl AcpProcess {
             "method": method,
             "params": params,
         });
-        self.enqueue_after_permission_responses_admit(frame, permissions_session, method, timeout, admit)
-            .await
+        self.enqueue_after_permission_responses_with(
+            OutgoingFrame::plain(frame),
+            permissions_session,
+            method,
+            timeout,
+            true,
+            admit,
+        )
+        .await
     }
 
     /// Whether the spawned process is still alive and its stream open.
