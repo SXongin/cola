@@ -702,9 +702,14 @@ logout or interactive auth-status screen is added:
   the Session and the original bridge flow maps it; `session/prompt` resends
   the prompt and the active Turn continues. `authenticate` failure keeps the
   card with its reason and a retry; retry re-runs the selected agent method.
-  Loopback/timeout fallback and terminal-only surfaces never resolve on retry:
-  the card stays live with guidance and retry, and only a genuine successful
-  `authenticate` reports success. Cancelling or aborting the waiting operation
+  Loopback/timeout fallback keeps the card live with guidance and retry, and an
+  agent-method card with nothing selected yet stays requiring a selection; only
+  a genuine successful `authenticate` reports success. A terminal-only surface
+  never passes a terminal method to `authenticate`: its retry wakes/resumes the
+  pending operation to re-check whether host login succeeded, replaces the old
+  card with a neutral confirming state, and lets the operation's own result (or
+  a fresh auth request/card when still unauthenticated) decide success without a
+  false completion claim. Cancelling or aborting the waiting operation
   (including process death) removes its pending auth request, so a stale card
   click cannot authenticate or report success.
 - The auth card is standalone and routes to the originating Chat: a prompt auth

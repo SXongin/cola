@@ -256,6 +256,10 @@ pub struct MockBackend {
     pub fail_list_auth_requests: Arc<std::sync::atomic::AtomicUsize>,
     /// Delay every auth reply by this many milliseconds (slow-callback tests).
     pub auth_reply_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// When true, retrying a terminal-only auth request simulates host login
+    /// having succeeded: the request clears and its pending operation resumes.
+    /// When false the pending operation re-registers a fresh auth request.
+    pub terminal_auth_authenticated: bool,
     /// Directory → pending questions, served instead of [`Self::questions`]
     /// for that directory. The real V2 list is location-scoped; this is what
     /// lets a pooled/shared-connection test prove two directories see their
@@ -883,6 +887,7 @@ impl MockBackend {
             hang_list_auth_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             fail_list_auth_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             auth_reply_delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            terminal_auth_authenticated: false,
             questions_by_directory: std::collections::HashMap::new(),
             mcp_statuses: None,
             fail_mcp_statuses: Arc::new(std::sync::atomic::AtomicBool::new(false)),

@@ -38,3 +38,18 @@ pub struct AuthRequest {
     pub fallback: Option<AuthFallback>,
     pub retryable: bool,
 }
+
+/// The outcome of retrying an auth card (ADR-0147).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AuthRetryOutcome {
+    /// A real `authenticate` succeeded; the pending operation continues.
+    Resolved,
+    /// A terminal-only surface woke its pending operation to re-check whether
+    /// the host login succeeded. This is not an authentication-success claim:
+    /// the operation's own result decides, and a still-unauthenticated result
+    /// raises a fresh auth request/card.
+    Resumed,
+    /// Retry kept the auth card live with an updated snapshot (failure,
+    /// fallback, or an agent method still awaiting selection).
+    Updated(Box<AuthRequest>),
+}

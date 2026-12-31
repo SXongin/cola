@@ -1103,7 +1103,8 @@ impl crate::backend::Backend for MockBackend {
         _session_id: &str,
         request_id: &str,
         _directory: Option<&str>,
-    ) -> crate::error::Result<Option<crate::backend::types::AuthRequest>> {
+    ) -> crate::error::Result<crate::backend::types::AuthRetryOutcome> {
+        use crate::backend::types::{AuthMethodKind, AuthRetryOutcome};
         self.auth_replies
             .lock()
             .await
@@ -1133,26 +1134,35 @@ impl crate::backend::Backend for MockBackend {
         let has_agent_method = requests[index]
             .methods
             .iter()
-            .any(|method| method.kind == crate::backend::types::AuthMethodKind::Agent);
-        if requests[index].failure.is_none() && requests[index].fallback.is_none() && !has_agent_method {
-            return Ok(Some(requests[index].clone()));
+            .any(|method| method.kind == AuthMethodKind::Agent);
+        if !has_agent_method {
+            let old = requests.remove(index);
+            if !self.terminal_auth_authenticated {
+                let mut fresh = old;
+                fresh.id = format!("{request_id}-next");
+                fresh.failure = None;
+                fresh.fallback = None;
+                fresh.retryable = false;
+                requests.push(fresh);
+            }
+            return Ok(AuthRetryOutcome::Resumed);
         }
         if let Some(reason) = self.auth_select_failure.lock().await.clone() {
             let request = &mut requests[index];
             request.failure = Some(reason);
             request.fallback = None;
             request.retryable = true;
-            return Ok(Some(request.clone()));
+            return Ok(AuthRetryOutcome::Updated(Box::new(request.clone())));
         }
         if let Some(fallback) = *self.auth_select_fallback.lock().await {
             let request = &mut requests[index];
             request.fallback = Some(fallback);
             request.failure = None;
             request.retryable = true;
-            return Ok(Some(request.clone()));
+            return Ok(AuthRetryOutcome::Updated(Box::new(request.clone())));
         }
         requests.remove(index);
-        Ok(None)
+        Ok(AuthRetryOutcome::Resolved)
     }
 
     async fn reply_question(

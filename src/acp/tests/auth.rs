@@ -6,7 +6,9 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::acp::client::{AcpClient, AcpTimeouts};
-use crate::backend::types::{AuthFallback, AuthMethodKind, CreateSessionInput, Location, SessionStatus};
+use crate::backend::types::{
+    AuthFallback, AuthMethodKind, AuthRetryOutcome, CreateSessionInput, Location, SessionStatus,
+};
 use crate::backend::{Backend, ServerLifecycle};
 use crate::bridge::handler::App;
 use crate::bridge::test_support::{
@@ -275,11 +277,13 @@ async fn authenticate_failure_renders_reason_and_retry_succeeds() {
         "failure does not retry the operation"
     );
 
-    client
-        .retry_auth("", &pending[0].id, Some(&project_text))
-        .await
-        .expect("retry")
-        .expect_none("retry success resolves");
+    assert_eq!(
+        client
+            .retry_auth("", &pending[0].id, Some(&project_text))
+            .await
+            .expect("retry"),
+        AuthRetryOutcome::Resolved
+    );
     create
         .await
         .expect("create task")
@@ -354,11 +358,13 @@ async fn loopback_auth_url_shows_fallback_and_never_reports_success() {
         "pending session/new is not reported successful"
     );
 
-    client
-        .retry_auth("", &pending[0].id, Some(&project_text))
-        .await
-        .expect("retry after external login")
-        .expect_none("retry resolves and retries the operation");
+    assert_eq!(
+        client
+            .retry_auth("", &pending[0].id, Some(&project_text))
+            .await
+            .expect("retry after external login"),
+        AuthRetryOutcome::Resolved
+    );
     create
         .await
         .expect("create task")
@@ -551,11 +557,13 @@ async fn loopback_arrival_is_recorded_before_authenticate_success_can_resolve() 
             .len(),
         1
     );
-    client
-        .retry_auth("", &pending[0].id, Some(&project_text))
-        .await
-        .expect("retry")
-        .expect_none("retry after host login resolves");
+    assert_eq!(
+        client
+            .retry_auth("", &pending[0].id, Some(&project_text))
+            .await
+            .expect("retry"),
+        AuthRetryOutcome::Resolved
+    );
     let session = create
         .await
         .expect("create task")
@@ -1651,6 +1659,241 @@ async fn await_authentication_with_observed_epoch_does_not_wait_after_advance() 
     .expect("a stale observed epoch resolves immediately instead of waiting forever")
     .expect("resolved");
     assert!(auth.list(None).is_empty());
+}
+
+#[tokio::test]
+async fn terminal_only_retry_resumes_pending_session_new_after_host_login() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let args = vec![
+        "--auth-method".to_string(),
+        terminal_auth_method("setup", "主机登录"),
+        "--auth-required-method".to_string(),
+        "session/new".to_string(),
+        "--auth-required-times".to_string(),
+        "1".to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let task_client = Arc::clone(&client);
+    let directory = project_text.clone();
+    let create = tokio::spawn(async move { task_client.create_session(&session_input(&directory)).await });
+    let pending = wait_auth(&client, &project_text, 1).await;
+    assert!(
+        pending[0]
+            .methods
+            .iter()
+            .all(|method| method.kind == AuthMethodKind::Terminal),
+        "{:?}",
+        pending[0].methods
+    );
+    let outcome = client
+        .retry_auth("", &pending[0].id, Some(&project_text))
+        .await
+        .expect("terminal retry");
+    assert_eq!(outcome, AuthRetryOutcome::Resumed);
+    assert_eq!(
+        request_count(&fake, "authenticate"),
+        0,
+        "terminal methods are never passed to authenticate"
+    );
+    let session = tokio::time::timeout(Duration::from_secs(5), create)
+        .await
+        .expect("pending session/new resumes")
+        .expect("create task")
+        .expect("session created after host login");
+    assert!(!session.id.is_empty());
+    assert_eq!(request_count(&fake, "session/new"), 2);
+    assert!(
+        client
+            .list_auth_requests(Some(&project_text))
+            .await
+            .expect("list")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn terminal_only_retry_resumes_pending_prompt_after_host_login() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let args = vec![
+        "--auth-method".to_string(),
+        terminal_auth_method("setup", "主机登录"),
+        "--auth-required-method".to_string(),
+        "session/prompt".to_string(),
+        "--auth-required-times".to_string(),
+        "1".to_string(),
+        "--prompt-update".to_string(),
+        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "认证后回答"}})
+            .to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = client
+        .create_session(&session_input(&project_text))
+        .await
+        .expect("create session")
+        .id;
+    client
+        .prompt(
+            &session,
+            "问题",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_terminal_prompt"),
+        )
+        .await
+        .expect("prompt accepted");
+    let pending = wait_auth(&client, &project_text, 1).await;
+    assert_eq!(pending[0].session_id, session);
+    let outcome = client
+        .retry_auth(&session, &pending[0].id, Some(&project_text))
+        .await
+        .expect("terminal retry");
+    assert_eq!(outcome, AuthRetryOutcome::Resumed);
+    assert_eq!(request_count(&fake, "authenticate"), 0);
+    wait_until("prompt resumes and completes after host login", || async {
+        let status = client.session_status(&session, None).await.ok()??;
+        if status != SessionStatus::Idle {
+            return None;
+        }
+        let transcript = client.transcript(&session).await.ok()?;
+        transcript
+            .messages
+            .iter()
+            .any(|message| message.text().contains("认证后回答"))
+            .then_some(())
+    })
+    .await;
+    assert_eq!(request_count(&fake, "session/prompt"), 2);
+    assert!(
+        client
+            .list_auth_requests(Some(&project_text))
+            .await
+            .expect("list")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn terminal_only_retry_while_unauthenticated_registers_a_fresh_auth_request() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let args = vec![
+        "--auth-method".to_string(),
+        terminal_auth_method("setup", "主机登录"),
+        "--auth-required-method".to_string(),
+        "session/new".to_string(),
+        "--auth-required-times".to_string(),
+        "2".to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let task_client = Arc::clone(&client);
+    let directory = project_text.clone();
+    let create = tokio::spawn(async move { task_client.create_session(&session_input(&directory)).await });
+    let pending = wait_auth(&client, &project_text, 1).await;
+    assert_eq!(
+        client
+            .retry_auth("", &pending[0].id, Some(&project_text))
+            .await
+            .expect("terminal retry"),
+        AuthRetryOutcome::Resumed
+    );
+    let fresh = wait_until("pending operation registers a fresh auth request", || async {
+        let requests = client.list_auth_requests(Some(&project_text)).await.ok()?;
+        (requests.len() == 1 && requests[0].id != pending[0].id).then_some(requests)
+    })
+    .await;
+    assert!(
+        fresh[0]
+            .methods
+            .iter()
+            .all(|method| method.kind == AuthMethodKind::Terminal)
+    );
+    assert!(!create.is_finished(), "still unauthenticated operation waits");
+    assert_eq!(request_count(&fake, "authenticate"), 0);
+    assert_eq!(
+        client
+            .retry_auth("", &fresh[0].id, Some(&project_text))
+            .await
+            .expect("second terminal retry"),
+        AuthRetryOutcome::Resumed
+    );
+    let session = tokio::time::timeout(Duration::from_secs(5), create)
+        .await
+        .expect("second retry resumes the pending operation")
+        .expect("create task")
+        .expect("session created after host login");
+    assert!(!session.id.is_empty());
+    assert_eq!(request_count(&fake, "session/new"), 3);
+    assert_eq!(request_count(&fake, "authenticate"), 0);
+    assert!(
+        client
+            .list_auth_requests(Some(&project_text))
+            .await
+            .expect("list")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn agent_method_retry_without_a_selection_keeps_the_auth_surface() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let args = vec![
+        "--auth-method".to_string(),
+        auth_method("login", "浏览器登录"),
+        "--auth-required-method".to_string(),
+        "session/new".to_string(),
+        "--auth-required-times".to_string(),
+        "1".to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let task_client = Arc::clone(&client);
+    let directory = project_text.clone();
+    let create = tokio::spawn(async move { task_client.create_session(&session_input(&directory)).await });
+    let pending = wait_auth(&client, &project_text, 1).await;
+    let outcome = client
+        .retry_auth("", &pending[0].id, Some(&project_text))
+        .await
+        .expect("retry without selection");
+    let AuthRetryOutcome::Updated(updated) = outcome else {
+        panic!("agent-method retry without selection must stay on the auth surface: {outcome:?}");
+    };
+    assert!(updated.failure.is_none());
+    assert!(updated.fallback.is_none());
+    assert!(
+        updated
+            .methods
+            .iter()
+            .any(|method| method.kind == AuthMethodKind::Agent)
+    );
+    assert!(!create.is_finished());
+    assert_eq!(
+        client
+            .list_auth_requests(Some(&project_text))
+            .await
+            .expect("list")
+            .len(),
+        1
+    );
+    assert_eq!(request_count(&fake, "authenticate"), 0);
+    client
+        .select_auth_method("", &pending[0].id, "login", Some(&project_text))
+        .await
+        .expect("select")
+        .expect_none("agent method resolves");
+    create.await.expect("create task").expect("session created");
 }
 
 #[test]

@@ -343,7 +343,7 @@ async fn directory_scoped_url_consent_card_also_prefers_the_pending_chat() {
 }
 
 #[tokio::test]
-async fn terminal_only_auth_card_retry_keeps_instructions_and_never_claims_success() {
+async fn terminal_only_retry_while_unauthenticated_reposts_instructions_without_success() {
     let mut request = auth_request("ses_1");
     request.methods = vec![AuthMethod {
         id: "setup".into(),
@@ -374,16 +374,109 @@ async fn terminal_only_auth_card_retry_keeps_instructions_and_never_claims_succe
         .await
         .expect("retry click");
     let toast = result.toast.clone().unwrap_or_default();
+    assert!(toast.contains("确认登录状态"), "{toast}");
+    let neutral = result.card.expect("neutral retry card");
+    let neutral_text = card_text(&neutral);
+    assert!(neutral_text.contains("正在确认登录状态"), "{neutral_text}");
+    assert!(!neutral_text.contains("认证已完成"), "{neutral_text}");
     assert!(
-        toast.contains("主机"),
-        "terminal-only retry toast is accurate: {toast}"
+        app.auth.sent_cards.lock().await.get("acp-auth-1").is_none(),
+        "the old request surface is cleared while the pending operation re-checks auth"
     );
-    assert!(!toast.contains("选择登录方式"), "{toast}");
-    let card = result.card.expect("auth card");
-    let text = card_text(&card);
-    assert!(text.contains("在主机运行 agent login"), "{text}");
+    assert_eq!(
+        probe.replies.lock().await.as_slice(),
+        &[("retry".to_string(), "acp-auth-1".to_string(), None)],
+        "terminal-only retry never invokes authenticate/select"
+    );
+    let requests = app
+        .flow_handles()
+        .backend
+        .list_auth_requests(Some("/work"))
+        .await
+        .expect("list auth requests");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].id, "acp-auth-1-next");
+    assert!(
+        requests[0]
+            .methods
+            .iter()
+            .all(|m| m.kind == AuthMethodKind::Terminal)
+    );
+
+    sweep_auth(&app, &mut seen).await;
+    let reposted = platform
+        .sent_cards()
+        .await
+        .into_iter()
+        .last()
+        .expect("fresh terminal auth card");
+    let reposted_text = card_text(&reposted);
+    assert!(
+        reposted_text.contains("在主机运行 agent login"),
+        "{reposted_text}"
+    );
+    assert!(reposted_text.contains("🔄 重试"), "{reposted_text}");
+    assert!(!reposted_text.contains("认证已完成"), "{reposted_text}");
+    assert!(app.auth.sent_cards.lock().await.contains_key("acp-auth-1-next"));
+}
+
+#[tokio::test]
+async fn terminal_only_retry_after_host_login_clears_surface_without_success_claim() {
+    let mut request = auth_request("ses_1");
+    request.methods = vec![AuthMethod {
+        id: "setup".into(),
+        name: "主机登录".into(),
+        description: Some("在主机运行 agent login".into()),
+        kind: AuthMethodKind::Terminal,
+    }];
+    let (app, platform, probe, _dir) = app_with_auth(request, |backend| {
+        backend.terminal_auth_authenticated = true;
+    })
+    .await;
+    let mut seen = std::collections::HashSet::new();
+    sweep_auth(&app, &mut seen).await;
+    let card = platform.sent_cards().await.into_iter().last().expect("auth card");
+    let message_id = app
+        .auth
+        .sent_cards
+        .lock()
+        .await
+        .get("acp-auth-1")
+        .expect("standalone auth record")
+        .message_id
+        .clone();
+    let result = app
+        .host_action_on_message(card_buttons(&card)[0]["value"].clone(), &message_id)
+        .await
+        .expect("retry click");
+    let neutral = result.card.expect("neutral retry card");
+    let text = card_text(&neutral);
+    assert!(text.contains("正在确认登录状态"), "{text}");
     assert!(!text.contains("认证已完成"), "{text}");
-    assert_eq!(probe.replies.lock().await[0].0, "retry");
+    assert!(
+        app.flow_handles()
+            .backend
+            .list_auth_requests(Some("/work"))
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    assert!(
+        app.auth.sent_cards.lock().await.is_empty(),
+        "the old request surface is cleared after resuming the pending operation"
+    );
+    let sent_before = platform.sent_cards().await.len();
+    sweep_auth(&app, &mut seen).await;
+    assert_eq!(
+        platform.sent_cards().await.len(),
+        sent_before,
+        "a successful host login resumes without posting a fresh auth card"
+    );
+    assert_eq!(
+        probe.replies.lock().await.as_slice(),
+        &[("retry".to_string(), "acp-auth-1".to_string(), None)],
+        "terminal-only retry never invokes authenticate/select"
+    );
 }
 
 #[tokio::test]
