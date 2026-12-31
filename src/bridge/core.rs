@@ -186,6 +186,8 @@ pub struct SharedCore {
     /// Tracked message ids for `/settings` page sets, keyed by the token in
     /// each card's callback payload.
     pub settings_pages: Arc<crate::bridge::settings_pages::SettingsPageStore>,
+    /// Oversized `/model` and `/agent` picker callbacks resolved server-side.
+    pub picker_choices: Arc<crate::bridge::picker_choices::PickerChoiceStore>,
     /// Session ids with an inbound user message being routed to them (#424):
     /// set at admission, cleared when the message is taken or merged. See
     /// [`crate::bridge::handles::WaitsHandle`].
@@ -426,6 +428,16 @@ fn notice_delays() -> (
     (long_task_notice_ms, completion_notice_delay_ms)
 }
 
+fn load_chain_records(
+    layout: &crate::state::StateLayout,
+    client_id: &str,
+) -> anyhow::Result<Arc<crate::bridge::chain::ChainRecords>> {
+    Ok(Arc::new(crate::bridge::chain::ChainRecords::load_for(
+        layout.chain_records(),
+        client_id,
+    )?))
+}
+
 impl SharedCore {
     pub fn new(
         cfg: &crate::config::Config,
@@ -455,17 +467,13 @@ impl SharedCore {
         let (long_task_notice_ms, completion_notice_delay_ms) = notice_delays();
         // The durable Chain Record, created once beside the Background Task
         // State handle that seeds from it (ADR-0069/0079).
-        let chains = Arc::new(crate::bridge::chain::ChainRecords::load_for(
-            layout.chain_records(),
-            client_id,
-        )?);
+        let chains = load_chain_records(&layout, client_id)?;
         // The Background Task State handle is the process's ONE instance:
         // `src/main.rs` creates it and threads it into the adapter at
         // construction (#682), and the Bridge takes that same handle here rather
         // than building a second — so a retirement the Bridge records is what
         // every later adapter read applies. Its durable tier is attached now,
-        // where the Chain Record is built: the handle existed before the record
-        // did. Attach is idempotent and replaceable.
+        // where the Chain Record is built, and attach is idempotent.
         let tasks = client.tasks().clone();
         tasks.attach_chains(Arc::clone(&chains));
         // The notice rules the external flow's settle path reads.
@@ -493,6 +501,7 @@ impl SharedCore {
             render_leases: Arc::new(Mutex::new(HashMap::new())),
             session_gates: crate::bridge::session_gates::SessionGates::default(),
             settings_pages: Arc::new(crate::bridge::settings_pages::SettingsPageStore::new()),
+            picker_choices: Arc::new(crate::bridge::picker_choices::PickerChoiceStore::new()),
             inbound: Arc::new(Mutex::new(HashMap::new())),
             stopped_sessions: Arc::new(Mutex::new(HashSet::new())),
             platform_context: crate::bridge::platform_context::open_delivered(
@@ -640,6 +649,7 @@ impl SharedCore {
             terminal_runs: Arc::clone(&self.terminal_runs),
             terminal_records: Arc::clone(&self.terminal_records),
             settings_pages: Arc::clone(&self.settings_pages),
+            picker_choices: Arc::clone(&self.picker_choices),
             terminal_log_root: Arc::clone(&self.terminal_log_root),
             terminal_log_cap_bytes: Arc::clone(&self.terminal_log_cap_bytes),
             terminal_size_probe_ms: Arc::clone(&self.terminal_size_probe_ms),

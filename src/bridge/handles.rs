@@ -3345,6 +3345,8 @@ pub(crate) struct CommandHandles {
     pub(crate) terminal_records: Arc<crate::bridge::terminal_record::TerminalRunRecords>,
     /// Tracked message ids for `/settings` page sets.
     pub(crate) settings_pages: Arc<crate::bridge::settings_pages::SettingsPageStore>,
+    /// Oversized `/model` and `/agent` picker callbacks resolved server-side.
+    pub(crate) picker_choices: Arc<crate::bridge::picker_choices::PickerChoiceStore>,
     /// The **Terminal Log** root override (ADR-0086 §7): unset in production,
     /// set once by a test so its runs never write under the real home.
     pub(crate) terminal_log_root: Arc<std::sync::OnceLock<std::path::PathBuf>>,

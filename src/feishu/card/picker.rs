@@ -6,13 +6,101 @@ use super::clip;
 use super::shell::card_shell;
 use super::with_callback_field;
 
-/// One picker option: the button's label and the callback value a click sends.
+const PICKER_LABEL_CHARS: usize = 80;
+const PICKER_MARKDOWN_CHARS: usize = 1_200;
+const PICKER_HEADER_CHARS: usize = 120;
+/// Callback values/levels up to this many bytes stay inline (preserving the
+/// existing wire shape); larger agent-supplied strings move to the server-side
+/// picker choice registry under a short token/key.
+const PICKER_INLINE_CALLBACK_BYTES: usize = 160;
+
+/// One server-resolved picker target: the exact `(level, value)` a click
+/// carries when it was too large (or its option id too large) to inline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PickerChoiceTarget {
+    pub(crate) level: Option<String>,
+    pub(crate) value: String,
+}
+
+/// The choice registry snapshot a picker build produced. Only oversized
+/// choices are stored; ordinary bounded values stay inline in the payload.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PickerChoices {
+    pub(crate) token: Option<String>,
+    pub(crate) entries: Vec<(String, PickerChoiceTarget)>,
+}
+
+impl PickerChoices {
+    fn register(&mut self, level: Option<&str>, value: &str) -> (String, String) {
+        let token = self
+            .token
+            .get_or_insert_with(|| {
+                let raw = uuid::Uuid::new_v4().simple().to_string();
+                raw[..16].to_string()
+            })
+            .clone();
+        let key = format!("p{}", self.entries.len());
+        self.entries.push((
+            key.clone(),
+            PickerChoiceTarget {
+                level: level.map(str::to_string),
+                value: value.to_string(),
+            },
+        ));
+        (token, key)
+    }
+}
+
+/// The cards built for one picker render plus the choices their buttons
+/// resolve through server-side.
+pub(crate) struct PickerCards {
+    pub(crate) cards: Vec<serde_json::Value>,
+    pub(crate) choices: PickerChoices,
+}
+
+fn bounded_label(raw: &str) -> String {
+    clip::clip(raw)
+        .cut(SurfaceBudget::chars(PICKER_LABEL_CHARS))
+        .to_string()
+}
+
+fn bounded_header(raw: &str) -> String {
+    clip::clip(raw)
+        .cut(SurfaceBudget::chars(PICKER_HEADER_CHARS))
+        .to_string()
+}
+
+fn bounded_markdown_content(raw: &str) -> String {
+    clip::clip(raw)
+        .cut(SurfaceBudget::chars(PICKER_MARKDOWN_CHARS))
+        .to_string()
+}
+
+fn json_string_len(raw: &str) -> usize {
+    serde_json::to_string(raw).map_or(raw.len() * 6, |encoded| encoded.len())
+}
+
+fn duplicate_agent_label(name: &str, value: &str) -> String {
+    let value_preview = clip::clip(value).cut(SurfaceBudget::chars(24)).to_string();
+    let name_budget = PICKER_LABEL_CHARS
+        .saturating_sub(value_preview.chars().count() + 3)
+        .max(1);
+    let name_preview = clip::clip(name)
+        .cut(SurfaceBudget::chars(name_budget))
+        .to_string();
+    format!("{name_preview} — {value_preview}")
+}
+
+/// One picker option: the button's label and the callback value a click sends
+/// (or the short server-registry token/key when the exact target is oversized).
 #[derive(Clone, Debug, Default)]
 struct PickerOption {
     label: String,
     value: String,
     /// Listed, but not selectable: a text row.
     disabled: bool,
+    picker_token: Option<String>,
+    picker_choice: Option<String>,
 }
 
 impl From<(String, String)> for PickerOption {
@@ -21,17 +109,55 @@ impl From<(String, String)> for PickerOption {
             label,
             value,
             disabled: false,
+            picker_token: None,
+            picker_choice: None,
         }
     }
 }
 
-/// The picker row for one client-declared model option.
-fn picker_option(option: &crate::backend::types::ModelOption) -> PickerOption {
-    PickerOption {
-        label: option.display_label().to_string(),
-        value: option.callback_value().to_string(),
-        disabled: option.disabled,
+fn callback_needs_registry(level: Option<&str>, value: &str) -> bool {
+    value.len() > PICKER_INLINE_CALLBACK_BYTES
+        || level.is_some_and(|level| level.len() > PICKER_INLINE_CALLBACK_BYTES)
+}
+
+/// The bounded picker row for one client-declared model option. Any oversized
+/// callback target is registered server-side instead of entering the payload.
+fn picker_option(
+    option: &crate::backend::types::ModelOption,
+    level: Option<&str>,
+    choices: &mut PickerChoices,
+) -> PickerOption {
+    let label = bounded_label(option.display_label());
+    if option.disabled {
+        return PickerOption {
+            label,
+            value: String::new(),
+            disabled: true,
+            picker_token: None,
+            picker_choice: None,
+        };
     }
+    let value = option.callback_value();
+    if callback_needs_registry(level, value) {
+        let (token, key) = choices.register(level, value);
+        PickerOption {
+            label,
+            value: String::new(),
+            disabled: false,
+            picker_token: Some(token),
+            picker_choice: Some(key),
+        }
+    } else {
+        PickerOption::from((label, value.to_string()))
+    }
+}
+
+fn picker_option_bytes(option: &PickerOption, level: Option<&str>) -> usize {
+    let callback = match (&option.picker_token, &option.picker_choice) {
+        (Some(token), Some(choice)) => json_string_len(token) + json_string_len(choice) + 80,
+        _ => json_string_len(&option.value) + level.map_or(0, |level| json_string_len(level) + 32) + 80,
+    };
+    320 + json_string_len(&option.label) + callback
 }
 
 /// A generic option-picker card: one button per option. Shared by the
@@ -171,7 +297,7 @@ fn picker_card(
     if let Some(free_text) = free_text {
         elements.push(markdown_element(free_text));
     }
-    card_shell(header, "blue", elements)
+    card_shell(&bounded_header(header), "blue", elements)
 }
 
 /// The leading "back to the root page" button of a drilled-in picker page.
@@ -208,10 +334,15 @@ fn option_button(
         "action": action,
         "chat_id": thread_key.chat_id,
         "thread_id": thread_key.thread_id,
-        "value": option.value,
     });
-    if let Some(l) = level {
-        payload["level"] = json!(l);
+    if let (Some(token), Some(choice)) = (&option.picker_token, &option.picker_choice) {
+        payload["picker_token"] = json!(token);
+        payload["picker_choice"] = json!(choice);
+    } else {
+        payload["value"] = json!(option.value);
+        if let Some(l) = level {
+            payload["level"] = json!(l);
+        }
     }
     json!({
         "tag": "button",
@@ -223,9 +354,10 @@ fn option_button(
 }
 
 fn markdown_element(content: &str) -> serde_json::Value {
+    let clipped = bounded_markdown_content(content);
     json!({
         "tag": "markdown",
-        "content": crate::feishu::card::sanitize::sanitize_markdown(content)
+        "content": crate::feishu::card::sanitize::sanitize_markdown(&clipped)
     })
 }
 
@@ -241,12 +373,28 @@ fn markdown_element(content: &str) -> serde_json::Value {
 /// agents (`packages/tui/src/context/local.tsx` filters `mode !== "subagent"`
 /// and `hidden`): a subagent-mode agent is a delegated worker, not something a
 /// session should run as.
-pub fn build_agent_card(
+/// Bound-preserving single-card wrapper retained for callers that only inspect
+/// the rendered card; production command/action paths register its choices.
+#[allow(dead_code)]
+pub(crate) fn build_agent_card(
     thread_key: &crate::config::ThreadKey,
     agents: &[crate::backend::types::AgentInfo],
     override_agent: Option<&str>,
     default_agent: Option<&str>,
 ) -> serde_json::Value {
+    build_agent_card_with_choices(thread_key, agents, override_agent, default_agent)
+        .cards
+        .into_iter()
+        .next()
+        .expect("agent picker always builds one card")
+}
+
+pub(crate) fn build_agent_card_with_choices(
+    thread_key: &crate::config::ThreadKey,
+    agents: &[crate::backend::types::AgentInfo],
+    override_agent: Option<&str>,
+    default_agent: Option<&str>,
+) -> PickerCards {
     let visible = agents
         .iter()
         .filter(|a| a.hidden != Some(true) && a.mode.as_deref() != Some("subagent"))
@@ -255,19 +403,27 @@ pub fn build_agent_card(
     for agent in &visible {
         *name_counts.entry(agent.name.as_str()).or_default() += 1;
     }
+    let mut choices = PickerChoices::default();
     let options = visible
         .iter()
         .map(|agent| {
-            let value = agent.callback_value().to_string();
+            let value = agent.callback_value();
             let label = if name_counts.get(agent.name.as_str()).copied().unwrap_or(0) > 1 {
-                format!("{} — {}", agent.name, value)
+                duplicate_agent_label(&agent.name, value)
             } else {
-                agent.name.clone()
+                bounded_label(&agent.name)
             };
-            PickerOption {
-                label,
-                value,
-                disabled: false,
+            if callback_needs_registry(None, value) {
+                let (token, key) = choices.register(None, value);
+                PickerOption {
+                    label,
+                    value: String::new(),
+                    disabled: false,
+                    picker_token: Some(token),
+                    picker_choice: Some(key),
+                }
+            } else {
+                PickerOption::from((label, value.to_string()))
             }
         })
         .collect::<Vec<_>>();
@@ -282,7 +438,7 @@ pub fn build_agent_card(
         format!("{current}**选择 agent**（下一条消息开始生效）：")
     };
     let empty = options.is_empty();
-    picker_card(
+    let card = picker_card(
         "🤖 选择 Agent",
         &intro,
         thread_key,
@@ -298,7 +454,30 @@ pub fn build_agent_card(
         &[],
         None,
         None,
-    )
+    );
+    let card = if card.to_string().len() <= MAX_CARD_JSON_CHARS
+        && super::session::card_components(&card) <= crate::feishu::card::MAX_CARD_COMPONENTS
+    {
+        card
+    } else {
+        picker_card(
+            "🤖 选择 Agent",
+            "⚠️ 选项超出卡片大小限制，无法显示。",
+            thread_key,
+            "agent",
+            None,
+            false,
+            None,
+            &[],
+            &[],
+            None,
+            None,
+        )
+    };
+    PickerCards {
+        cards: vec![card],
+        choices,
+    }
 }
 
 /// Render one page of a client-declared [`ModelSurface`] as `/model` cards.
@@ -314,38 +493,102 @@ pub fn build_agent_card(
 /// `back` asks for the leading "← 返回全部 provider" button (a drilled-in page
 /// of the OpenCode two-level flow); its callback value is
 /// [`PICKER_BACK_TO_PROVIDERS`] at level [`PICKER_LEVEL_PROVIDER`].
-pub fn build_model_surface_cards(
+/// Bound-preserving wrapper retained for callers that only inspect cards;
+/// production command/action paths register the returned choices.
+#[allow(dead_code)]
+pub(crate) fn build_model_surface_cards(
     thread_key: &crate::config::ThreadKey,
     surface: &crate::backend::types::ModelSurface,
     back: bool,
 ) -> Vec<serde_json::Value> {
-    match surface.scopes.as_slice() {
-        [] => vec![picker_card(
-            "🎯 选择模型",
-            &format!("{}_(没有可用模型)_", current_model_line(surface.current.as_ref())),
-            thread_key,
-            "model",
-            None,
-            back,
-            None,
-            &[],
-            &[],
-            None,
-            None,
-        )],
-        [scope] => scope_cards(thread_key, surface.current.as_ref(), scope, back),
+    build_model_surface_cards_with_choices(thread_key, surface, back).cards
+}
+
+pub(crate) fn build_model_surface_cards_with_choices(
+    thread_key: &crate::config::ThreadKey,
+    surface: &crate::backend::types::ModelSurface,
+    back: bool,
+) -> PickerCards {
+    let mut built = match surface.scopes.as_slice() {
+        [] => PickerCards {
+            cards: vec![picker_card(
+                "🎯 选择模型",
+                &format!("{}_(没有可用模型)_", current_model_line(surface.current.as_ref())),
+                thread_key,
+                "model",
+                None,
+                back,
+                None,
+                &[],
+                &[],
+                None,
+                None,
+            )],
+            choices: PickerChoices::default(),
+        },
+        [scope] => {
+            let mut choices = PickerChoices::default();
+            let cards = scope_cards(thread_key, surface.current.as_ref(), scope, back, &mut choices);
+            PickerCards { cards, choices }
+        }
         scopes => {
-            let combined = combined_surface_card(thread_key, surface.current.as_ref(), scopes, back);
+            let mut choices = PickerChoices::default();
+            let combined =
+                combined_surface_card(thread_key, surface.current.as_ref(), scopes, back, &mut choices);
             if combined_card_fits(&combined) {
-                vec![combined]
+                PickerCards {
+                    cards: vec![combined],
+                    choices,
+                }
             } else {
-                scopes
-                    .iter()
-                    .flat_map(|scope| scope_cards(thread_key, surface.current.as_ref(), scope, back))
-                    .collect()
+                let mut choices = PickerChoices::default();
+                let mut cards = Vec::new();
+                for scope in scopes {
+                    cards.extend(scope_cards(
+                        thread_key,
+                        surface.current.as_ref(),
+                        scope,
+                        back,
+                        &mut choices,
+                    ));
+                }
+                PickerCards { cards, choices }
             }
         }
-    }
+    };
+    built.cards = bounded_model_cards(thread_key, back, built.cards);
+    built
+}
+
+fn bounded_model_cards(
+    thread_key: &crate::config::ThreadKey,
+    back: bool,
+    cards: Vec<serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    cards
+        .into_iter()
+        .map(|card| {
+            if card.to_string().len() <= MAX_CARD_JSON_CHARS
+                && super::session::card_components(&card) <= crate::feishu::card::MAX_CARD_COMPONENTS
+            {
+                card
+            } else {
+                picker_card(
+                    "🎯 选择模型",
+                    "⚠️ 选项超出卡片大小限制，无法显示。",
+                    thread_key,
+                    "model",
+                    None,
+                    back,
+                    None,
+                    &[],
+                    &[],
+                    None,
+                    None,
+                )
+            }
+        })
+        .collect()
 }
 
 /// Whether the combined multi-scope card fits Feishu's budget. Unlike
@@ -370,20 +613,26 @@ fn scope_cards(
     current: Option<&crate::backend::types::ModelSelection>,
     scope: &crate::backend::types::ModelScope,
     back: bool,
+    choices: &mut PickerChoices,
 ) -> Vec<serde_json::Value> {
     let header = format!("🎯 {}", scope.title);
     let mut intro = current_model_line(current);
     if let Some(scope_intro) = &scope.intro {
         intro.push_str(scope_intro);
     }
-    let options: Vec<PickerOption> = scope.options.iter().map(picker_option).collect();
+    let level = scope_level(scope);
+    let options: Vec<PickerOption> = scope
+        .options
+        .iter()
+        .map(|option| picker_option(option, Some(level.as_str()), choices))
+        .collect();
     if options.is_empty() {
         return vec![picker_card(
             &header,
             &intro,
             thread_key,
             "model",
-            Some(scope_level(scope).as_str()),
+            Some(level.as_str()),
             back,
             None,
             &[],
@@ -400,14 +649,14 @@ fn scope_cards(
         .iter()
         .any(|option| option.group.is_some() || option.pick.is_some())
     {
-        return grouped_scope_cards(thread_key, current, scope, back);
+        return grouped_scope_cards(thread_key, current, scope, back, choices);
     }
     chunk_picker_cards(
         &header,
         &intro,
         thread_key,
         "model",
-        Some(scope_level(scope).as_str()),
+        Some(level.as_str()),
         back,
         None,
         &options,
@@ -425,6 +674,7 @@ fn combined_surface_card(
     current: Option<&crate::backend::types::ModelSelection>,
     scopes: &[crate::backend::types::ModelScope],
     back: bool,
+    choices: &mut PickerChoices,
 ) -> serde_json::Value {
     let mut elements: Vec<serde_json::Value> = Vec::new();
     let intro = current_model_line(current);
@@ -449,16 +699,18 @@ fn combined_surface_card(
                 }
                 current_group = option.group.as_deref();
             }
-            if option.disabled {
+            let level = option_level(scope, option);
+            let picker = picker_option(option, Some(level.as_str()), choices);
+            if picker.disabled {
                 // Same text-row rendering as the single-scope path (issue
                 // #910): a listed-but-unpickable row is never a button.
-                elements.push(markdown_element(&format!("· {}", option.display_label())));
+                elements.push(markdown_element(&format!("· {}", picker.label)));
             } else {
                 elements.push(option_button(
                     thread_key,
                     "model",
-                    &picker_option(option),
-                    Some(option_level(scope, option).as_str()),
+                    &picker,
+                    Some(level.as_str()),
                     &[],
                 ));
             }
@@ -483,6 +735,7 @@ fn grouped_scope_cards(
     current: Option<&crate::backend::types::ModelSelection>,
     scope: &crate::backend::types::ModelScope,
     back: bool,
+    choices: &mut PickerChoices,
 ) -> Vec<serde_json::Value> {
     let header = format!("🎯 {}", scope.title);
     let mut intro = current_model_line(current);
@@ -491,26 +744,40 @@ fn grouped_scope_cards(
     }
     let pages = grouped_page_windows(scope, &intro);
     let n_pages = pages.len();
-    pages
-        .into_iter()
-        .enumerate()
-        .map(|(index, page)| {
-            let mut intro_text = intro.clone();
-            if n_pages > 1 {
-                intro_text.push_str(&format!("（第 {} / {} 页）", index + 1, n_pages));
-            }
-            grouped_picker_card(
-                &header,
-                &intro_text,
-                thread_key,
-                scope,
-                back,
-                &page,
-                scope.note.as_deref(),
-                scope.free_text.as_deref(),
-            )
-        })
-        .collect()
+    let mut cards = Vec::with_capacity(n_pages);
+    for (index, page) in pages.into_iter().enumerate() {
+        let mut intro_text = intro.clone();
+        if n_pages > 1 {
+            intro_text.push_str(&format!("（第 {} / {} 页）", index + 1, n_pages));
+        }
+        cards.push(grouped_picker_card(
+            &header,
+            &intro_text,
+            thread_key,
+            scope,
+            back,
+            &page,
+            scope.note.as_deref(),
+            scope.free_text.as_deref(),
+            choices,
+        ));
+    }
+    cards
+}
+
+fn grouped_option_estimate(
+    scope: &crate::backend::types::ModelScope,
+    option: &crate::backend::types::ModelOption,
+) -> usize {
+    let level = option_level(scope, option);
+    let label = bounded_label(option.display_label());
+    let value = option.callback_value();
+    let callback = if callback_needs_registry(Some(level.as_str()), value) {
+        180
+    } else {
+        json_string_len(value) + json_string_len(&level) + 80
+    };
+    360 + json_string_len(&label) + callback
 }
 
 /// Page windows over a grouped scope. An option costs one picker row and its
@@ -524,15 +791,27 @@ fn grouped_page_windows<'a>(
 ) -> Vec<Vec<&'a crate::backend::types::ModelOption>> {
     let mut pages: Vec<Vec<&crate::backend::types::ModelOption>> = Vec::new();
     let mut page: Vec<&crate::backend::types::ModelOption> = Vec::new();
-    let base_bytes = intro.len() + 64;
+    let base_bytes = 600
+        + json_string_len(&bounded_markdown_content(intro))
+        + json_string_len(&bounded_header(&format!("🎯 {}", scope.title)))
+        + scope
+            .note
+            .as_deref()
+            .map_or(0, |note| json_string_len(&bounded_markdown_content(note)) + 100)
+        + scope
+            .free_text
+            .as_deref()
+            .map_or(0, |text| json_string_len(&bounded_markdown_content(text)) + 100);
     let mut bytes = base_bytes;
     let mut rows = 0usize;
     let mut current_group: Option<&str> = None;
     for option in &scope.options {
-        let option_bytes = 200 + option.display_label().len() * 2 + option.callback_value().len();
+        let option_bytes = grouped_option_estimate(scope, option);
         let mut group_changed = option.group.as_deref() != current_group;
         let mut heading_bytes = if group_changed {
-            option.group.as_deref().map_or(0, |group| 100 + group.len())
+            option.group.as_deref().map_or(0, |group| {
+                180 + json_string_len(&bounded_markdown_content(&format!("**{group}**")))
+            })
         } else {
             0
         };
@@ -547,7 +826,9 @@ fn grouped_page_windows<'a>(
             current_group = None;
             group_changed = option.group.as_deref() != current_group;
             heading_bytes = if group_changed {
-                option.group.as_deref().map_or(0, |group| 100 + group.len())
+                option.group.as_deref().map_or(0, |group| {
+                    180 + json_string_len(&bounded_markdown_content(&format!("**{group}**")))
+                })
             } else {
                 0
             };
@@ -582,6 +863,7 @@ fn grouped_picker_card(
     options: &[&crate::backend::types::ModelOption],
     note: Option<&str>,
     free_text: Option<&str>,
+    choices: &mut PickerChoices,
 ) -> serde_json::Value {
     let mut elements: Vec<serde_json::Value> = vec![markdown_element(intro)];
     if back {
@@ -595,11 +877,13 @@ fn grouped_picker_card(
             }
             current_group = option.group.as_deref();
         }
+        let level = option_level(scope, option);
+        let picker = picker_option(option, Some(level.as_str()), choices);
         elements.push(option_button(
             thread_key,
             "model",
-            &picker_option(option),
-            Some(option_level(scope, option).as_str()),
+            &picker,
+            Some(level.as_str()),
             &[],
         ));
     }
@@ -609,7 +893,7 @@ fn grouped_picker_card(
     if let Some(free_text) = free_text {
         elements.push(markdown_element(free_text));
     }
-    card_shell(header, "blue", elements)
+    card_shell(&bounded_header(header), "blue", elements)
 }
 
 /// The leading "current model" line shared by the `/model` picker cards.
@@ -667,27 +951,28 @@ fn chunk_picker_cards(
 ) -> Vec<serde_json::Value> {
     let mut pages: Vec<&[PickerOption]> = Vec::new();
     let mut start = 0usize;
-    // One button's estimated serialized bytes: ~200 of structure (tags, the
-    // routing callback fields) + the label's UTF-8 (shown twice in the button
-    // JSON) + the callback VALUE, which for a `/skill` row is the skill's exact
-    // id — an unbudgeted id would let the card exceed Feishu's limit (spec #652,
-    // ticket #655).
-    let button_bytes = |option: &PickerOption| 200 + option.label.len() * 2 + option.value.len();
+    let base_bytes = 500
+        + json_string_len(&bounded_header(header))
+        + json_string_len(&bounded_markdown_content(intro))
+        + usize::from(back) * 200
+        + usize::from(clear.is_some()) * 200
+        + note.map_or(0, |note| json_string_len(&bounded_markdown_content(note)) + 100)
+        + free_text.map_or(0, |text| json_string_len(&bounded_markdown_content(text)) + 100);
     while start < options.len() {
-        // Estimate JSON bytes like the streaming splitter; bound the button
-        // COUNT by the picker budget, not the streaming 150-component constant —
-        // buttons cost ~2 elements each against Feishu's 200-element ceiling.
-        let mut bytes = intro.len() + 64;
+        // Estimate JSON bytes conservatively; bound the button COUNT by the
+        // picker budget, not the streaming 150-component constant — buttons cost
+        // ~2 elements each against Feishu's 200-element ceiling.
+        let mut bytes = base_bytes;
         let mut end = start;
         while end < options.len()
             && end - start < MAX_PICKER_BUTTONS_PER_CARD
-            && bytes + button_bytes(&options[end]) <= MAX_CARD_JSON_CHARS
+            && bytes + picker_option_bytes(&options[end], level) <= MAX_CARD_JSON_CHARS
         {
-            bytes += button_bytes(&options[end]);
+            bytes += picker_option_bytes(&options[end], level);
             end += 1;
         }
         if end == start {
-            end = start + 1; // a single oversized option still gets its own card
+            end = start + 1;
         }
         pages.push(&options[start..end]);
         start = end;
@@ -699,7 +984,7 @@ fn chunk_picker_cards(
         if n_pages > 1 {
             intro_text.push_str(&format!("（第 {} / {} 页）", i + 1, n_pages));
         }
-        cards.push(picker_card(
+        let card = picker_card(
             header,
             &intro_text,
             thread_key,
@@ -711,7 +996,26 @@ fn chunk_picker_cards(
             callback_fields,
             note,
             free_text,
-        ));
+        );
+        if card.to_string().len() <= MAX_CARD_JSON_CHARS
+            && super::session::card_components(&card) <= crate::feishu::card::MAX_CARD_COMPONENTS
+        {
+            cards.push(card);
+        } else {
+            cards.push(picker_card(
+                header,
+                "⚠️ 选项超出卡片大小限制，无法显示。",
+                thread_key,
+                action,
+                None,
+                back,
+                None,
+                &[],
+                callback_fields,
+                None,
+                None,
+            ));
+        }
     }
     cards
 }
@@ -2119,7 +2423,8 @@ mod tests {
 
         // The scenario is bytes-fit but components-over: the single-card path
         // cannot be what produced the result.
-        let combined = combined_surface_card(&key, None, &surface.scopes, false);
+        let mut choices = PickerChoices::default();
+        let combined = combined_surface_card(&key, None, &surface.scopes, false, &mut choices);
         assert!(
             combined.to_string().len() <= MAX_CARD_JSON_CHARS,
             "scenario needs the byte budget to pass: {}",

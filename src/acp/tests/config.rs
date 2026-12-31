@@ -1967,3 +1967,159 @@ async fn restore_failure_reports_typed_lost_session_with_new_remedy() {
         "a lost Session is not reported as an absent surface: {texts}"
     );
 }
+
+fn assert_picker_card_fits(card: &Value) {
+    let limit = crate::feishu::card::MAX_CARD_JSON_CHARS;
+    assert!(
+        crate::feishu::card::session::fits_card(card),
+        "picker card exceeds budget: {} bytes, {} components",
+        card.to_string().len(),
+        crate::feishu::card::session::card_components(card)
+    );
+    assert!(card.to_string().len() <= limit);
+}
+
+fn assert_picker_payloads_bounded(card: &Value, forbidden: &str) {
+    for button in card_buttons(card) {
+        let payload = button["value"].to_string();
+        assert!(payload.len() < 512, "picker callback stays tiny: {payload}");
+        assert!(
+            !payload.contains(forbidden),
+            "oversized agent value must not enter the callback payload"
+        );
+    }
+}
+
+#[tokio::test]
+async fn oversized_model_option_cards_fit_and_click_writes_exact_value_and_id() {
+    let limit = crate::feishu::card::MAX_CARD_JSON_CHARS;
+    let huge_value = format!("model_value_{}", "v".repeat(limit + 300));
+    let huge_id = format!("model_id_{}", "i".repeat(limit + 200));
+    let huge_choice_name = format!("HugeModelChoice_{}", "N".repeat(limit + 100));
+    let option_name = format!("Model {}", "T".repeat(4_000));
+    let options = vec![select_option(
+        &huge_id,
+        &option_name,
+        "model",
+        "small",
+        choices(&[(&huge_value, &huge_choice_name), ("small", "Small")]),
+    )];
+    let args = config_args(&options);
+    let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+    send_command(&app, "/model", "msg_huge_model").await;
+    let cards: Vec<Value> = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter_map(|call| match call {
+            PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!cards.is_empty());
+    for card in &cards {
+        assert_picker_card_fits(card);
+        assert_picker_payloads_bounded(card, "model_value_vv");
+    }
+    let huge_button = card_buttons(&cards[0])
+        .into_iter()
+        .find(|button| {
+            button["value"]["action"] == "model"
+                && button["text"]["content"]
+                    .as_str()
+                    .is_some_and(|label| label.starts_with("HugeModelChoice_"))
+        })
+        .expect("huge model choice button")
+        .clone();
+    let ack = app
+        .host_action(huge_button["value"].clone())
+        .await
+        .expect("huge model click acks");
+    if let Some(card) = ack.card {
+        assert_picker_card_fits(&card);
+        assert_picker_payloads_bounded(&card, "model_value_vv");
+    }
+    wait_until("huge model option exact write", || async {
+        fake.requests()
+            .into_iter()
+            .any(|(method, request)| {
+                method == "session/set_config_option"
+                    && request["params"]["configId"] == huge_id
+                    && request["params"]["value"] == huge_value
+            })
+            .then_some(())
+    })
+    .await;
+    let calls = platform.calls.lock().await.clone();
+    for call in calls {
+        if let PlatformCall::UpdateMessage { card, .. } = call {
+            assert_picker_card_fits(&card);
+        }
+    }
+}
+
+#[tokio::test]
+async fn oversized_agent_option_cards_fit_and_click_writes_exact_value() {
+    let limit = crate::feishu::card::MAX_CARD_JSON_CHARS;
+    let huge_value = format!("mode_value_{}", "v".repeat(limit + 300));
+    let huge_name = format!("HugeAgent_{}", "A".repeat(limit + 100));
+    let options = vec![select_option(
+        "mode",
+        "Mode",
+        "mode",
+        "code",
+        choices(&[(&huge_value, &huge_name), ("code", "Code")]),
+    )];
+    let args = config_args(&options);
+    let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+    send_command(&app, "/agent", "msg_huge_agent").await;
+    let card = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .rev()
+        .find_map(|call| match call {
+            PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
+            _ => None,
+        })
+        .expect("agent card");
+    assert_picker_card_fits(&card);
+    assert_picker_payloads_bounded(&card, "mode_value_vv");
+    let huge_button = card_buttons(&card)
+        .into_iter()
+        .find(|button| {
+            button["value"]["action"] == "agent"
+                && button["text"]["content"]
+                    .as_str()
+                    .is_some_and(|label| label.starts_with("HugeAgent_"))
+        })
+        .expect("huge agent button")
+        .clone();
+    let ack = app
+        .host_action(huge_button["value"].clone())
+        .await
+        .expect("huge agent click acks");
+    if let Some(card) = ack.card {
+        assert_picker_card_fits(&card);
+        assert_picker_payloads_bounded(&card, "mode_value_vv");
+    }
+    wait_until("huge agent exact write", || async {
+        fake.requests()
+            .into_iter()
+            .any(|(method, request)| {
+                method == "session/set_config_option"
+                    && request["params"]["configId"] == "mode"
+                    && request["params"]["value"] == huge_value
+            })
+            .then_some(())
+    })
+    .await;
+    let calls = platform.calls.lock().await.clone();
+    for call in calls {
+        if let PlatformCall::UpdateMessage { card, .. } = call {
+            assert_picker_card_fits(&card);
+        }
+    }
+}

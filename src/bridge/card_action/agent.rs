@@ -33,18 +33,44 @@ fn toast(text: impl Into<String>) -> Option<CardActionResult> {
     })
 }
 
+fn resolve_agent_choice(
+    app: &Arc<App>,
+    thread_key: &crate::config::ThreadKey,
+    value: &serde_json::Value,
+) -> Result<String, CardActionResult> {
+    if let (Some(token), Some(choice)) = (
+        value.get("picker_token").and_then(Value::as_str),
+        value.get("picker_choice").and_then(Value::as_str),
+    ) {
+        return match app.core.picker_choices.resolve(token, thread_key, choice) {
+            Some(target) => Ok(target.value),
+            None => {
+                let text = "此 Agent 选择已过期，请重新发送 `/agent`。";
+                Err(CardActionResult {
+                    card: Some(crate::feishu::card::picker::build_agent_error_card(text)),
+                    toast: Some(text.to_string()),
+                })
+            }
+        };
+    }
+    Ok(value
+        .get("value")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string())
+}
+
 async fn pick(
     app: &Arc<App>,
     value: &serde_json::Value,
     clear: bool,
     deadline: Instant,
 ) -> Option<CardActionResult> {
-    let picked = value
-        .get("value")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
     let thread_key = thread_key_from_value(value);
+    let picked = match resolve_agent_choice(app, &thread_key, value) {
+        Ok(picked) => picked,
+        Err(result) => return Some(result),
+    };
     let open_message_id = value
         .get("open_message_id")
         .and_then(Value::as_str)
