@@ -94,6 +94,7 @@ fn main() {
     let mut client_request_counter = 0u64;
     let mut client_request_terminal_id: Option<String> = None;
     let mut client_request_delay_ms = 0u64;
+    let mut client_request_until: Option<String> = None;
     let mut auth_methods: Vec<String> = Vec::new();
     let mut auth_status_states: Vec<String> = Vec::new();
     let mut authenticate_wait_for_client_request = false;
@@ -312,6 +313,7 @@ fn main() {
             "--client-request-delay-ms" => {
                 client_request_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
             }
+            "--client-request-until" => client_request_until = arguments.next(),
             "--client-requests-parallel" => client_requests_parallel = true,
             "--auth-method" => {
                 if let Some(method) = arguments.next() {
@@ -550,6 +552,11 @@ fn main() {
             let session_id = client_request_session_override.clone().unwrap_or_else(|| {
                 string_field(line, "sessionId").unwrap_or_else(|| client_request_session.clone())
             });
+            if let Some(path) = &client_request_until {
+                while !std::path::Path::new(path).exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
             if !send_client_request(
                 &mut stdout,
                 trace.as_deref(),

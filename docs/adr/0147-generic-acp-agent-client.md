@@ -915,3 +915,18 @@ check and enqueue. The closure reports a sent frame only when the connection
 and channel remain open at admission; a frame dropped or closed before send
 returns false, records no local cancelled state, and preserves the child's own
 terminal outcome.
+
+
+## Update (2027-01-01, ticket #1600 gate R1 permission recheck): permission-ordered admission
+
+Permission-ordered enqueue now holds the `inbound_permissions` mutex across the
+final zero-count check, connection-closed check and the reserved frame's
+admission/send. No await occurs under that mutex; the lock order is
+`inbound_permissions` then, only inside the child admission closure, the
+session-store mutex, and no path reverses it. If a permission request arrives
+after the transport admission pause and its cancelled response is still in
+flight, admission drops its reserved outgoing permit, waits on the permission
+drain notification with the existing deadline and retries, so the cancelled
+permission response frame is queued before `session/cancel`. Unconditional
+callers share the same recheck loop while retaining their non-conditional
+admission behavior.
