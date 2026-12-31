@@ -697,15 +697,22 @@ logout or interactive auth-status screen is added:
   the surface and retries/continues the pending operation: `session/new` creates
   the Session and the original bridge flow maps it; `session/prompt` resends
   the prompt and the active Turn continues. `authenticate` failure keeps the
-  card with its reason and a retry; retry re-runs the selected agent method (or
-  after a loopback/timeout fallback resolves and retries the pending operation
-  so an external host login can take effect).
+  card with its reason and a retry; retry re-runs the selected agent method.
+  Loopback/timeout fallback and terminal-only surfaces never resolve on retry:
+  the card stays live with guidance and retry, and only a genuine successful
+  `authenticate` reports success. Cancelling or aborting the waiting operation
+  (including process death) removes its pending auth request, so a stale card
+  click cannot authenticate or report success.
 - The auth card is standalone and routes to the originating Chat: a prompt auth
-  surface routes through its Session mapping, while a `session/new` surface has
-  no Session yet and routes through the directory's newest mapped or Pending
-  Chat/Topic (falling back to the Host main conversation only when no mapping
-  exists). Only agent-type methods appear as buttons; terminal-type methods
-  render as instructions only. Existing cards and commands are unchanged.
+  surface routes through its Session mapping, while a `session/new` surface
+  carries its originating Chat/Topic when the bridge knows it and otherwise
+  routes through the directory's newest Pending or mapped Chat/Topic (a Pending
+  Session wins over an unrelated mapped Session in the same directory; the Host
+  main conversation is the fallback only when no mapping exists). The card's
+  button payload carries the actual directory (never empty for a directory-
+  scoped request) and originating thread/chat when known. Only agent-type
+  methods appear as buttons; terminal-type methods render as instructions only.
+  Existing cards and commands are unchanged.
 - URL elicitations raised while `authenticate` is in flight render on the
   existing URL consent card (request-scoped to the initiating Session, or
   directory-scoped for `session/new`); a loopback target (`localhost`,

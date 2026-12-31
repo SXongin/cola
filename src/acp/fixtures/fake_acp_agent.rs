@@ -83,11 +83,10 @@ fn main() {
     let mut client_request_terminal_id: Option<String> = None;
     let mut client_request_delay_ms = 0u64;
     let mut auth_methods: Vec<String> = Vec::new();
-    let mut auth_status_state: Option<String> = None;
+    let mut auth_status_states: Vec<String> = Vec::new();
     let mut authenticate_wait_for_client_request = false;
-    let mut authenticate_error: Option<String> = None;
-    let mut authenticate_delay_ms = 0u64;
     let mut pending_authenticate: Option<String> = None;
+    let mut client_request_times: Option<u32> = None;
     let mut auth_required_method: Option<String> = None;
     let mut auth_required_remaining: Option<u32> = None;
     let mut client_requests_parallel = false;
@@ -276,11 +275,14 @@ fn main() {
                     auth_methods.push(method);
                 }
             }
-            "--auth-status-state" => auth_status_state = arguments.next(),
+            "--auth-status-state" => {
+                if let Some(state) = arguments.next() {
+                    auth_status_states.push(state);
+                }
+            }
             "--authenticate-wait-for-client-request" => authenticate_wait_for_client_request = true,
-            "--authenticate-error" => authenticate_error = arguments.next(),
-            "--authenticate-delay-ms" => {
-                authenticate_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+            "--client-request-times" => {
+                client_request_times = arguments.next().and_then(|value| value.parse().ok());
             }
             "--auth-required-method" => auth_required_method = arguments.next(),
             "--auth-required-times" => {
@@ -346,10 +348,11 @@ fn main() {
         .map(|modes| format!(",\"modes\":{modes}"))
         .unwrap_or_default();
     let auth_methods_json = auth_methods.join(",");
-    let auth_capability_json = auth_status_state
-        .as_ref()
-        .map(|_| ",\"auth\":{\"status\":{}}".to_string())
-        .unwrap_or_default();
+    let auth_capability_json = if auth_status_states.is_empty() {
+        String::new()
+    } else {
+        ",\"auth\":{\"status\":{}}".to_string()
+    };
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut pending_prompts: Vec<(String, String)> = Vec::new();
@@ -474,16 +477,7 @@ fn main() {
                 && client_request_next.is_none()
             {
                 pending_authenticate = None;
-                if authenticate_delay_ms > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(authenticate_delay_ms));
-                }
-                let response = match &authenticate_error {
-                    Some(message) => format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{auth_id},\"error\":{{\"code\":-32001,\"message\":\"{}\"}}}}",
-                        escape(message)
-                    ),
-                    None => format!("{{\"jsonrpc\":\"2.0\",\"id\":{auth_id},\"result\":{{}}}}"),
-                };
+                let response = format!("{{\"jsonrpc\":\"2.0\",\"id\":{auth_id},\"result\":{{}}}}");
                 if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
                     break;
                 }
@@ -557,7 +551,11 @@ fn main() {
             && !client_requests.is_empty()
             && client_request_next.is_none()
             && client_request_pending.is_empty()
+            && client_request_times.is_none_or(|remaining| remaining > 0)
         {
+            if let Some(remaining) = client_request_times.as_mut() {
+                *remaining -= 1;
+            }
             client_request_session = string_field(line, "sessionId").unwrap_or_default();
             client_request_request_id = id_token(line).map(str::to_string);
             client_request_next = Some(0);
@@ -749,9 +747,14 @@ fn main() {
                 escape(&fail_message)
             )
         } else if method == "auth/status" {
-            let state = auth_status_state
-                .clone()
-                .unwrap_or_else(|| "authenticated".to_string());
+            let state = if auth_status_states.len() > 1 {
+                auth_status_states.remove(0)
+            } else {
+                auth_status_states
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "authenticated".to_string())
+            };
             format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"state\":\"{}\"}}}}",
                 escape(&state)
@@ -765,16 +768,7 @@ fn main() {
                 pending_authenticate = Some(id.to_string());
                 continue;
             }
-            if authenticate_delay_ms > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(authenticate_delay_ms));
-            }
-            match &authenticate_error {
-                Some(message) => format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32001,\"message\":\"{}\"}}}}",
-                    escape(message)
-                ),
-                None => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}"),
-            }
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}")
         } else if method == "session/new" {
             let session_id = match &fixed_session_id {
                 Some(id) => id.clone(),

@@ -200,6 +200,7 @@ async fn create_session_posts_the_input_and_parses_the_data_envelope() {
             directory: "/work/cola".to_string(),
         }),
         origin: crate::config::ThreadOrigin::ColaCreated,
+        origin_thread: None,
     };
 
     let session = backend.create_session(&input).await.unwrap();

@@ -29,6 +29,7 @@ fn session_input(directory: &str) -> CreateSessionInput {
             directory: directory.to_string(),
         }),
         origin: crate::config::ThreadOrigin::Unknown,
+        origin_thread: None,
     }
 }
 

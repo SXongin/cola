@@ -1565,6 +1565,7 @@ mod core_only_client {
                     directory: directory.to_string(),
                 }),
                 origin: crate::config::ThreadOrigin::Unknown,
+                origin_thread: None,
             }
         }
 

@@ -228,6 +228,7 @@ pub(crate) fn neutral_session_input(directory: Option<&str>) -> crate::backend::
             directory: directory.to_string(),
         }),
         origin: crate::config::ThreadOrigin::ColaCreated,
+        origin_thread: None,
     }
 }
 

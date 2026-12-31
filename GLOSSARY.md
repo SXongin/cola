@@ -541,7 +541,7 @@ A structured input request an **ACP Agent** raises over the connection (`elicita
 _Avoid_: Elicitation (bare — that is the MCP server's request)
 
 **ACP Authentication**:
-An agent-method login request an **ACP Agent** raises through an `auth_required` error or an unauthenticated `auth/status`: cola posts an auth card in the originating Chat listing only agent-type `authMethods` as clickable methods, calls `authenticate(methodId)` on a click, and retries the pending operation on success. Terminal-type methods render as instructions only and are never invoked; loopback URLs or an auth timeout show host/external-login fallback guidance with retry and never report success, with no proxy or tunnel. No logout or interactive auth-status screen is part of the surface (ADR-0147).
+An agent-method login request an **ACP Agent** raises through an `auth_required` error or an unauthenticated `auth/status`: cola posts an auth card in the originating Chat (carrying the real directory and originating thread/chat when known) listing only agent-type `authMethods` as clickable methods, calls `authenticate(methodId)` on a click, and retries the pending operation on success. Terminal-type methods render as instructions only and are never invoked; loopback URLs, auth timeouts and terminal-only surfaces show host/external-login guidance with retry and never report success until a real `authenticate` succeeds, with no proxy or tunnel. Cancelling or aborting the waiting operation removes its pending auth request, so a stale card click cannot authenticate or report success. No logout or interactive auth-status screen is part of the surface (ADR-0147).
 _Avoid_: login screen, auth-status screen, logout, auth terminal
 
 **Location Form** (目录级输入请求):

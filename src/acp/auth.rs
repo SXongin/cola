@@ -7,7 +7,7 @@
 //! are shown as instructions and refused before any wire call.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -44,6 +44,33 @@ struct AuthEntry {
     loopback_detected: bool,
 }
 
+/// A registered pending auth request whose drop removes the snapshot when the
+/// operation is cancelled or abandoned before authentication resolves.
+pub(crate) struct PendingAuth {
+    auth: Arc<AcpAuth>,
+    id: String,
+    baseline: u64,
+    armed: bool,
+}
+
+impl PendingAuth {
+    pub(crate) fn baseline(&self) -> u64 {
+        self.baseline
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingAuth {
+    fn drop(&mut self) {
+        if self.armed {
+            self.auth.remove(&self.id);
+        }
+    }
+}
+
 impl AcpAuth {
     pub(crate) fn new(nonce: &str, generation: u64) -> Self {
         Self {
@@ -73,7 +100,12 @@ impl AcpAuth {
         self.state.lock().expect("acp auth state").status_advertised
     }
 
-    pub(crate) fn register(&self, session_id: &str, directory: &str) -> (String, u64) {
+    pub(crate) fn register(
+        self: &Arc<Self>,
+        session_id: &str,
+        directory: &str,
+        origin_thread: Option<crate::config::ThreadKey>,
+    ) -> PendingAuth {
         let mut state = self.state.lock().expect("acp auth state");
         state.next_seq = state.next_seq.wrapping_add(1);
         let sequence = state.next_seq;
@@ -81,6 +113,8 @@ impl AcpAuth {
         let snapshot = AuthRequest {
             id: id.clone(),
             session_id: session_id.to_string(),
+            directory: directory.to_string(),
+            origin_thread,
             agent: state.agent.clone(),
             methods: state.methods.clone(),
             url: None,
@@ -98,7 +132,20 @@ impl AcpAuth {
                 loopback_detected: false,
             },
         );
-        (id, state.epoch)
+        PendingAuth {
+            auth: Arc::clone(self),
+            id,
+            baseline: state.epoch,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn remove(&self, request_id: &str) {
+        self.state
+            .lock()
+            .expect("acp auth state")
+            .requests
+            .remove(request_id);
     }
 
     pub(crate) fn list(&self, directory: Option<&str>) -> Vec<AuthRequest> {
@@ -396,12 +443,17 @@ pub(crate) async fn status_unauthenticated(process: &AcpProcess, timeout: Durati
 /// Register a pending auth surface for a directory-scoped operation and wait
 /// until it is resolved.
 pub(crate) async fn await_authentication(
-    auth: &AcpAuth,
+    auth: &Arc<AcpAuth>,
     session_id: Option<&str>,
     directory: &str,
+    origin_thread: Option<&crate::config::ThreadKey>,
 ) -> Result<(), BridgeError> {
-    let (_request_id, baseline) = auth.register(session_id.unwrap_or(""), directory);
-    auth.wait_resolved(baseline).await
+    let mut pending = auth.register(session_id.unwrap_or(""), directory, origin_thread.cloned());
+    let result = auth.wait_resolved(pending.baseline()).await;
+    if result.is_ok() {
+        pending.disarm();
+    }
+    result
 }
 
 /// The connection pieces one authentication action needs.
@@ -476,9 +528,11 @@ pub(crate) async fn authenticate_method(
     }
 }
 
-/// Retry a pending auth request: a loopback/timeout fallback re-runs the
-/// pending operation (which will surface a fresh auth request if still
-/// unauthenticated); an `authenticate` failure retries the selected method.
+/// Retry a pending auth request: with a selected agent method, run
+/// `authenticate` again (a loopback/timeout fallback or failure stays on the
+/// auth surface until a real `authenticate` succeeds). A terminal-only request
+/// has no agent method to invoke, so retry re-renders its instructions rather
+/// than falsely resolving the operation.
 pub(crate) async fn retry_authentication(
     ctx: &AuthContext<'_>,
     request_id: &str,
@@ -490,15 +544,8 @@ pub(crate) async fn retry_authentication(
             "ACP auth request `{request_id}` is not pending"
         )));
     };
-    if snapshot.fallback.is_some()
-        || (snapshot.failure.is_none() && auth.selected_method(request_id).is_none())
-    {
-        auth.resolve_all();
-        return Ok(None);
-    }
     let Some(method_id) = auth.selected_method(request_id) else {
-        auth.resolve_all();
-        return Ok(None);
+        return Ok(Some(snapshot));
     };
     authenticate_method(ctx, request_id, &method_id, directory).await
 }

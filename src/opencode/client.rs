@@ -355,6 +355,7 @@ impl OpenCodeBackend {
                 directory: d.to_string(),
             }),
             origin: crate::config::ThreadOrigin::Unknown,
+            origin_thread: None,
         }
     }
 

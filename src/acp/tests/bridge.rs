@@ -68,6 +68,7 @@ where
                 directory: project.clone(),
             }),
             origin: crate::config::ThreadOrigin::Unknown,
+            origin_thread: None,
         })
         .await
         .expect("ACP session/new");
