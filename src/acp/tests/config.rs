@@ -2830,8 +2830,8 @@ fn model_page_tokens_bind_owner_and_fail_closed_after_eviction() {
     );
     assert!(store.complete_page(&owner, "page_token_00001", 0, "msg_ok".into()));
     assert_eq!(
-        store.page_slots(&owner, "page_token_00001").unwrap()[0].as_deref(),
-        Some("msg_ok")
+        store.page_slots(&owner, "page_token_00001").unwrap()[0],
+        crate::bridge::picker_choices::PickerPageSlot::Written("msg_ok".into())
     );
     for index in 0..128 {
         store.register_pages(&owner, &format!("page_token_evict_{index:03}"), 1);
@@ -2840,4 +2840,391 @@ fn model_page_tokens_bind_owner_and_fail_closed_after_eviction() {
         store.page_slots(&owner, "page_token_00001").is_none(),
         "evicted page token fails closed"
     );
+}
+
+fn growing_model_options(
+    initial_count: usize,
+    updated_count: usize,
+    updated_current: &str,
+) -> (Vec<String>, String) {
+    let make = |count: usize, current: &str| {
+        let pairs = (0..count)
+            .map(|index| (format!("m{index}"), format!("Choice {index}")))
+            .collect::<Vec<_>>();
+        let choice_value = Value::Array(
+            pairs
+                .iter()
+                .map(|(value, name)| json!({ "value": value, "name": name }))
+                .collect(),
+        );
+        select_option("model", "Model", "model", current, choice_value)
+    };
+    let initial = make(initial_count, "m0");
+    let updated = make(updated_count, updated_current);
+    let set_result = Value::Array(vec![serde_json::from_str::<Value>(&updated).unwrap()]).to_string();
+    (vec![initial], set_result)
+}
+
+fn model_page_token(card: &Value) -> String {
+    card_buttons(card)
+        .into_iter()
+        .find_map(|button| button["value"]["picker_page_token"].as_str().map(str::to_string))
+        .expect("multi-page model card carries a page token")
+}
+
+fn model_page_position(card: &Value) -> (usize, usize) {
+    let text = card_text(card);
+    let rest = text
+        .split("（第 ")
+        .nth(1)
+        .expect("card carries a page position")
+        .split(" 页）")
+        .next()
+        .expect("page position closes");
+    let (current, total) = rest.split_once(" / ").expect("page position has a total");
+    (
+        current.parse().expect("current page number"),
+        total.parse().expect("total page number"),
+    )
+}
+
+fn first_model_option_value(card: &Value) -> Value {
+    card_buttons(card)
+        .into_iter()
+        .find_map(|button| {
+            let value = &button["value"];
+            (value["action"] == "model"
+                && value["value"]
+                    .as_str()
+                    .is_some_and(|picked| picked.starts_with('m')))
+            .then(|| value.clone())
+        })
+        .expect("model option button")
+}
+
+async fn reply_cards_with_hint(platform: &RecordingPlatform, hint: &str) -> usize {
+    platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|call| match call {
+            PlatformCall::ReplyCard { card, .. } => card_text(card).contains(hint),
+            _ => false,
+        })
+        .count()
+}
+
+async fn update_count_for(platform: &RecordingPlatform, target: &str) -> usize {
+    platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|call| matches!(call, PlatformCall::UpdateMessage { message_id, .. } if message_id == target))
+        .count()
+}
+
+#[tokio::test]
+async fn failed_model_growth_page_retries_and_ambiguous_growth_is_not_duplicated() {
+    let owner = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
+    let (options, set_result) = growing_model_options(60, 160, "m159");
+
+    // Definite failure on the first growth page: it stays retryable while the
+    // remaining growth pages land.
+    {
+        let mut args = config_args(&options);
+        args.extend([arg("--config-set-result"), set_result.clone()]);
+        let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+        platform.given_reply_id("msg_retry_page_0");
+        platform.given_reply_id("msg_retry_page_1");
+        send_command(&app, "/model", "msg_model_retry_root").await;
+        let cards = platform.replied_cards().await;
+        let initial_pages = cards.len();
+        assert_eq!(initial_pages, 2, "60 initial choices span 2 cards");
+        let token = model_page_token(&cards[0]);
+        let clicked = first_model_option_value(&cards[0]);
+        for index in 0..20 {
+            platform.given_reply_id(&format!("msg_retry_growth_{index}"));
+        }
+        platform.given_reply_card_outcome(crate::bridge::test_support::ReplyOutcome::Refused(429));
+        let ack = app
+            .host_action_on_message(clicked, "msg_retry_page_0")
+            .await
+            .expect("growth pick acks");
+        let clicked_card = ack.card.expect("fast ack returns clicked page");
+        let (_, updated_pages) = model_page_position(&clicked_card);
+        assert_eq!(updated_pages, 4, "160 updated choices span 4 cards");
+        let failed_hint = format!("（第 {} / {} 页）", initial_pages + 1, updated_pages);
+        let next_hint = format!("（第 {} / {} 页）", initial_pages + 2, updated_pages);
+        wait_until(
+            "first growth page retryable and remaining growth tracked",
+            || async {
+                let slots = app.picker_choices.page_slots(&owner, &token)?;
+                (slots.len() == updated_pages
+                    && matches!(
+                        slots.get(initial_pages),
+                        Some(crate::bridge::picker_choices::PickerPageSlot::Missing)
+                    )
+                    && slots.iter().skip(initial_pages + 1).all(|slot| {
+                        matches!(slot, crate::bridge::picker_choices::PickerPageSlot::Written(_))
+                    }))
+                .then_some(())
+            },
+        )
+        .await;
+        assert_eq!(
+            reply_cards_with_hint(&platform, &failed_hint).await,
+            0,
+            "the definite failure did not post the failed growth page"
+        );
+        assert_eq!(reply_cards_with_hint(&platform, &next_hint).await, 1);
+
+        let retry_click = first_model_option_value(&clicked_card);
+        app.host_action_on_message(retry_click, "msg_retry_page_0")
+            .await
+            .expect("retry click acks");
+        wait_until("failed growth page retried and tracked", || async {
+            let slots = app.picker_choices.page_slots(&owner, &token)?;
+            matches!(
+                slots.get(initial_pages),
+                Some(crate::bridge::picker_choices::PickerPageSlot::Written(_))
+            )
+            .then_some(())
+        })
+        .await;
+        assert_eq!(
+            reply_cards_with_hint(&platform, &failed_hint).await,
+            1,
+            "the next click retries the failed page exactly once"
+        );
+        assert_eq!(reply_cards_with_hint(&platform, &next_hint).await, 1);
+
+        let updates_before = update_count_for(&platform, "msg_retry_page_1").await;
+        let third_click = first_model_option_value(&clicked_card);
+        app.host_action_on_message(third_click, "msg_retry_page_0")
+            .await
+            .expect("tracked deck click acks");
+        wait_until("third refresh patches sibling", || async {
+            (update_count_for(&platform, "msg_retry_page_1").await > updates_before).then_some(())
+        })
+        .await;
+        assert_eq!(
+            reply_cards_with_hint(&platform, &failed_hint).await,
+            1,
+            "tracked growth page is never reposted"
+        );
+        assert_eq!(reply_cards_with_hint(&platform, &next_hint).await, 1);
+        let _ = fake;
+    }
+
+    // Accepted-but-lost growth page is ambiguous: never reposted on a later click.
+    {
+        let mut args = config_args(&options);
+        args.extend([arg("--config-set-result"), set_result]);
+        let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+        platform.given_reply_id("msg_ambig_page_0");
+        platform.given_reply_id("msg_ambig_page_1");
+        send_command(&app, "/model", "msg_model_ambig_root").await;
+        let cards = platform.replied_cards().await;
+        let initial_pages = cards.len();
+        assert_eq!(initial_pages, 2);
+        let token = model_page_token(&cards[0]);
+        let clicked = first_model_option_value(&cards[0]);
+        for index in 0..20 {
+            platform.given_reply_id(&format!("msg_ambig_growth_{index}"));
+        }
+        platform.given_reply_card_outcome(crate::bridge::test_support::ReplyOutcome::AfterSend);
+        let ack = app
+            .host_action_on_message(clicked, "msg_ambig_page_0")
+            .await
+            .expect("ambiguous growth pick acks");
+        let clicked_card = ack.card.expect("fast ack returns clicked page");
+        let (_, updated_pages) = model_page_position(&clicked_card);
+        assert_eq!(updated_pages, 4);
+        let ambiguous_hint = format!("（第 {} / {} 页）", initial_pages + 1, updated_pages);
+        let next_hint = format!("（第 {} / {} 页）", initial_pages + 2, updated_pages);
+        wait_until("ambiguous growth page and remaining tracked", || async {
+            let slots = app.picker_choices.page_slots(&owner, &token)?;
+            (matches!(
+                slots.get(initial_pages),
+                Some(crate::bridge::picker_choices::PickerPageSlot::Ambiguous)
+            ) && slots
+                .iter()
+                .skip(initial_pages + 1)
+                .all(|slot| matches!(slot, crate::bridge::picker_choices::PickerPageSlot::Written(_))))
+            .then_some(())
+        })
+        .await;
+        assert_eq!(reply_cards_with_hint(&platform, &ambiguous_hint).await, 1);
+        assert_eq!(reply_cards_with_hint(&platform, &next_hint).await, 1);
+
+        let updates_before = update_count_for(&platform, "msg_ambig_page_1").await;
+        let next_click = first_model_option_value(&clicked_card);
+        app.host_action_on_message(next_click, "msg_ambig_page_0")
+            .await
+            .expect("click after ambiguous growth acks");
+        wait_until("click patches sibling", || async {
+            (update_count_for(&platform, "msg_ambig_page_1").await > updates_before).then_some(())
+        })
+        .await;
+        assert_eq!(
+            reply_cards_with_hint(&platform, &ambiguous_hint).await,
+            1,
+            "ambiguous growth page is not duplicated"
+        );
+        assert_eq!(reply_cards_with_hint(&platform, &next_hint).await, 1);
+        let slots = app.picker_choices.page_slots(&owner, &token).unwrap();
+        assert!(matches!(
+            slots.get(initial_pages),
+            Some(crate::bridge::picker_choices::PickerPageSlot::Ambiguous)
+        ));
+        let _ = fake;
+    }
+}
+
+#[tokio::test]
+async fn overlapping_model_clicks_share_growth_reservations_without_duplicate_pages() {
+    let owner = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
+    let (options, set_result) = growing_model_options(60, 160, "m159");
+    let mut args = config_args(&options);
+    args.extend([arg("--config-set-result"), set_result]);
+    let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+    platform.given_reply_id("msg_overlap_page_0");
+    platform.given_reply_id("msg_overlap_page_1");
+    send_command(&app, "/model", "msg_model_overlap_root").await;
+    let cards = platform.replied_cards().await;
+    let initial_pages = cards.len();
+    assert_eq!(initial_pages, 2);
+    let token = model_page_token(&cards[0]);
+    platform.given_reply_id("msg_overlap_growth_0");
+    platform.given_reply_id("msg_overlap_growth_1");
+
+    let (entered, release) = platform.pause("update", "msg_overlap_page_1");
+    let first_click = first_model_option_value(&cards[0]);
+    let first_ack = tokio::time::timeout(
+        Duration::from_secs(2),
+        app.host_action_on_message(first_click, "msg_overlap_page_0"),
+    )
+    .await
+    .expect("first overlapping click returns promptly")
+    .expect("first click acks")
+    .card
+    .expect("first ack card");
+    assert_picker_card_fits(&first_ack);
+    assert_eq!(model_page_token(&first_ack), token);
+    let (_, updated_pages) = model_page_position(&first_ack);
+    assert_eq!(updated_pages, 4);
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("first refresh parks on the sibling patch");
+
+    let second_click = first_model_option_value(&cards[1]);
+    let second_ack = tokio::time::timeout(
+        Duration::from_secs(2),
+        app.host_action_on_message(second_click, "msg_overlap_page_1"),
+    )
+    .await
+    .expect("second overlapping click returns promptly")
+    .expect("second click acks")
+    .card
+    .expect("second ack card");
+    assert_picker_card_fits(&second_ack);
+    assert_eq!(model_page_token(&second_ack), token);
+    assert_eq!(model_page_position(&second_ack), (2, updated_pages));
+    let first_growth_hint = format!("（第 {} / {} 页）", initial_pages + 1, updated_pages);
+    let second_growth_hint = format!("（第 {} / {} 页）", initial_pages + 2, updated_pages);
+    assert_eq!(
+        reply_cards_with_hint(&platform, &first_growth_hint).await,
+        0,
+        "overlap arrives before the first growth send starts"
+    );
+
+    release.notify_one();
+    wait_until("all page slots tracked once", || async {
+        let slots = app.picker_choices.page_slots(&owner, &token)?;
+        (slots.len() == updated_pages
+            && matches!(&slots[0], crate::bridge::picker_choices::PickerPageSlot::Written(id) if id == "msg_overlap_page_0")
+            && matches!(&slots[1], crate::bridge::picker_choices::PickerPageSlot::Written(id) if id == "msg_overlap_page_1")
+            && matches!(&slots[2], crate::bridge::picker_choices::PickerPageSlot::Written(id) if id == "msg_overlap_growth_0")
+            && matches!(&slots[3], crate::bridge::picker_choices::PickerPageSlot::Written(id) if id == "msg_overlap_growth_1"))
+        .then_some(())
+    })
+    .await;
+    wait_until("newest refresh patches the growth page", || async {
+        platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .any(|call| match call {
+                PlatformCall::UpdateMessage { message_id, card } if message_id == "msg_overlap_growth_0" => {
+                    card_text(card).contains(&first_growth_hint)
+                }
+                _ => false,
+            })
+            .then_some(())
+    })
+    .await;
+    assert_eq!(
+        reply_cards_with_hint(&platform, &first_growth_hint).await,
+        1,
+        "first growth page is posted exactly once across overlapping clicks"
+    );
+    assert_eq!(
+        reply_cards_with_hint(&platform, &second_growth_hint).await,
+        1,
+        "second growth page is posted exactly once across overlapping clicks"
+    );
+    let growth_card = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .find_map(|call| match call {
+            PlatformCall::ReplyCard { card, .. } if card_text(card).contains(&first_growth_hint) => {
+                Some(card.clone())
+            }
+            _ => None,
+        })
+        .expect("posted growth page card");
+    assert_eq!(model_page_token(&growth_card), token);
+    let updated_cards = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter_map(|call| match call {
+            PlatformCall::UpdateMessage { card, .. } => Some(card.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        updated_cards.iter().all(|card| model_page_token(card) == token),
+        "every refreshed page carries the single shared page token"
+    );
+
+    let later_click = first_model_option_value(&growth_card);
+    let writes_before = request_count(&fake, "session/set_config_option");
+    let later_ack = tokio::time::timeout(
+        Duration::from_secs(2),
+        app.host_action_on_message(later_click, "msg_overlap_growth_0"),
+    )
+    .await
+    .expect("grown card click returns promptly")
+    .expect("grown card click acks")
+    .card
+    .expect("grown card ack");
+    assert_picker_card_fits(&later_ack);
+    let later_text = card_text(&later_ack);
+    assert!(
+        later_text.contains(&first_growth_hint) && !later_text.contains("过期"),
+        "grown page card remains live after the overlapping refresh: {later_text}"
+    );
+    wait_until("grown page click writes the model option", || async {
+        (request_count(&fake, "session/set_config_option") > writes_before).then_some(())
+    })
+    .await;
+    assert_eq!(reply_cards_with_hint(&platform, &first_growth_hint).await, 1);
+    assert_eq!(reply_cards_with_hint(&platform, &second_growth_hint).await, 1);
 }

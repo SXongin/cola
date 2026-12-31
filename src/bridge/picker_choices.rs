@@ -1,12 +1,8 @@
-//! Process-local registry for oversized picker callbacks (`/model`, `/agent`).
-//!
-//! Normal bounded option values stay inline in the button payload. An
-//! agent-supplied option value or level that would exceed the card budget is
-//! stored here under a short per-build token and choice key, so the card can
-//! stay tiny while a click still resolves the exact original target.
+//! Process-local registry for oversized picker callbacks (`/model`, `/agent`)
+//! and tracked multi-card model page sets.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::config::ThreadKey;
 use crate::feishu::card::picker::{PickerChoiceTarget, PickerChoices};
@@ -19,9 +15,34 @@ struct StoredPickerSet {
     choices: HashMap<String, PickerChoiceTarget>,
 }
 
+/// The lifecycle of one model page slot: `Missing` is retryable, `InFlight`
+/// is reserved by one action, `Ambiguous` may have landed and must not be
+/// reposted, and `Written` carries the exact sent message id for that page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PickerPageSlot {
+    Missing,
+    InFlight,
+    Ambiguous,
+    Written(String),
+}
+
+impl PickerPageSlot {
+    pub(crate) fn written_id(&self) -> Option<&str> {
+        match self {
+            Self::Written(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
 struct StoredPickerPages {
     owner: ThreadKey,
-    slots: Vec<Option<String>>,
+    slots: Vec<PickerPageSlot>,
+    latest_action: u64,
+    /// Rebuilt cards of the latest refresh for this page set, so a superseded
+    /// action finishing a reserved growth send still uses the newest content.
+    latest_cards: Option<Vec<serde_json::Value>>,
+    lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -30,11 +51,22 @@ struct State {
     order: VecDeque<String>,
     pages: HashMap<String, StoredPickerPages>,
     page_order: VecDeque<String>,
+    active_pages: HashMap<ThreadKey, String>,
+    next_action: u64,
 }
 
 #[derive(Default)]
 pub(crate) struct PickerChoiceStore {
     state: Mutex<State>,
+}
+
+pub(crate) struct ModelPageClaim {
+    pub(crate) token: Option<String>,
+    pub(crate) action_seq: u64,
+    /// Page indices this action reserved `InFlight` from `Missing` and must
+    /// post or retry. Existing `InFlight` reservations belong to an earlier
+    /// action and are never claimed twice.
+    pub(crate) growth_pages: Vec<usize>,
 }
 
 impl PickerChoiceStore {
@@ -85,7 +117,19 @@ impl PickerChoiceStore {
         set.choices.get(choice_key).cloned()
     }
 
-    /// Register one multi-card model page set before its pages are sent.
+    fn prune_pages(state: &mut State) {
+        while state.page_order.len() > MAX_TRACKED_PAGE_SETS {
+            if let Some(evicted) = state.page_order.pop_front() {
+                state.pages.remove(&evicted);
+                state
+                    .active_pages
+                    .retain(|_, token| token.as_str() != evicted.as_str());
+            }
+        }
+    }
+
+    /// Register one multi-card model page set before its pages are sent. All
+    /// slots start reserved `InFlight` and complete as each page lands.
     pub(crate) fn register_pages(&self, owner: &ThreadKey, token: &str, page_count: usize) {
         let mut state = self.state.lock().expect("picker choices");
         if !state.pages.contains_key(token) {
@@ -95,39 +139,157 @@ impl PickerChoiceStore {
             token.to_string(),
             StoredPickerPages {
                 owner: owner.clone(),
-                slots: vec![None; page_count],
+                slots: vec![PickerPageSlot::InFlight; page_count],
+                latest_action: 0,
+                latest_cards: None,
+                lock: Arc::new(tokio::sync::Mutex::new(())),
             },
         );
-        while state.page_order.len() > MAX_TRACKED_PAGE_SETS {
-            if let Some(evicted) = state.page_order.pop_front() {
-                state.pages.remove(&evicted);
-            }
-        }
+        state.active_pages.insert(owner.clone(), token.to_string());
+        Self::prune_pages(&mut state);
     }
 
-    /// Register a rebuilt page set against already-tracked existing messages,
-    /// so patched cards carry the new token and later clicks patch the right
-    /// pages without new posts.
-    pub(crate) fn register_page_slots(&self, owner: &ThreadKey, token: &str, slots: Vec<Option<String>>) {
+    /// Begin one model refresh for an owner. Reuses the active page set/token
+    /// for that Chat/Topic, inherits its slot states (including `InFlight` and
+    /// `Ambiguous` reservations), and reserves every retryable/needed page
+    /// slot `InFlight` so overlapping clicks can never claim the same growth
+    /// page twice.
+    pub(crate) fn claim_model_refresh(
+        &self,
+        owner: &ThreadKey,
+        requested_token: Option<&str>,
+        clicked_token: Option<&str>,
+        open_message_id: Option<&str>,
+        clicked_page: usize,
+        card_count: usize,
+    ) -> ModelPageClaim {
         let mut state = self.state.lock().expect("picker choices");
-        if !state.pages.contains_key(token) {
-            state.page_order.push_back(token.to_string());
+        state.next_action += 1;
+        let action_seq = state.next_action;
+        let active = state
+            .active_pages
+            .get(owner)
+            .cloned()
+            .filter(|token| state.pages.get(token).is_some_and(|pages| pages.owner == *owner));
+        let clicked = clicked_token
+            .filter(|token| state.pages.get(*token).is_some_and(|pages| pages.owner == *owner))
+            .map(str::to_string);
+        let base_token = active.or(clicked);
+        let token = base_token.or_else(|| {
+            (card_count > 1)
+                .then(|| requested_token.map(str::to_string))
+                .flatten()
+        });
+        let Some(token) = token else {
+            return ModelPageClaim {
+                token: None,
+                action_seq,
+                growth_pages: Vec::new(),
+            };
+        };
+        if !state.pages.contains_key(&token) {
+            state.page_order.push_back(token.clone());
+            state.pages.insert(
+                token.clone(),
+                StoredPickerPages {
+                    owner: owner.clone(),
+                    slots: Vec::new(),
+                    latest_action: 0,
+                    latest_cards: None,
+                    lock: Arc::new(tokio::sync::Mutex::new(())),
+                },
+            );
         }
-        state.pages.insert(
-            token.to_string(),
-            StoredPickerPages {
-                owner: owner.clone(),
-                slots,
-            },
-        );
-        while state.page_order.len() > MAX_TRACKED_PAGE_SETS {
-            if let Some(evicted) = state.page_order.pop_front() {
-                state.pages.remove(&evicted);
+        let old_slots = state
+            .pages
+            .get(&token)
+            .map(|pages| pages.slots.clone())
+            .unwrap_or_default();
+        let slot_len = old_slots.len().max(card_count);
+        let mut slots = vec![PickerPageSlot::Missing; slot_len];
+        for (index, slot) in old_slots.into_iter().enumerate() {
+            slots[index] = slot;
+        }
+        if let Some(id) = open_message_id
+            && clicked_page < slot_len
+        {
+            let old_index = slots.iter().position(|slot| slot.written_id() == Some(id));
+            let previous = slots[clicked_page].clone();
+            if let Some(old_index) = old_index
+                && old_index != clicked_page
+                && let PickerPageSlot::Written(other) = previous
+                && other != id
+            {
+                slots[old_index] = PickerPageSlot::Written(other);
             }
+            slots[clicked_page] = PickerPageSlot::Written(id.to_string());
+        }
+        let mut growth_pages = Vec::new();
+        for (index, slot) in slots.iter_mut().enumerate().take(card_count) {
+            if matches!(slot, PickerPageSlot::Missing) {
+                *slot = PickerPageSlot::InFlight;
+                growth_pages.push(index);
+            }
+        }
+        let pages = state.pages.get_mut(&token).expect("page set ensured");
+        pages.owner = owner.clone();
+        pages.slots = slots;
+        pages.latest_action = action_seq;
+        pages.latest_cards = None;
+        state.active_pages.insert(owner.clone(), token.clone());
+        Self::prune_pages(&mut state);
+        ModelPageClaim {
+            token: Some(token),
+            action_seq,
+            growth_pages,
         }
     }
 
-    /// Record one sent page's message id at its page index.
+    /// Publish the latest rebuilt cards for a page set while `action_seq` is
+    /// still its newest refresh.
+    pub(crate) fn set_latest_model_cards(
+        &self,
+        owner: &ThreadKey,
+        token: &str,
+        action_seq: u64,
+        cards: Vec<serde_json::Value>,
+    ) -> bool {
+        let mut state = self.state.lock().expect("picker choices");
+        let Some(set) = state.pages.get_mut(token) else {
+            return false;
+        };
+        if set.owner != *owner || set.latest_action != action_seq {
+            return false;
+        }
+        set.latest_cards = Some(cards);
+        true
+    }
+
+    /// The latest rebuilt card for one page index, if a newer render exists.
+    pub(crate) fn latest_model_page(
+        &self,
+        owner: &ThreadKey,
+        token: &str,
+        index: usize,
+    ) -> Option<serde_json::Value> {
+        let state = self.state.lock().expect("picker choices");
+        let set = state.pages.get(token)?;
+        (set.owner == *owner)
+            .then(|| set.latest_cards.as_ref()?.get(index).cloned())
+            .flatten()
+    }
+
+    /// How many pages the latest rebuilt render has for a tracked page set.
+    pub(crate) fn latest_model_page_count(&self, owner: &ThreadKey, token: &str) -> Option<usize> {
+        let state = self.state.lock().expect("picker choices");
+        let set = state.pages.get(token)?;
+        (set.owner == *owner)
+            .then(|| set.latest_cards.as_ref().map(Vec::len))
+            .flatten()
+    }
+
+    /// Record one sent page's message id at its exact page index. A settled
+    /// `Ambiguous` slot is never overwritten.
     pub(crate) fn complete_page(
         &self,
         owner: &ThreadKey,
@@ -143,22 +305,81 @@ impl PickerChoiceStore {
             return false;
         }
         if set.slots.len() <= index {
-            set.slots.resize(index + 1, None);
+            set.slots.resize(index + 1, PickerPageSlot::Missing);
         }
-        if set.slots[index].is_some() {
+        if matches!(
+            set.slots[index],
+            PickerPageSlot::Written(_) | PickerPageSlot::Ambiguous
+        ) {
             return false;
         }
-        set.slots[index] = Some(message_id);
+        set.slots[index] = PickerPageSlot::Written(message_id);
         true
     }
 
-    /// The tracked message ids for a model page token, only for its owner.
-    pub(crate) fn page_slots(&self, owner: &ThreadKey, token: &str) -> Option<Vec<Option<String>>> {
+    /// Clear an `InFlight` growth reservation after a definite non-delivery so
+    /// a later click retries that exact page.
+    pub(crate) fn mark_page_missing(&self, owner: &ThreadKey, token: &str, index: usize) -> bool {
+        let mut state = self.state.lock().expect("picker choices");
+        let Some(set) = state.pages.get_mut(token) else {
+            return false;
+        };
+        if set.owner != *owner || index >= set.slots.len() {
+            return false;
+        }
+        if !matches!(
+            set.slots[index],
+            PickerPageSlot::InFlight | PickerPageSlot::Missing
+        ) {
+            return false;
+        }
+        set.slots[index] = PickerPageSlot::Missing;
+        true
+    }
+
+    /// Mark an `InFlight` send as accepted-but-lost/ambiguous so it is neither
+    /// reposted nor silently treated as written.
+    pub(crate) fn mark_page_ambiguous(&self, owner: &ThreadKey, token: &str, index: usize) -> bool {
+        let mut state = self.state.lock().expect("picker choices");
+        let Some(set) = state.pages.get_mut(token) else {
+            return false;
+        };
+        if set.owner != *owner || index >= set.slots.len() {
+            return false;
+        }
+        if !matches!(set.slots[index], PickerPageSlot::InFlight) {
+            return false;
+        }
+        set.slots[index] = PickerPageSlot::Ambiguous;
+        true
+    }
+
+    /// The tracked slots for a model page token, only for its owner.
+    pub(crate) fn page_slots(&self, owner: &ThreadKey, token: &str) -> Option<Vec<PickerPageSlot>> {
         let state = self.state.lock().expect("picker choices");
         let set = state.pages.get(token)?;
         if set.owner != *owner {
             return None;
         }
         Some(set.slots.clone())
+    }
+
+    /// The per-page-set serialization point for refresh application.
+    pub(crate) fn refresh_lock(&self, owner: &ThreadKey, token: &str) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        let state = self.state.lock().expect("picker choices");
+        let set = state.pages.get(token)?;
+        (set.owner == *owner).then(|| Arc::clone(&set.lock))
+    }
+
+    /// Whether `action_seq` is still the newest refresh for this owner/token.
+    pub(crate) fn is_latest_action(&self, owner: &ThreadKey, token: &str, action_seq: u64) -> bool {
+        let state = self.state.lock().expect("picker choices");
+        if state.active_pages.get(owner).map(String::as_str) != Some(token) {
+            return false;
+        }
+        state
+            .pages
+            .get(token)
+            .is_some_and(|set| set.owner == *owner && set.latest_action == action_seq)
     }
 }
