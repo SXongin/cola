@@ -186,9 +186,10 @@ impl feishu::Platform for RecordingPlatform {
                 self.fail_send_card
                     .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             }
-            return Err(crate::error::BridgeError::Feishu(
-                "simulated send_card failure".into(),
-            ));
+            return Err(crate::error::BridgeError::FeishuHttp {
+                status: 429,
+                detail: "simulated send_card failure".into(),
+            });
         }
         self.calls.lock().await.push(PlatformCall::SendCard {
             receive_id_type: receive_id_type.into(),

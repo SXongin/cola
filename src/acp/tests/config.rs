@@ -3228,3 +3228,323 @@ async fn overlapping_model_clicks_share_growth_reservations_without_duplicate_pa
     assert_eq!(reply_cards_with_hint(&platform, &first_growth_hint).await, 1);
     assert_eq!(reply_cards_with_hint(&platform, &second_growth_hint).await, 1);
 }
+
+#[tokio::test]
+async fn older_model_deck_refreshes_only_its_own_pages_and_never_corrupts_newer_deck() {
+    let owner = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
+    let (options, set_result) = growing_model_options(60, 60, "m59");
+    let mut args = config_args(&options);
+    args.extend([arg("--config-set-result"), set_result]);
+    let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+
+    platform.given_reply_id("msg_deck1_0");
+    platform.given_reply_id("msg_deck1_1");
+    send_command(&app, "/model", "msg_model_deck1_root").await;
+    let deck1 = platform.replied_cards().await;
+    assert_eq!(deck1.len(), 2);
+    let token1 = model_page_token(&deck1[0]);
+
+    platform.given_reply_id("msg_deck2_0");
+    platform.given_reply_id("msg_deck2_1");
+    send_command(&app, "/model", "msg_model_deck2_root").await;
+    let all = platform.replied_cards().await;
+    assert_eq!(all.len(), 4);
+    let deck2 = all[2..].to_vec();
+    let token2 = model_page_token(&deck2[0]);
+    assert_ne!(token1, token2, "each /model deck owns a distinct page token");
+    assert_eq!(
+        app.picker_choices.page_slots(&owner, &token1).unwrap(),
+        vec![
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_deck1_0".into()),
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_deck1_1".into()),
+        ]
+    );
+    assert_eq!(
+        app.picker_choices.page_slots(&owner, &token2).unwrap(),
+        vec![
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_deck2_0".into()),
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_deck2_1".into()),
+        ]
+    );
+
+    let old_deck_click = first_model_option_value(&deck1[0]);
+    let old_ack = app
+        .host_action_on_message(old_deck_click, "msg_deck1_0")
+        .await
+        .expect("old deck click acks")
+        .card
+        .expect("old deck ack card");
+    assert_picker_card_fits(&old_ack);
+    assert_eq!(
+        model_page_token(&old_ack),
+        token1,
+        "old deck refresh keeps its own token"
+    );
+    assert_eq!(model_page_position(&old_ack), (1, 2));
+    wait_until("old deck sibling page patched", || async {
+        (update_count_for(&platform, "msg_deck1_1").await > 0).then_some(())
+    })
+    .await;
+    assert!(
+        platform.calls.lock().await.iter().all(|call| !matches!(
+            call,
+            PlatformCall::UpdateMessage { message_id, .. }
+                if message_id == "msg_deck2_0" || message_id == "msg_deck2_1"
+        )),
+        "refreshing the old deck must not patch any newer-deck message"
+    );
+    assert_eq!(
+        app.picker_choices.page_slots(&owner, &token1).unwrap(),
+        vec![
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_deck1_0".into()),
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_deck1_1".into()),
+        ],
+        "old deck slots are preserved"
+    );
+    assert_eq!(
+        app.picker_choices.page_slots(&owner, &token2).unwrap(),
+        vec![
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_deck2_0".into()),
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_deck2_1".into()),
+        ],
+        "newer deck slots are not overwritten"
+    );
+
+    let newer_deck_click = first_model_option_value(&deck2[1]);
+    let newer_ack = app
+        .host_action_on_message(newer_deck_click, "msg_deck2_1")
+        .await
+        .expect("newer deck click acks")
+        .card
+        .expect("newer deck ack card");
+    assert_picker_card_fits(&newer_ack);
+    assert_eq!(model_page_token(&newer_ack), token2);
+    assert_eq!(model_page_position(&newer_ack), (2, 2));
+    wait_until("newer deck sibling page patched", || async {
+        (update_count_for(&platform, "msg_deck2_0").await > 0).then_some(())
+    })
+    .await;
+    assert_eq!(
+        app.picker_choices.page_slots(&owner, &token1).unwrap(),
+        vec![
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_deck1_0".into()),
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_deck1_1".into()),
+        ]
+    );
+    assert_eq!(
+        app.picker_choices.page_slots(&owner, &token2).unwrap(),
+        vec![
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_deck2_0".into()),
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_deck2_1".into()),
+        ]
+    );
+    let _ = fake;
+}
+
+#[tokio::test]
+async fn old_single_page_model_card_does_not_displace_active_multi_page_deck_slot() {
+    let owner = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
+    let (_multi_options, multi_result) = growing_model_options(160, 160, "m159");
+    let single = select_option(
+        "model",
+        "Model",
+        "model",
+        "m0",
+        choices(&[("m0", "M0"), ("m1", "M1")]),
+    );
+    let mut args = config_args(&[single]);
+    args.extend([arg("--config-set-result"), multi_result]);
+    let (fake, app, platform, session_id, project) = acp_bridge_app(&args).await;
+    platform.given_reply_id("msg_old_single");
+    send_command(&app, "/model", "msg_model_single_root").await;
+    let old_cards = platform.replied_cards().await;
+    assert_eq!(old_cards.len(), 1);
+    let old_card = old_cards[0].clone();
+    assert!(
+        card_buttons(&old_card)
+            .iter()
+            .all(|button| button["value"].get("picker_page_token").is_none()),
+        "a single-page model card carries no page token"
+    );
+    let old_click = crate::bridge::test_support::card_button_by_label(&old_card, "M0")
+        .expect("old single-page option")["value"]
+        .clone();
+
+    app.client
+        .set_session_config_option(
+            &session_id,
+            "model",
+            &SessionConfigOptionValue::Select("m0".into()),
+            Some(&project),
+        )
+        .await
+        .expect("grow session options to a multi-page surface")
+        .expect("options returned");
+    for index in 0..4 {
+        platform.given_reply_id(&format!("msg_active_{index}"));
+    }
+    send_command(&app, "/model", "msg_model_multi_root").await;
+    let all = platform.replied_cards().await;
+    assert_eq!(all.len(), 5);
+    let active_cards = all[1..].to_vec();
+    let active_token = model_page_token(&active_cards[0]);
+    assert_eq!(
+        app.picker_choices.page_slots(&owner, &active_token).unwrap(),
+        vec![
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_active_0".into()),
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_active_1".into()),
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_active_2".into()),
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_active_3".into()),
+        ]
+    );
+    for index in 0..3 {
+        platform.given_reply_id(&format!("msg_old_growth_{index}"));
+    }
+    let old_ack = app
+        .host_action_on_message(old_click, "msg_old_single")
+        .await
+        .expect("old single-page click acks")
+        .card
+        .expect("old single-page click returns a card");
+    assert_picker_card_fits(&old_ack);
+    let old_token = model_page_token(&old_ack);
+    assert_ne!(
+        old_token, active_token,
+        "clicking an old single-page card starts its own deck, not the active one"
+    );
+    assert_eq!(
+        app.picker_choices.page_slots(&owner, &active_token).unwrap(),
+        vec![
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_active_0".into()),
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_active_1".into()),
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_active_2".into()),
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_active_3".into()),
+        ],
+        "the active multi-page deck keeps every one of its slots"
+    );
+    assert!(
+        platform.calls.lock().await.iter().all(|call| !matches!(
+            call,
+            PlatformCall::UpdateMessage { message_id, .. }
+                if message_id.starts_with("msg_active_")
+        )),
+        "the old single-page click must not patch the active deck's messages"
+    );
+
+    let active_click = first_model_option_value(&active_cards[1]);
+    let active_ack = app
+        .host_action_on_message(active_click, "msg_active_1")
+        .await
+        .expect("active deck remains clickable")
+        .card
+        .expect("active deck ack card");
+    assert_picker_card_fits(&active_ack);
+    assert_eq!(
+        model_page_token(&active_ack),
+        active_token,
+        "the active deck still resolves its own token"
+    );
+    assert_eq!(model_page_position(&active_ack), (2, 4));
+    wait_until("active deck refreshes its sibling pages", || async {
+        (update_count_for(&platform, "msg_active_0").await > 0).then_some(())
+    })
+    .await;
+    let _ = fake;
+}
+
+#[tokio::test]
+async fn failed_initial_model_page_slots_are_retryable_or_ambiguous_not_in_flight() {
+    let owner = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
+    let (options, set_result) = growing_model_options(60, 60, "m59");
+
+    // Definite initial page-2 failure: slot is Missing and a later click retries it.
+    {
+        let mut args = config_args(&options);
+        args.extend([arg("--config-set-result"), set_result.clone()]);
+        let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+        platform.given_reply_id("msg_init_fail_0");
+        platform.given_reply_id("msg_init_fail_1");
+        platform.given_reply_card_outcome(crate::bridge::test_support::ReplyOutcome::Lands);
+        platform.given_reply_card_outcome(crate::bridge::test_support::ReplyOutcome::Refused(429));
+        send_command(&app, "/model", "msg_model_init_fail_root").await;
+        let cards = platform.replied_cards().await;
+        assert_eq!(cards.len(), 1, "only page 1 of the initial deck lands");
+        let token = model_page_token(&cards[0]);
+        assert_eq!(
+            app.picker_choices.page_slots(&owner, &token).unwrap(),
+            vec![
+                crate::bridge::picker_choices::PickerPageSlot::Written("msg_init_fail_0".into()),
+                crate::bridge::picker_choices::PickerPageSlot::Missing,
+            ],
+            "a definite initial page failure is retryable Missing, never InFlight"
+        );
+        platform.given_reply_id("msg_init_retry_page_1");
+        let click = first_model_option_value(&cards[0]);
+        app.host_action_on_message(click, "msg_init_fail_0")
+            .await
+            .expect("click on the sent initial page acks");
+        wait_until("failed initial page retried and tracked", || async {
+            let slots = app.picker_choices.page_slots(&owner, &token)?;
+            matches!(
+                slots.get(1),
+                Some(crate::bridge::picker_choices::PickerPageSlot::Written(id))
+                    if id == "msg_init_retry_page_1"
+            )
+            .then_some(())
+        })
+        .await;
+        let hint = format!("（第 2 / {} 页）", initial_total_page_hint(&cards[0]));
+        assert_eq!(reply_cards_with_hint(&platform, &hint).await, 1);
+        let _ = fake;
+    }
+
+    // Accepted-but-lost initial page-2 failure: slot is Ambiguous and never reposted.
+    {
+        let mut args = config_args(&options);
+        args.extend([arg("--config-set-result"), set_result]);
+        let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+        platform.given_reply_id("msg_init_ambig_0");
+        platform.given_reply_id("msg_init_ambig_1");
+        platform.given_reply_card_outcome(crate::bridge::test_support::ReplyOutcome::Lands);
+        platform.given_reply_card_outcome(crate::bridge::test_support::ReplyOutcome::AfterSend);
+        send_command(&app, "/model", "msg_model_init_ambig_root").await;
+        let cards = platform.replied_cards().await;
+        let sent_page = cards
+            .iter()
+            .find(|card| model_page_position(card).0 == 1)
+            .expect("initial page 1 card");
+        let token = model_page_token(sent_page);
+        assert_eq!(
+            app.picker_choices.page_slots(&owner, &token).unwrap(),
+            vec![
+                crate::bridge::picker_choices::PickerPageSlot::Written("msg_init_ambig_0".into()),
+                crate::bridge::picker_choices::PickerPageSlot::Ambiguous,
+            ],
+            "an accepted-but-lost initial page is Ambiguous, never InFlight"
+        );
+        let hint = format!("（第 2 / {} 页）", model_page_position(sent_page).1);
+        assert_eq!(reply_cards_with_hint(&platform, &hint).await, 1);
+        let click = first_model_option_value(sent_page);
+        app.host_action_on_message(click, "msg_init_ambig_0")
+            .await
+            .expect("click after ambiguous initial page acks");
+        wait_until("click writes the model option", || async {
+            (request_count(&fake, "session/set_config_option") > 0).then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            reply_cards_with_hint(&platform, &hint).await,
+            1,
+            "ambiguous initial page is not reposted"
+        );
+        assert!(matches!(
+            app.picker_choices.page_slots(&owner, &token).unwrap().get(1),
+            Some(crate::bridge::picker_choices::PickerPageSlot::Ambiguous)
+        ));
+    }
+}
+
+fn initial_total_page_hint(card: &Value) -> usize {
+    model_page_position(card).1
+}
