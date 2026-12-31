@@ -50,33 +50,12 @@ use super::request::{
 use super::session::{
     AcpSessionStore, CancelState, ListedAcpSession, PromptTimeoutOutcome, abandoned_session_error,
 };
-use super::transport::{
-    AcpProcess, AcpRequest, DEFAULT_REQUEST_TIMEOUT, NotificationHandler, RequestOrigins, WaitStep,
-};
+use super::transport::{AcpProcess, AcpRequest, NotificationHandler, RequestOrigins, WaitStep};
 
 /// How long `initialize` may take before the spawned agent is called wedged.
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long one `session/prompt` Turn may run before cola marks it failed.
-const PROMPT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// Per-client request budgets: short control RPCs, long streaming Turns and
-/// the bounded cancel grace a timed-out Turn gets before its session is abandoned.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct AcpTimeouts {
-    pub(crate) request: Duration,
-    pub(crate) prompt: Duration,
-    pub(crate) cancel_grace: Duration,
-}
-
-impl Default for AcpTimeouts {
-    fn default() -> Self {
-        Self {
-            request: DEFAULT_REQUEST_TIMEOUT,
-            prompt: PROMPT_TIMEOUT,
-            cancel_grace: Duration::from_secs(5),
-        }
-    }
-}
+pub(crate) use super::timeouts::AcpTimeouts;
 
 /// One initialized agent process and the identity it reported.
 pub(crate) struct AttachedAgent {
@@ -1394,9 +1373,18 @@ impl Backend for AcpClient {
                 });
             }
         };
-        self.sessions
-            .set_initial_config_options(&session_id, initial_options);
-        self.sessions.set_legacy_modes(&session_id, initial_modes);
+        if let Err(error) = self
+            .sessions
+            .set_initial_surfaces(&session_id, initial_options, initial_modes)
+        {
+            let note = self
+                .compensate_orphan_session(&process, &initialize, &wire_session_id)
+                .await;
+            return Err(match note {
+                Some(note) => with_note(error, &note),
+                None => error,
+            });
+        }
         Ok(Session {
             id: session_id,
             project_id: None,
@@ -1816,11 +1804,29 @@ impl Backend for AcpClient {
     }
 
     async fn list_agents_for_session(&self, session_id: Option<&str>) -> Vec<AgentInfo> {
+        self.agents_for_session(session_id).await.unwrap_or_else(|error| {
+            tracing::warn!("ACP agent list read failed: {error}");
+            Vec::new()
+        })
+    }
+
+    async fn try_list_agents_for_session(&self, session_id: Option<&str>) -> BridgeResult<Vec<AgentInfo>> {
         self.agents_for_session(session_id).await
     }
 
     async fn session_agent(&self, session_id: &str) -> Option<String> {
+        self.agent_for_session(session_id).await.unwrap_or_else(|error| {
+            tracing::warn!("ACP current agent read failed: {error}");
+            None
+        })
+    }
+
+    async fn try_session_agent(&self, session_id: &str) -> BridgeResult<Option<String>> {
         self.agent_for_session(session_id).await
+    }
+
+    async fn default_agent_for_session(&self, session_id: &str) -> BridgeResult<Option<String>> {
+        self.default_agent_mode_for_session(session_id).await
     }
 
     fn switches_agent_on_pick(&self) -> bool {
@@ -1881,6 +1887,10 @@ impl Backend for AcpClient {
                 ModelSurface::default()
             }
         }
+    }
+
+    async fn try_model_surface(&self, query: ModelSurfaceQuery<'_>) -> BridgeResult<ModelSurface> {
+        self.model_surface_for(query).await
     }
 
     async fn switch_session_agent(&self, session_id: &str, agent: &str) -> BridgeResult<()> {

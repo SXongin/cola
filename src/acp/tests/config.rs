@@ -2123,3 +2123,386 @@ async fn oversized_agent_option_cards_fit_and_click_writes_exact_value() {
         }
     }
 }
+
+#[tokio::test]
+async fn agent_reset_uses_recorded_config_mode_default_not_first_choice() {
+    let options = vec![select_option(
+        "mode",
+        "Mode",
+        "mode",
+        "second",
+        choices(&[("first", "First"), ("second", "Second")]),
+    )];
+    let (fake, app, platform, session_id, _project) = acp_bridge_app(&config_args(&options)).await;
+    send_command(&app, "/agent --reset", "msg_reset_default").await;
+    wait_until("reset writes recorded default second", || async {
+        fake.requests()
+            .into_iter()
+            .any(|(method, request)| {
+                method == "session/set_config_option"
+                    && request["params"]["configId"] == "mode"
+                    && request["params"]["value"] == "second"
+            })
+            .then_some(())
+    })
+    .await;
+    let writes = fake
+        .requests()
+        .into_iter()
+        .filter(|(method, request)| {
+            method == "session/set_config_option" && request["params"]["configId"] == "mode"
+        })
+        .map(|(_, request)| {
+            request["params"]["value"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        writes,
+        vec!["second".to_string()],
+        "reset must target the recorded server default, not options[0]"
+    );
+    assert_eq!(
+        Backend::try_session_agent(&*app.client, &session_id)
+            .await
+            .expect("agent read")
+            .as_deref(),
+        Some("Second")
+    );
+    assert!(
+        platform.texts().await.iter().all(|text| !text.contains("first")),
+        "no first-option write was attempted"
+    );
+}
+
+#[tokio::test]
+async fn agent_reset_uses_recorded_legacy_default_not_first_mode() {
+    let modes = json!({
+        "currentModeId": "second",
+        "availableModes": [
+            { "id": "first", "name": "First" },
+            { "id": "second", "name": "Second" }
+        ],
+    });
+    let args = vec![arg("--config-modes"), modes.to_string()];
+    let (fake, app, _platform, session_id, _project) = acp_bridge_app(&args).await;
+    send_command(&app, "/agent --reset", "msg_reset_legacy_default").await;
+    wait_until("legacy reset writes recorded default second", || async {
+        fake.requests()
+            .into_iter()
+            .any(|(method, request)| method == "session/set_mode" && request["params"]["modeId"] == "second")
+            .then_some(())
+    })
+    .await;
+    let writes = fake
+        .requests()
+        .into_iter()
+        .filter(|(method, _)| method == "session/set_mode")
+        .map(|(_, request)| {
+            request["params"]["modeId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        writes,
+        vec!["second".to_string()],
+        "legacy reset must target the recorded currentModeId default"
+    );
+    assert_eq!(
+        Backend::try_session_agent(&*app.client, &session_id)
+            .await
+            .expect("agent read")
+            .as_deref(),
+        Some("Second")
+    );
+}
+
+#[tokio::test]
+async fn persisted_restore_retains_recorded_default_mode() {
+    let first_options = vec![select_option(
+        "mode",
+        "Mode",
+        "mode",
+        "second",
+        choices(&[("first", "First"), ("second", "Second")]),
+    )];
+    let restored_options = vec![select_option(
+        "mode",
+        "Mode",
+        "mode",
+        "first",
+        choices(&[("first", "First"), ("second", "Second")]),
+    )];
+    let fake = FakeAcpAgent::new();
+    let session_file = fake.dir().join("acp_sessions.json");
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project = project.to_string_lossy().into_owned();
+    let first = persistent_client(&fake, &config_args(&first_options), &session_file);
+    let session_id = create_session(&first, &project).await;
+    let persisted = std::fs::read_to_string(&session_file).expect("persisted metadata");
+    assert!(
+        persisted.contains("\"default_mode\":\"second\""),
+        "default mode persists with session metadata: {persisted}"
+    );
+    first.detach(Duration::from_secs(1)).await;
+
+    let mut restored_args = config_args(&restored_options);
+    restored_args.push(arg("--load-session"));
+    let restarted = Arc::new(persistent_client(&fake, &restored_args, &session_file));
+    let (app, _platform) = cold_start_app(&fake, Arc::clone(&restarted));
+    seed_session(&app, &session_id, &project).await;
+    send_command(&app, "/agent --reset", "msg_reset_persisted").await;
+    wait_until("restored reset writes persisted default second", || async {
+        fake.requests()
+            .into_iter()
+            .any(|(method, request)| {
+                method == "session/set_config_option"
+                    && request["params"]["configId"] == "mode"
+                    && request["params"]["value"] == "second"
+            })
+            .then_some(())
+    })
+    .await;
+    let writes = fake
+        .requests()
+        .into_iter()
+        .filter(|(method, request)| {
+            method == "session/set_config_option" && request["params"]["configId"] == "mode"
+        })
+        .map(|(_, request)| {
+            request["params"]["value"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        writes,
+        vec!["second".to_string()],
+        "restore keeps the persisted default even when the restored currentValue differs"
+    );
+}
+
+#[tokio::test]
+async fn two_model_options_render_both_scopes_and_route_clicks_and_text() {
+    let options = vec![
+        select_option(
+            "model_primary",
+            "Primary Model",
+            "model",
+            "p1",
+            choices(&[("p1", "P1"), ("p2", "P2")]),
+        ),
+        grouped_option("model_secondary", "Secondary Model", "model", "low"),
+    ];
+    let (fake, app, platform, session_id, _project) = acp_bridge_app(&config_args(&options)).await;
+    assert!(
+        !Backend::session_supports_settings(&*app.client, Some(&session_id), None)
+            .await
+            .expect("settings support"),
+        "model-category options stay out of /settings"
+    );
+    let surface = Backend::try_model_surface(
+        &*app.client,
+        ModelSurfaceQuery {
+            session_id: Some(&session_id),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("model surface");
+    assert_eq!(surface.scopes.len(), 2, "both model options get scopes");
+    assert_eq!(
+        surface
+            .scopes
+            .iter()
+            .map(|scope| scope.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["model_primary", "model_secondary"]
+    );
+    assert!(
+        surface.scopes[0]
+            .intro
+            .as_deref()
+            .is_some_and(|intro| intro.contains("P1")),
+        "first scope shows its own current value"
+    );
+    assert!(
+        surface.scopes[1]
+            .intro
+            .as_deref()
+            .is_some_and(|intro| intro.contains("Low")),
+        "second scope shows its own current value"
+    );
+
+    send_command(&app, "/model", "msg_multiple_models").await;
+    let cards = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .rev()
+        .take_while(|call| matches!(call, PlatformCall::ReplyCard { .. }))
+        .filter_map(|call| match call {
+            PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let all_text = cards.iter().map(card_text).collect::<Vec<_>>().join("\n");
+    assert!(all_text.contains("Primary Model"), "{all_text}");
+    assert!(all_text.contains("Secondary Model"), "{all_text}");
+    let find_button = |label: &str| {
+        cards
+            .iter()
+            .find_map(|card| crate::bridge::test_support::card_button_by_label(card, label).cloned())
+            .unwrap_or_else(|| panic!("button {label} across rendered model cards"))
+    };
+    let primary = find_button("P2");
+    app.host_action(primary["value"].clone())
+        .await
+        .expect("primary model click acks");
+    wait_until("primary model option write", || async {
+        fake.requests()
+            .into_iter()
+            .any(|(method, request)| {
+                method == "session/set_config_option"
+                    && request["params"]["configId"] == "model_primary"
+                    && request["params"]["value"] == "p2"
+            })
+            .then_some(())
+    })
+    .await;
+    let secondary = find_button("High");
+    app.host_action(secondary["value"].clone())
+        .await
+        .expect("secondary model click acks");
+    wait_until("secondary model option write", || async {
+        fake.requests()
+            .into_iter()
+            .any(|(method, request)| {
+                method == "session/set_config_option"
+                    && request["params"]["configId"] == "model_secondary"
+                    && request["params"]["value"] == "high"
+            })
+            .then_some(())
+    })
+    .await;
+
+    send_command(&app, "/model max", "msg_multiple_models_text").await;
+    wait_until("text model write targets second option", || async {
+        fake.requests()
+            .into_iter()
+            .any(|(method, request)| {
+                method == "session/set_config_option"
+                    && request["params"]["configId"] == "model_secondary"
+                    && request["params"]["value"] == "max"
+            })
+            .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ambiguous_model_text_name_refuses_while_exact_value_selects() {
+    let options = vec![
+        select_option(
+            "model_a",
+            "Model A",
+            "model",
+            "a1",
+            choices(&[("a1", "Same"), ("a2", "A2")]),
+        ),
+        select_option(
+            "model_b",
+            "Model B",
+            "model",
+            "b1",
+            choices(&[("b1", "Same"), ("b2", "B2")]),
+        ),
+    ];
+    let (fake, app, platform, _session_id, _project) = acp_bridge_app(&config_args(&options)).await;
+    send_command(&app, "/model Same", "msg_model_ambiguous").await;
+    let text = platform.texts().await.join("\n");
+    assert!(
+        text.contains("多个匹配项") && text.contains("model_a") && text.contains("model_b"),
+        "ambiguous display name is refused clearly: {text}"
+    );
+    assert_eq!(
+        request_count(&fake, "session/set_config_option"),
+        0,
+        "ambiguous name must not write either option"
+    );
+    send_command(&app, "/model b1", "msg_model_exact").await;
+    wait_until("exact model value targets second option", || async {
+        fake.requests()
+            .into_iter()
+            .any(|(method, request)| {
+                method == "session/set_config_option"
+                    && request["params"]["configId"] == "model_b"
+                    && request["params"]["value"] == "b1"
+            })
+            .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn lost_session_between_support_and_surface_or_agent_reads_propagates_error() {
+    let options = vec![
+        select_option("model", "Model", "model", "m1", choices(&[("m1", "M1")])),
+        select_option(
+            "mode",
+            "Mode",
+            "mode",
+            "second",
+            choices(&[("first", "First"), ("second", "Second")]),
+        ),
+    ];
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(config_with_args(&fake, &config_args(&options)));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    assert!(
+        Backend::session_supports_model(&client, Some(&session_id), Some(&directory))
+            .await
+            .expect("support check before loss")
+    );
+    client
+        .sessions
+        .mark_lost(&session_id, "simulated process exit between reads")
+        .expect("mark lost");
+
+    let model_error = Backend::try_model_surface(
+        &client,
+        ModelSurfaceQuery {
+            session_id: Some(&session_id),
+            directory: Some(&directory),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("model surface must propagate lost restore");
+    assert!(
+        model_error.to_string().contains("was lost") && model_error.to_string().contains("/new"),
+        "model surface error keeps /new remedy: {model_error}"
+    );
+    let agents_error = Backend::try_list_agents_for_session(&client, Some(&session_id))
+        .await
+        .expect_err("agent list must propagate lost restore instead of cached choices");
+    assert!(
+        agents_error.to_string().contains("was lost") && agents_error.to_string().contains("/new"),
+        "agent list error keeps /new remedy: {agents_error}"
+    );
+    let agent_error = Backend::try_session_agent(&client, &session_id)
+        .await
+        .expect_err("current agent read must propagate lost restore");
+    assert!(
+        agent_error.to_string().contains("was lost") && agent_error.to_string().contains("/new"),
+        "agent read error keeps /new remedy: {agent_error}"
+    );
+}

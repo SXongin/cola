@@ -783,6 +783,42 @@ impl crate::backend::Backend for MockBackend {
         self.agents.clone()
     }
 
+    async fn try_list_agents_for_session(
+        &self,
+        session_id: Option<&str>,
+    ) -> crate::error::Result<Vec<crate::backend::types::AgentInfo>> {
+        if let Some(error) = self.fail_agent_read.lock().await.clone() {
+            return Err(crate::error::BridgeError::SessionLost {
+                session_id: session_id.unwrap_or("ses_test").to_string(),
+                detail: error,
+            });
+        }
+        Ok(self.list_agents().await)
+    }
+
+    async fn try_session_agent(&self, session_id: &str) -> crate::error::Result<Option<String>> {
+        if let Some(error) = self.fail_agent_read.lock().await.clone() {
+            return Err(crate::error::BridgeError::SessionLost {
+                session_id: session_id.to_string(),
+                detail: error,
+            });
+        }
+        Ok(None)
+    }
+
+    async fn try_model_surface(
+        &self,
+        query: crate::backend::types::ModelSurfaceQuery<'_>,
+    ) -> crate::error::Result<crate::backend::types::ModelSurface> {
+        if let Some(error) = self.fail_model_surface.lock().await.clone() {
+            return Err(crate::error::BridgeError::SessionLost {
+                session_id: query.session_id.unwrap_or("ses_test").to_string(),
+                detail: error,
+            });
+        }
+        Ok(self.model_surface(query).await)
+    }
+
     async fn session_config_options(
         &self,
         session_id: &str,

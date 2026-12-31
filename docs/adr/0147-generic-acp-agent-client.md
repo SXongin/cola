@@ -607,3 +607,16 @@ closed with a bounded error/refusal card. `/settings` selection freshness is
 tracked per Session across page tokens, so when two `/settings` cards for the
 same Session are clicked concurrently the older card's delayed write is
 skipped and the newest selection always lands last.
+
+## Update (2026-12-31, #1597 R4): ACP default mode, multi-model surfaces and fallible reads
+
+ACP records the server default mode reported at `session/new` (mode config
+option `currentValue`, else legacy `currentModeId`) per Session, persists it
+with the ACP session metadata, and `/agent --reset` selects that recorded
+default rather than the first option; an unknown/removed default fails closed.
+All `model`-category options map into separate Model Surface scopes (each scope
+id is its option id), and `/model <value>` searches every model option, refusing
+ambiguous matches clearly. Model-surface and `/agent` read errors (including a
+failed restore after the per-Session support check) propagate through fallible
+bounds and render a clear error with the `/new` remedy instead of an empty
+picker or cached choices.

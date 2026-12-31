@@ -707,10 +707,30 @@ pub(crate) async fn agent_card(
         }
         Err(error) => return (None, Some(format!("⚠️ {error}"))),
     }
-    let agents = handles.flow.backend.list_agents_for_session(session_id).await;
-    let default = server_default_agent(&agents);
+    let agents = match handles.flow.backend.try_list_agents_for_session(session_id).await {
+        Ok(agents) => agents,
+        Err(error) => return (None, Some(format!("⚠️ {error}"))),
+    };
+    let default = if let (Some(session_id), crate::config::ClientKind::Acp) =
+        (session_id, handles.flow.backend.client_kind())
+    {
+        match handles.flow.backend.default_agent_for_session(session_id).await {
+            Ok(Some(value)) => agents
+                .iter()
+                .find(|agent| agent.callback_value() == value)
+                .map(|agent| agent.name.clone())
+                .or(Some(value)),
+            Ok(None) => None,
+            Err(error) => return (None, Some(format!("⚠️ {error}"))),
+        }
+    } else {
+        server_default_agent(&agents)
+    };
     let backend_agent = match session_id {
-        Some(session_id) => handles.flow.backend.session_agent(session_id).await,
+        Some(session_id) => match handles.flow.backend.try_session_agent(session_id).await {
+            Ok(agent) => agent,
+            Err(error) => return (None, Some(format!("⚠️ {error}"))),
+        },
         None => None,
     };
     let raw_override = backend_agent.as_deref().or(settings.agent.as_deref());
@@ -867,7 +887,17 @@ pub(crate) async fn send_model_card(
     if let Err(error) = crate::bridge::pollers::ensure_server(&handles.flow).await {
         tracing::debug!("the model card's ensure-attached pass failed (best-effort): {error}");
     }
-    let surface = model_surface(handles, thread_key, None, None, None).await;
+    let surface = match model_surface(handles, thread_key, None, None, None).await {
+        Ok(surface) => surface,
+        Err(error) => {
+            handles
+                .flow
+                .platform
+                .reply_text(message_id, &format!("⚠️ {error}"))
+                .await?;
+            return Ok(());
+        }
+    };
     let built = super::picker::build_model_surface_cards_with_choices(thread_key, &surface, false);
     handles.picker_choices.register(thread_key, built.choices);
     for card in built.cards {
@@ -903,7 +933,7 @@ pub(crate) async fn model_surface(
     scope: Option<&str>,
     selected: Option<&str>,
     deadline: Option<tokio::time::Instant>,
-) -> crate::backend::types::ModelSurface {
+) -> Result<crate::backend::types::ModelSurface> {
     // The store read is part of the callback's work: charge it to the same
     // deadline, so a wedged store cannot leave the ladder and backend a fresh
     // budget. `None` is a command's page, with no ack to charge.
@@ -989,7 +1019,7 @@ pub(crate) async fn model_surface(
     handles
         .flow
         .backend
-        .model_surface(crate::backend::types::ModelSurfaceQuery {
+        .try_model_surface(crate::backend::types::ModelSurfaceQuery {
             session_id,
             directory,
             current,

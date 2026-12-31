@@ -1024,8 +1024,8 @@ impl SessionsHandle {
         } else {
             (Some("provider"), Some(provider))
         };
-        backend
-            .model_surface(crate::backend::types::ModelSurfaceQuery {
+        let materialized = match backend
+            .try_model_surface(crate::backend::types::ModelSurfaceQuery {
                 scope,
                 selected,
                 // This lookup runs on a card callback's short ack budget and
@@ -1043,6 +1043,14 @@ impl SessionsHandle {
                 ..Default::default()
             })
             .await
+        {
+            Ok(surface) => surface,
+            Err(error) => {
+                tracing::warn!("model variant lookup failed: {error}");
+                return None;
+            }
+        };
+        materialized
             .scopes
             .into_iter()
             .flat_map(|scope| scope.options)
@@ -2042,9 +2050,7 @@ impl SessionsHandle {
             match &agent {
                 Some(picked) => backend.switch_session_agent(session_id, picked).await?,
                 None => {
-                    let Some(default) = crate::backend::types::AgentInfo::default_agent(
-                        &backend.list_agents_for_session(Some(session_id)).await,
-                    ) else {
+                    let Some(default) = backend.default_agent_for_session(session_id).await? else {
                         return Ok(PickOutcome::NoDefaultAgent);
                     };
                     backend.switch_session_agent(session_id, &default).await?;

@@ -93,7 +93,15 @@ pub(crate) fn run<'a>(
 
 async fn model_card_for(core: &Arc<SharedCore>, thread_key: &ThreadKey) -> Option<Value> {
     let handles = core.command_handles();
-    let surface = crate::feishu::card::command::model_surface(&handles, thread_key, None, None, None).await;
+    let surface =
+        match crate::feishu::card::command::model_surface(&handles, thread_key, None, None, None).await {
+            Ok(surface) => surface,
+            Err(error) => {
+                return Some(crate::feishu::card::picker::build_model_error_card(&format!(
+                    "⚠️ {error}"
+                )));
+            }
+        };
     let built =
         crate::feishu::card::picker::build_model_surface_cards_with_choices(thread_key, &surface, false);
     core.picker_choices.register(thread_key, built.choices);
@@ -177,14 +185,24 @@ async fn run_action(
             (None, None)
         };
         let handles = core.command_handles();
-        let surface = crate::feishu::card::command::model_surface(
+        let surface = match crate::feishu::card::command::model_surface(
             &handles,
             &thread_key,
             scope,
             selected,
             Some(surface_deadline),
         )
-        .await;
+        .await
+        {
+            Ok(surface) => surface,
+            Err(error) => {
+                let text = format!("⚠️ {error}");
+                return Some(CardActionResult {
+                    card: Some(crate::feishu::card::picker::build_model_error_card(&text)),
+                    toast: Some(text),
+                });
+            }
+        };
         let built =
             crate::feishu::card::picker::build_model_surface_cards_with_choices(&thread_key, &surface, back);
         core.picker_choices.register(&thread_key, built.choices);

@@ -1650,3 +1650,55 @@ async fn older_card_click_loses_to_newer_card_selection_for_same_session() {
         "agent state matches the newer card, not the older selection"
     );
 }
+
+#[tokio::test]
+async fn model_surface_restore_failure_after_support_check_is_error_not_empty_picker() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = MockBackend::new(realistic_parts());
+    *backend.fail_model_surface.lock().await = Some("process exited before surface read".to_string());
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+
+    send_command(&app, "/model", "msg_model_surface_lost").await;
+    let text = platform.texts().await.join("\n");
+    assert!(
+        text.contains("was lost") && text.contains("/new"),
+        "model surface restore failure carries the /new remedy: {text}"
+    );
+    assert!(
+        platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .all(|call| !matches!(call, PlatformCall::ReplyCard { .. })),
+        "a failed restore must not render an empty model picker card"
+    );
+}
+
+#[tokio::test]
+async fn agent_read_restore_failure_after_support_check_is_error_not_stale_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = MockBackend::new(realistic_parts());
+    *backend.fail_agent_read.lock().await = Some("process exited before agents read".to_string());
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+
+    send_command(&app, "/agent", "msg_agent_read_lost").await;
+    let text = platform.texts().await.join("\n");
+    assert!(
+        text.contains("was lost") && text.contains("/new"),
+        "agent list restore failure carries the /new remedy: {text}"
+    );
+    assert!(
+        platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .all(|call| !matches!(call, PlatformCall::ReplyCard { .. })),
+        "a failed restore must not render a stale agent picker card"
+    );
+}
