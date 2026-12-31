@@ -412,7 +412,8 @@ pub(crate) fn is_auth_required_error(error: &AcpError) -> bool {
 }
 
 /// Whether a URL targets a loopback host that only a browser on the cola host
-/// can reach (`localhost`, `127.0.0.1`, `::1`).
+/// can reach (`localhost`, `127.0.0.1`, `::1`), including absolute-DNS
+/// trailing-dot spellings such as `localhost.` and `127.0.0.1.`.
 pub(crate) fn is_loopback_url(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
@@ -423,6 +424,7 @@ pub(crate) fn is_loopback_url(url: &str) -> bool {
         Some(url::Host::Ipv6(address)) => address.to_string(),
         None => return false,
     };
+    let host = host.trim_end_matches('.');
     host == "localhost" || host == "127.0.0.1" || host == "::1" || host.ends_with(".localhost")
 }
 

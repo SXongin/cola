@@ -367,6 +367,83 @@ async fn loopback_auth_url_shows_fallback_and_never_reports_success() {
 }
 
 #[tokio::test]
+async fn loopback_absolute_dns_url_shows_fallback_and_never_ordinary_consent() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "requestId": "{{requestId}}",
+        "mode": "url",
+        "elicitationId": "loop-abs-1",
+        "url": "http://localhost.:1455/callback",
+        "message": "请在主机完成登录"
+    });
+    let mut args = vec![
+        "--auth-method".to_string(),
+        auth_method("login", "浏览器登录"),
+        "--auth-required-method".to_string(),
+        "session/new".to_string(),
+        "--auth-required-times".to_string(),
+        "1".to_string(),
+        "--client-request-trigger".to_string(),
+        "authenticate".to_string(),
+        "--client-request-times".to_string(),
+        "1".to_string(),
+        "--authenticate-wait-for-client-request".to_string(),
+    ];
+    args.extend(script_args(&[("elicitation/create", request)]));
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let task_client = Arc::clone(&client);
+    let directory = project_text.clone();
+    let create = tokio::spawn(async move { task_client.create_session(&session_input(&directory)).await });
+    let pending = wait_auth(&client, &project_text, 1).await;
+    let updated = client
+        .select_auth_method("", &pending[0].id, "login", Some(&project_text))
+        .await
+        .expect("authenticate")
+        .expect("loopback absolute-DNS URL never resolves as success");
+    assert_eq!(updated.fallback, Some(AuthFallback::Loopback));
+    assert!(updated.failure.is_none());
+    assert!(updated.retryable);
+    assert!(
+        updated
+            .url
+            .as_deref()
+            .is_some_and(|url| url.contains("localhost."))
+    );
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({"action": "cancel"}),
+        "{responses:?}"
+    );
+    assert!(
+        client
+            .list_questions(Some(&project_text))
+            .await
+            .expect("list questions")
+            .is_empty(),
+        "a loopback URL must not reach the ordinary URL consent flow"
+    );
+    assert_eq!(
+        client
+            .list_auth_requests(Some(&project_text))
+            .await
+            .expect("list")
+            .len(),
+        1,
+        "fallback keeps the auth card live for retry"
+    );
+    assert!(
+        !create.is_finished(),
+        "pending session/new is not reported successful"
+    );
+    create.abort();
+    client.detach(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
 async fn authenticate_timeout_shows_timeout_fallback_and_never_reports_success() {
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join("project");
@@ -1202,15 +1279,22 @@ fn begin_attempt_clears_stale_url_instructions_and_failure() {
 fn loopback_urls_are_classified_without_proxying() {
     for url in [
         "http://localhost:1455/callback",
+        "http://localhost.:1455/callback",
+        "http://LOCALHOST.:1455/callback",
         "http://127.0.0.1:8080/auth",
+        "http://127.0.0.1.:1455/callback",
         "http://[::1]:3000/cb",
         "https://app.localhost/cb",
+        "https://APP.LOCALHOST./cb",
     ] {
         assert!(crate::acp::auth::is_loopback_url(url), "{url}");
     }
     for url in [
         "https://auth.example.test/cb",
+        "https://localhost.example.test/cb",
+        "https://localhost.evil.test/cb",
         "https://127.0.0.1.example.test/cb",
+        "http://127.0.0.1.evil:1455/cb",
         "not-a-url",
     ] {
         assert!(!crate::acp::auth::is_loopback_url(url), "{url}");
