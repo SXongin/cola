@@ -593,3 +593,17 @@ unchanged choice stays valid across pages/patches, while a removed choice or
 unknown/wrong-owner token fails closed as stale. Every page is fitted against
 its actual annotated payload; if even a single button cannot fit, it is
 replaced by a bounded refusal notice rather than emitting an oversized card.
+
+
+## Update (2026-12-31, #1597 R3): bounded picker callbacks and Session-wide settings ordering
+
+`/model` and `/agent` picker cards now keep every agent-supplied identifier,
+value, label and description inside the card ceilings: labels/headers/markdown
+are clipped, and oversized callback levels/values move to a process-local
+picker-choice registry keyed by a short per-build token and choice key bound to
+the Chat/Topic. A click resolves the exact original target and still writes the
+original model/mode config-option value; expired or over-budget cards fail
+closed with a bounded error/refusal card. `/settings` selection freshness is
+tracked per Session across page tokens, so when two `/settings` cards for the
+same Session are clicked concurrently the older card's delayed write is
+skipped and the newest selection always lands last.

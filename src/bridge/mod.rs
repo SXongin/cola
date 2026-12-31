@@ -19,6 +19,7 @@ pub mod message_pins;
 pub(crate) mod mode;
 mod model_command;
 pub(crate) mod pending_gate;
+pub(crate) mod picker_choices;
 pub(crate) mod platform_context;
 pub mod poll;
 pub mod pollers;

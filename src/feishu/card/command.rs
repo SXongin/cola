@@ -721,9 +721,15 @@ pub(crate) async fn agent_card(
             .map(|agent| agent.name.clone())
             .unwrap_or_else(|| picked.to_string())
     });
-    let card =
-        super::picker::build_agent_card(thread_key, &agents, override_agent.as_deref(), default.as_deref());
-    (Some(card), None)
+    let built = super::picker::build_agent_card_with_choices(
+        thread_key,
+        &agents,
+        override_agent.as_deref(),
+        default.as_deref(),
+    );
+    handles.picker_choices.register(thread_key, built.choices);
+    let card = built.cards.into_iter().next();
+    (card, None)
 }
 
 /// Send the `/agent` picker card, or a text explanation when there is no
@@ -862,8 +868,9 @@ pub(crate) async fn send_model_card(
         tracing::debug!("the model card's ensure-attached pass failed (best-effort): {error}");
     }
     let surface = model_surface(handles, thread_key, None, None, None).await;
-    let cards = super::picker::build_model_surface_cards(thread_key, &surface, false);
-    for card in cards {
+    let built = super::picker::build_model_surface_cards_with_choices(thread_key, &surface, false);
+    handles.picker_choices.register(thread_key, built.choices);
+    for card in built.cards {
         handles.flow.platform.reply_card(message_id, &card).await?;
     }
     Ok(())

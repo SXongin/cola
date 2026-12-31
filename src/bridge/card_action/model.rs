@@ -22,14 +22,17 @@ pub(crate) fn run<'a>(
         let surface_deadline = callback_started + crate::feishu::ws::CARD_ACK_BUDGET;
         let thread_key = thread_key_from_value(value);
         let level = value.get("level").and_then(Value::as_str).unwrap_or("");
-        let is_config_option =
-            level.starts_with(crate::feishu::card::picker::PICKER_LEVEL_CONFIG_OPTION_PREFIX);
+        let has_registered_choice = value.get("picker_token").is_some();
+        let is_config_option = has_registered_choice
+            || level.starts_with(crate::feishu::card::picker::PICKER_LEVEL_CONFIG_OPTION_PREFIX);
         let open_message_id = value
             .get("open_message_id")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .map(str::to_string);
-        let use_spawn = is_config_option || core.client.client_kind() == crate::config::ClientKind::Acp;
+        let use_spawn = is_config_option
+            || has_registered_choice
+            || core.client.client_kind() == crate::config::ClientKind::Acp;
         if !use_spawn {
             return run_action(core, value.clone(), deadline, surface_deadline).await;
         }
@@ -91,9 +94,44 @@ pub(crate) fn run<'a>(
 async fn model_card_for(core: &Arc<SharedCore>, thread_key: &ThreadKey) -> Option<Value> {
     let handles = core.command_handles();
     let surface = crate::feishu::card::command::model_surface(&handles, thread_key, None, None, None).await;
-    crate::feishu::card::picker::build_model_surface_cards(thread_key, &surface, false)
-        .into_iter()
-        .next()
+    let built =
+        crate::feishu::card::picker::build_model_surface_cards_with_choices(thread_key, &surface, false);
+    core.picker_choices.register(thread_key, built.choices);
+    built.cards.into_iter().next()
+}
+
+fn resolve_model_choice(
+    core: &Arc<SharedCore>,
+    thread_key: &ThreadKey,
+    value: &Value,
+) -> Result<(String, String), CardActionResult> {
+    if let (Some(token), Some(choice)) = (
+        value.get("picker_token").and_then(Value::as_str),
+        value.get("picker_choice").and_then(Value::as_str),
+    ) {
+        return match core.picker_choices.resolve(token, thread_key, choice) {
+            Some(target) => Ok((target.level.unwrap_or_default(), target.value)),
+            None => {
+                let text = "此模型选择已过期，请重新发送 `/model`。";
+                Err(CardActionResult {
+                    card: Some(crate::feishu::card::picker::build_model_error_card(text)),
+                    toast: Some(text.to_string()),
+                })
+            }
+        };
+    }
+    Ok((
+        value
+            .get("level")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        value
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    ))
 }
 
 async fn run_action(
@@ -103,11 +141,10 @@ async fn run_action(
     surface_deadline: Instant,
 ) -> Option<CardActionResult> {
     let thread_key = thread_key_from_value(&value);
-    let picked = value
-        .get("value")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let (level, picked) = match resolve_model_choice(&core, &thread_key, &value) {
+        Ok(resolved) => resolved,
+        Err(result) => return Some(result),
+    };
     let settings = core.session_settings(&thread_key).await;
     let session_id = settings
         .as_ref()
@@ -126,7 +163,6 @@ async fn run_action(
             });
         }
     }
-    let level = value.get("level").and_then(|v| v.as_str()).unwrap_or("");
     if let Some(option_id) =
         level.strip_prefix(crate::feishu::card::picker::PICKER_LEVEL_CONFIG_OPTION_PREFIX)
     {
@@ -149,8 +185,10 @@ async fn run_action(
             Some(surface_deadline),
         )
         .await;
-        let cards = crate::feishu::card::picker::build_model_surface_cards(&thread_key, &surface, back);
-        return Some(picker_pages_result(&core, &thread_key, cards).await);
+        let built =
+            crate::feishu::card::picker::build_model_surface_cards_with_choices(&thread_key, &surface, back);
+        core.picker_choices.register(&thread_key, built.choices);
+        return Some(picker_pages_result(&core, &thread_key, built.cards).await);
     }
     Some(pick_model_ref(&core, &thread_key, &picked, deadline).await)
 }

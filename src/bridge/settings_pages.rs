@@ -55,6 +55,9 @@ struct State {
     next_action: u64,
     pages: HashMap<String, TrackedPages>,
     latest_action: HashMap<String, u64>,
+    /// Monotonic latest settings selection per Session across every page token
+    /// (two `/settings` cards for one Session share this ordering).
+    latest_session_action: HashMap<String, u64>,
     locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     order: VecDeque<String>,
 }
@@ -62,9 +65,24 @@ struct State {
 fn prune(state: &mut State) {
     while state.order.len() > MAX_TRACKED_PAGE_SETS {
         if let Some(evicted) = state.order.pop_front() {
+            let session_id = state
+                .pages
+                .get(&evicted)
+                .and_then(|tracked| tracked.owner.as_ref())
+                .map(|owner| owner.session_id.clone());
             state.pages.remove(&evicted);
             state.latest_action.remove(&evicted);
             state.locks.remove(&evicted);
+            if let Some(session_id) = session_id
+                && !state.pages.values().any(|tracked| {
+                    tracked
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.session_id == session_id)
+                })
+            {
+                state.latest_session_action.remove(&session_id);
+            }
         }
     }
 }
@@ -158,7 +176,17 @@ impl SettingsPageStore {
         choices: Vec<(String, String, crate::backend::types::SessionConfigOptionValue)>,
     ) -> bool {
         let mut state = self.state.lock().expect("settings pages");
-        if state.latest_action.get(token) != Some(&action_seq) {
+        let Some(session_id) = state
+            .pages
+            .get(token)
+            .and_then(|tracked| tracked.owner.as_ref())
+            .map(|owner| owner.session_id.clone())
+        else {
+            return false;
+        };
+        if state.latest_action.get(token) != Some(&action_seq)
+            || state.latest_session_action.get(&session_id) != Some(&action_seq)
+        {
             return false;
         }
         let Some(tracked) = state.pages.get_mut(token) else {
@@ -233,16 +261,22 @@ impl SettingsPageStore {
         state.next_action += 1;
         let seq = state.next_action;
         state.latest_action.insert(token.to_string(), seq);
+        state.latest_session_action.insert(owner.session_id.clone(), seq);
         Ok((seq, owner, option_id, value))
     }
 
+    /// Whether `seq` is still the latest click on its page token **and** the
+    /// latest settings selection for the owning Session across all page tokens.
     pub(crate) fn is_latest_action(&self, token: &str, seq: u64) -> bool {
-        self.state
-            .lock()
-            .expect("settings pages")
-            .latest_action
-            .get(token)
-            .is_some_and(|latest| *latest == seq)
+        let state = self.state.lock().expect("settings pages");
+        let Some(tracked) = state.pages.get(token) else {
+            return false;
+        };
+        let Some(owner) = tracked.owner.as_ref() else {
+            return false;
+        };
+        state.latest_action.get(token) == Some(&seq)
+            && state.latest_session_action.get(&owner.session_id) == Some(&seq)
     }
 
     pub(crate) fn action_lock(&self, token: &str) -> Option<Arc<tokio::sync::Mutex<()>>> {

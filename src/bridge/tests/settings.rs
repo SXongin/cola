@@ -1539,3 +1539,114 @@ async fn removed_choice_key_fails_closed_as_stale_while_unchanged_choice_stays_v
     assert!(ack.card.is_some());
     assert_eq!(calls.lock().await.len(), 2);
 }
+
+#[tokio::test]
+async fn older_card_click_loses_to_newer_card_selection_for_same_session() {
+    use std::sync::atomic::Ordering;
+    let options = vec![SessionConfigOption {
+        id: "speed".into(),
+        name: "Speed".into(),
+        description: Some("Response speed".into()),
+        category: Some("other".into()),
+        kind: SessionConfigOptionKind::Select,
+        current_value: SessionConfigOptionValue::Select("fast".into()),
+        options: vec![
+            choice("fast", "Fast", None),
+            choice("balanced", "Balanced", None),
+            choice("slow", "Slow", None),
+        ],
+        groups: Vec::new(),
+    }];
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.with_session_config_options("ses_test", options);
+    let gate_slot = backend.session_supports_settings_gate.clone();
+    let entered = backend.session_supports_settings_gate_entered.clone();
+    let calls = backend.set_config_option_calls.clone();
+    let stored = backend.session_config_options.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+    platform
+        .reply_ids
+        .lock()
+        .unwrap()
+        .extend(["msg_overlap_old".to_string(), "msg_overlap_new".to_string()]);
+
+    send_command(&app, "/settings", "msg_overlap_old_cmd").await;
+    send_command(&app, "/settings", "msg_overlap_new_cmd").await;
+    let cards = platform.replied_cards().await;
+    assert_eq!(cards.len(), 2, "two distinct /settings cards");
+    let old_token = cards[0]["body"]["elements"]
+        .as_array()
+        .and_then(|elements| {
+            elements
+                .iter()
+                .find_map(|element| element.get("value"))
+                .and_then(|value| value["page_token"].as_str())
+        })
+        .unwrap_or_default()
+        .to_string();
+    let new_token = card_buttons(&cards[1])[0]["value"]["page_token"]
+        .as_str()
+        .expect("new token")
+        .to_string();
+    assert_ne!(old_token, new_token, "the two cards carry distinct page tokens");
+    let older_button = card_button_by_label(&cards[0], "Balanced")
+        .expect("older card balanced button")
+        .clone();
+    let newer_button = card_button_by_label(&cards[1], "Slow")
+        .expect("newer card slow button")
+        .clone();
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    *gate_slot.lock().unwrap() = Some(std::sync::Arc::clone(&gate));
+
+    let older = tokio::spawn({
+        let app = std::sync::Arc::clone(&app);
+        let value = older_button["value"].clone();
+        async move { app.host_action_on_message(value, "msg_overlap_old").await }
+    });
+    wait_for("older cross-token settings click parked before write", || async {
+        (entered.load(Ordering::SeqCst) == 1).then_some(())
+    })
+    .await;
+    let newer = app
+        .host_action_on_message(newer_button["value"].clone(), "msg_overlap_new")
+        .await
+        .expect("newer card click acks");
+    let newer_card = newer.card.expect("newer card click returns updated card");
+    assert!(
+        card_text(&newer_card).contains("当前：Slow"),
+        "newer card reflects the newest selection: {}",
+        card_text(&newer_card)
+    );
+    gate.add_permits(1);
+    let older = older
+        .await
+        .expect("older cross-token click joins")
+        .expect("older cross-token click returns");
+    assert!(
+        older.card.is_none(),
+        "superseded older card click does not repaint"
+    );
+
+    let recorded = calls.lock().await.clone();
+    assert_eq!(recorded.len(), 1, "only the newer card writes: {recorded:?}");
+    assert_eq!(
+        recorded[0].2,
+        SessionConfigOptionValue::Select("slow".into()),
+        "the final write equals the newer card's selection"
+    );
+    let state = stored
+        .lock()
+        .await
+        .get("ses_test")
+        .cloned()
+        .expect("options remain");
+    let speed = state.iter().find(|option| option.id == "speed").expect("speed");
+    assert_eq!(
+        speed.current_value,
+        SessionConfigOptionValue::Select("slow".into()),
+        "agent state matches the newer card, not the older selection"
+    );
+}
