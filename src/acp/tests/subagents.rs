@@ -652,6 +652,38 @@ fn load_replay_applies_parent_config_and_mode_while_child_state_stays_historical
             "state": { "state": "running" }
         }),
     );
+    store_update_gen(
+        &store,
+        2,
+        "child_hist",
+        json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": [{
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "ask",
+                "options": [
+                    { "value": "ask", "name": "Ask" },
+                    { "value": "plan", "name": "Plan" }
+                ]
+            }]
+        }),
+    );
+    store_update_gen(
+        &store,
+        2,
+        "child_hist",
+        json!({ "sessionUpdate": "current_mode_update", "currentModeId": "plan" }),
+    );
+    let child_options = store
+        .config_options("child_hist")
+        .expect("child config options applied during replay");
+    assert!(matches!(
+        child_options[0].current_value,
+        SessionConfigOptionValue::Select(ref value) if value == "plan"
+    ));
     let transcript = store
         .transcript_with_terminal_live(&parent, Some(2), &|_| None)
         .expect("parent transcript");
@@ -1082,4 +1114,127 @@ async fn listed_child_is_filtered_and_not_prompted_or_loaded_after_restart() {
         })
         .collect();
     assert!(forbidden.is_empty(), "no wire call for child: {forbidden:?}");
+}
+
+fn open_sidecar() -> (tempfile::TempDir, std::path::PathBuf, AcpSessionStore) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("acp_sessions.json");
+    let store = AcpSessionStore::open(path.clone(), "acp").expect("open sidecar");
+    (dir, path, store)
+}
+
+#[test]
+fn durable_cleanup_never_resurrects_orphan_children_and_releases_wire_id() {
+    // (a) delete parent: reopen has no child and same wire id may be adopted
+    // top-level legitimately.
+    let (_dir, path, store) = open_sidecar();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_1");
+    let removed = store.prepare_remove(&parent).expect("delete parent");
+    assert!(store.neutral_for_wire(1, "child_1").is_none());
+    drop(removed);
+    drop(store);
+    let reopened = AcpSessionStore::open(path, "acp").expect("reopen after delete");
+    assert!(!reopened.contains("child_1"));
+    assert!(reopened.neutral_for_wire(1, "child_1").is_none());
+    let adopted = reopened
+        .upsert_listed(
+            ListedAcpSession {
+                wire_id: "child_1".into(),
+                cwd: "/work".into(),
+                title: Some("Now top-level".into()),
+                updated_ms: Some(20),
+            },
+            2,
+        )
+        .expect("list reused wire id")
+        .expect("removed child wire id can be adopted top-level");
+    let info = reopened.session_info(&adopted).unwrap();
+    assert_eq!(info.parent_id, None);
+
+    // (b) failed load after replaying a child: reopen has no child.
+    let (_dir, path, store) = open_sidecar();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_1");
+    store.begin_load(&parent, 2);
+    store_update_gen(
+        &store,
+        2,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child_1",
+            "state": { "state": "running" }
+        }),
+    );
+    store.fail_load(&parent, 2);
+    drop(store);
+    let reopened = AcpSessionStore::open(path, "acp").expect("reopen after failed load");
+    assert!(!reopened.contains("child_1"));
+    assert!(reopened.neutral_for_wire(2, "child_1").is_none());
+
+    // (c) detach: reopen has no child.
+    let (_dir, path, store) = open_sidecar();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_1");
+    store.mark_detached(&parent, 1);
+    drop(store);
+    let reopened = AcpSessionStore::open(path, "acp").expect("reopen after detach");
+    assert!(!reopened.contains("child_1"));
+
+    // (d) parent loss: reopen has the lost parent but no orphan child.
+    let (_dir, path, store) = open_sidecar();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_1");
+    store
+        .mark_lost(&parent, "parent process gone")
+        .expect("mark lost");
+    drop(store);
+    let reopened = AcpSessionStore::open(path, "acp").expect("reopen after loss");
+    assert!(reopened.contains(&parent));
+    assert!(reopened.lost_detail(&parent).is_some());
+    assert!(!reopened.contains("child_1"));
+    assert!(reopened.child_evidence("child_1", None).is_err());
+}
+
+#[test]
+fn durable_delete_rollback_restores_descendant_records_and_relations() {
+    let (_dir, path, store) = open_sidecar();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_1");
+    let removed = store.prepare_remove(&parent).expect("prepare delete");
+    assert!(!store.contains("child_1"));
+    store.restore_removed(removed).expect("rollback delete");
+    drop(store);
+
+    let reopened = AcpSessionStore::open(path, "acp").expect("reopen after rollback");
+    assert!(reopened.contains(&parent));
+    assert!(reopened.is_child("child_1"));
+    let info = reopened.session_info("child_1").expect("restored child");
+    assert_eq!(info.parent_id.as_deref(), Some(parent.as_str()));
+    assert!(
+        reopened
+            .upsert_listed(
+                ListedAcpSession {
+                    wire_id: "child_1".into(),
+                    cwd: "/work".into(),
+                    title: None,
+                    updated_ms: Some(30),
+                },
+                2,
+            )
+            .expect("list restored child")
+            .is_none(),
+        "restored child stays child-restricted and unlisted"
+    );
 }

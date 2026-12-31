@@ -838,10 +838,14 @@ facts without adding a subagent card:
   state and capabilities only.
 - `session/load` resets retained child transcripts, config, usage, plans and
   todos before replaying associations, so replayed child messages/tools never
-  duplicate previous-generation content. Failed load, parent delete/detach,
-  parent loss and generation cleanup drop child routes; failed load/delete/
-  detach also drop child sessions, while connection-loss display keeps the
-  child record unconfirmed.
+  duplicate previous-generation content. Failed load, parent delete/detach and
+  parent loss remove descendant sessions, routes and persisted child records
+  before persisting the sidecar; delete rollback restores both parent and
+  descendant records/sessions/routes, and a removed child wire id is no longer
+  poisoned for legitimate top-level list/adoption. Generation cleanup
+  (connection loss) drops child routes but keeps the child record under its
+  parent unconfirmed for display; no parent delete/failed load/detach/loss
+  reopened store exposes an orphan child session.
 - Child `idle` with an `error` payload maps to Failed (not Completed); a
   malformed or unrecognized present state maps to Unknown rather than keeping
   the previous live state.

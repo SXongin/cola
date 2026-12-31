@@ -5,7 +5,6 @@ use serde_json::Value;
 use crate::acp::config_options::{update_config_options, update_current_mode};
 use crate::backend::types::SessionConfigOptionValue;
 
-use super::child::session_loading;
 use super::{AcpSession, AcpSessionStore, ChunkKind, text_chunk};
 
 impl AcpSessionStore {
@@ -31,11 +30,10 @@ impl AcpSessionStore {
             tracing::debug!(session = %wire_session_id, generation, "ACP update for unknown session");
             return;
         };
-        let (valid, abandoned, historical) = match state.sessions.get(&neutral) {
+        let (valid, abandoned) = match state.sessions.get(&neutral) {
             Some(session) => (
                 session.generation == generation && session.wire_id == wire_session_id && !session.abandoned,
                 session.abandoned,
-                session_loading(&state, &neutral),
             ),
             None => {
                 tracing::debug!(session = %neutral, "ACP update route has no session");
@@ -58,36 +56,25 @@ impl AcpSessionStore {
             }
             return;
         }
-        let child_historical = historical
-            && state
-                .sessions
-                .get(&neutral)
-                .is_some_and(|session| session.child.is_some());
         if let Some(session) = state.sessions.get_mut(&neutral) {
-            apply_session_update(session, kind, params, child_historical, &neutral);
+            apply_session_update(session, kind, params, &neutral);
         }
     }
 }
 
-fn apply_session_update(
-    session: &mut AcpSession,
-    kind: &str,
-    params: &Value,
-    historical: bool,
-    neutral: &str,
-) {
+fn apply_session_update(session: &mut AcpSession, kind: &str, params: &Value, neutral: &str) {
     let Some(update) = params.get("update") else {
         return;
     };
     if kind == "config_option_update" {
-        if !historical && let Some(options) = update_config_options(params) {
+        if let Some(options) = update_config_options(params) {
             session.config_options = (!options.is_empty()).then_some(options);
             session.touch_updated();
         }
         return;
     }
     if kind == "current_mode_update" {
-        if !historical && let Some(mode_id) = update_current_mode(params) {
+        if let Some(mode_id) = update_current_mode(params) {
             if let Some(modes) = session.legacy_modes.as_mut() {
                 modes.current_mode_id = mode_id.clone();
             }

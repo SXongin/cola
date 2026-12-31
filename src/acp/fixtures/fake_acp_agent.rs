@@ -216,7 +216,7 @@ fn main() {
             "--hang-method-times" => {
                 hang_method_remaining = arguments.next().and_then(|value| value.parse().ok());
             }
-            "--prompt-update" | "--subagent-update" => {
+            "--prompt-update" => {
                 if let Some(update) = arguments.next() {
                     prompt_updates.push(update);
                 }
@@ -226,17 +226,17 @@ fn main() {
                     session_updates.push((session, update));
                 }
             }
-            "--child-session-id" | "--child-id" | "--subagent-session-id" | "--subagent-id" => {
+            "--child-session-id" => {
                 if let Some(id) = arguments.next() {
                     child_session_id = id;
                 }
             }
-            "--child-update" | "--child-session-update" | "--subagent-child-update" => {
+            "--child-update" => {
                 if let Some(update) = arguments.next() {
                     child_updates.push(update);
                 }
             }
-            "--client-request-session" | "--client-request-child-session-id" => {
+            "--client-request-session" => {
                 client_request_session_override = arguments.next();
             }
             "--defer-prompt-updates-until-client-requests" => defer_prompt_updates = true,
@@ -1166,7 +1166,6 @@ fn expand_request_placeholders(
     first_authenticate_id: Option<&str>,
 ) -> String {
     let mut body = template.replace("{{sessionId}}", &escape(session_id));
-    body = body.replace("{{childSessionId}}", &escape(session_id));
     let request_value = match request_id_token.map(str::trim) {
         Some(token) if !token.is_empty() => token.to_string(),
         _ => String::new(),
