@@ -155,13 +155,19 @@ async fn perform_select(core: Arc<SharedCore>, click: SettingsClick, action_seq:
         Ok(Some(options)) => {
             let built =
                 build_settings_cards(&click.thread_key, &click.session_id, &options, &click.page_token);
+            let cards = built.cards;
             if !handles
                 .settings_pages
                 .set_choices_if_latest(&click.page_token, action_seq, built.choices)
             {
                 return SettingsWork::Superseded;
             }
-            let cards = built.cards;
+            if !handles
+                .settings_pages
+                .set_render_if_latest(&click.page_token, action_seq, cards.clone())
+            {
+                return SettingsWork::Superseded;
+            }
             let clicked_page = click.page.min(cards.len().saturating_sub(1));
             SettingsWork::Updated { cards, clicked_page }
         }

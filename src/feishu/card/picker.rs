@@ -13,6 +13,7 @@ const PICKER_HEADER_CHARS: usize = 120;
 /// existing wire shape); larger agent-supplied strings move to the server-side
 /// picker choice registry under a short token/key.
 const PICKER_INLINE_CALLBACK_BYTES: usize = 160;
+const PICKER_PAGE_CONTEXT_BYTES: usize = 96;
 
 /// One server-resolved picker target: the exact `(level, value)` a click
 /// carries when it was too large (or its option id too large) to inline.
@@ -56,6 +57,10 @@ impl PickerChoices {
 pub(crate) struct PickerCards {
     pub(crate) cards: Vec<serde_json::Value>,
     pub(crate) choices: PickerChoices,
+    /// Server-side page-set token injected into every button when a model
+    /// surface spans multiple cards; `None` for single-card model surfaces and
+    /// agent cards.
+    pub(crate) page_token: Option<String>,
 }
 
 fn bounded_label(raw: &str) -> String {
@@ -157,7 +162,7 @@ fn picker_option_bytes(option: &PickerOption, level: Option<&str>) -> usize {
         (Some(token), Some(choice)) => json_string_len(token) + json_string_len(choice) + 80,
         _ => json_string_len(&option.value) + level.map_or(0, |level| json_string_len(level) + 32) + 80,
     };
-    320 + json_string_len(&option.label) + callback
+    320 + json_string_len(&option.label) + callback + PICKER_PAGE_CONTEXT_BYTES
 }
 
 /// A generic option-picker card: one button per option. Shared by the
@@ -477,6 +482,7 @@ pub(crate) fn build_agent_card_with_choices(
     PickerCards {
         cards: vec![card],
         choices,
+        page_token: None,
     }
 }
 
@@ -525,11 +531,16 @@ pub(crate) fn build_model_surface_cards_with_choices(
                 None,
             )],
             choices: PickerChoices::default(),
+            page_token: None,
         },
         [scope] => {
             let mut choices = PickerChoices::default();
             let cards = scope_cards(thread_key, surface.current.as_ref(), scope, back, &mut choices);
-            PickerCards { cards, choices }
+            PickerCards {
+                cards,
+                choices,
+                page_token: None,
+            }
         }
         scopes => {
             let mut choices = PickerChoices::default();
@@ -539,6 +550,7 @@ pub(crate) fn build_model_surface_cards_with_choices(
                 PickerCards {
                     cards: vec![combined],
                     choices,
+                    page_token: None,
                 }
             } else {
                 let mut choices = PickerChoices::default();
@@ -552,12 +564,50 @@ pub(crate) fn build_model_surface_cards_with_choices(
                         &mut choices,
                     ));
                 }
-                PickerCards { cards, choices }
+                PickerCards {
+                    cards,
+                    choices,
+                    page_token: None,
+                }
             }
         }
     };
-    built.cards = bounded_model_cards(thread_key, back, built.cards);
+    let mut cards = bounded_model_cards(thread_key, back, built.cards);
+    let page_token = if cards.len() > 1 {
+        let raw = uuid::Uuid::new_v4().simple().to_string();
+        let token = raw[..16].to_string();
+        for (page, card) in cards.iter_mut().enumerate() {
+            annotate_model_page(card, &token, page);
+        }
+        Some(token)
+    } else {
+        None
+    };
+    built.cards = cards;
+    built.page_token = page_token;
     built
+}
+
+fn annotate_model_page(card: &mut serde_json::Value, token: &str, page: usize) {
+    match card {
+        serde_json::Value::Object(map) => {
+            if map.get("tag").and_then(serde_json::Value::as_str) == Some("button")
+                && let Some(serde_json::Value::Object(payload)) = map.get_mut("value")
+            {
+                payload.insert("picker_page_token".to_string(), json!(token));
+                payload.insert("picker_page".to_string(), json!(page));
+            }
+            for child in map.values_mut() {
+                annotate_model_page(child, token, page);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                annotate_model_page(child, token, page);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn bounded_model_cards(
@@ -777,7 +827,7 @@ fn grouped_option_estimate(
     } else {
         json_string_len(value) + json_string_len(&level) + 80
     };
-    360 + json_string_len(&label) + callback
+    360 + json_string_len(&label) + callback + PICKER_PAGE_CONTEXT_BYTES
 }
 
 /// Page windows over a grouped scope. An option costs one picker row and its
@@ -792,6 +842,7 @@ fn grouped_page_windows<'a>(
     let mut pages: Vec<Vec<&crate::backend::types::ModelOption>> = Vec::new();
     let mut page: Vec<&crate::backend::types::ModelOption> = Vec::new();
     let base_bytes = 600
+        + PICKER_PAGE_CONTEXT_BYTES * 2
         + json_string_len(&bounded_markdown_content(intro))
         + json_string_len(&bounded_header(&format!("🎯 {}", scope.title)))
         + scope
@@ -952,6 +1003,7 @@ fn chunk_picker_cards(
     let mut pages: Vec<&[PickerOption]> = Vec::new();
     let mut start = 0usize;
     let base_bytes = 500
+        + PICKER_PAGE_CONTEXT_BYTES * 2
         + json_string_len(&bounded_header(header))
         + json_string_len(&bounded_markdown_content(intro))
         + usize::from(back) * 200

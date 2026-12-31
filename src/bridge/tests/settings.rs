@@ -1702,3 +1702,109 @@ async fn agent_read_restore_failure_after_support_check_is_error_not_stale_card(
         "a failed restore must not render a stale agent picker card"
     );
 }
+
+#[tokio::test]
+async fn click_first_settings_page_while_later_page_is_still_sending() {
+    let options = vec![SessionConfigOption {
+        id: "many".into(),
+        name: "Many choices".into(),
+        description: None,
+        category: Some("other".into()),
+        kind: SessionConfigOptionKind::Select,
+        current_value: SessionConfigOptionValue::Select("choice_0".into()),
+        options: (0..70)
+            .map(|index| choice(&format!("choice_{index}"), &format!("Choice {index}"), None))
+            .collect(),
+        groups: Vec::new(),
+    }];
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.with_session_config_options("ses_test", options);
+    let calls = backend.set_config_option_calls.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+    platform.reply_ids.lock().unwrap().extend([
+        "msg_settings_race_page_0".to_string(),
+        "msg_settings_race_page_1".to_string(),
+    ]);
+    let (entered, release) =
+        platform.pause_card_containing("reply", "msg_settings_race_start", "（第 2 / 2 页）");
+    let command_app = std::sync::Arc::clone(&app);
+    let command = tokio::spawn(async move {
+        send_command(&command_app, "/settings", "msg_settings_race_start").await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("second settings page send is in flight");
+    let sent_cards = platform.replied_cards().await;
+    assert_eq!(sent_cards.len(), 1, "only page 1 has landed so far");
+    let click = card_button_by_label(&sent_cards[0], "Choice 1")
+        .expect("choice on already-sent first page")
+        .clone();
+    let ack = app
+        .host_action_on_message(click["value"].clone(), "msg_settings_race_page_0")
+        .await
+        .expect("first page click while later page sends acks");
+    let ack_card = ack.card.expect("first page click returns its updated card");
+    assert!(
+        card_text(&ack_card).contains("当前：Choice 1"),
+        "first page ack reflects the selection: {}",
+        card_text(&ack_card)
+    );
+    assert!(crate::feishu::card::session::fits_card(&ack_card));
+    let recorded = calls.lock().await.clone();
+    assert_eq!(recorded.len(), 1, "the click wrote the setting: {recorded:?}");
+    assert_eq!(recorded[0].2, SessionConfigOptionValue::Select("choice_1".into()));
+
+    release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(2), command)
+        .await
+        .expect("settings command finishes")
+        .expect("settings command joins");
+    wait_for(
+        "later settings page reconciled with updated current value",
+        || async {
+            platform
+                .calls
+                .lock()
+                .await
+                .iter()
+                .any(|call| match call {
+                    PlatformCall::UpdateMessage { message_id, card }
+                        if message_id == "msg_settings_race_page_1" =>
+                    {
+                        card_text(card).contains("当前：Choice 1")
+                    }
+                    _ => false,
+                })
+                .then_some(())
+        },
+    )
+    .await;
+    let reply_cards = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|call| matches!(call, PlatformCall::ReplyCard { reply_to, .. } if reply_to == "msg_settings_race_start"))
+        .count();
+    assert_eq!(reply_cards, 2, "both initial pages sent exactly once");
+    let token = click["value"]["page_token"].as_str().unwrap().to_string();
+    let owner = crate::bridge::settings_pages::SettingsPageOwner::new(
+        &crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
+        "ses_test",
+    );
+    let slots = app
+        .core
+        .settings_pages
+        .lookup(&token, &owner)
+        .expect("token tracked");
+    assert_eq!(slots.len(), 2);
+    assert!(
+        slots
+            .iter()
+            .all(|slot| matches!(slot, crate::bridge::settings_pages::PageSlot::Written(_))),
+        "both pages are tracked after initial send: {slots:?}"
+    );
+}

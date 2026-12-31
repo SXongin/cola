@@ -175,6 +175,9 @@ pub struct CallGate {
     /// Whether the test models Feishu accepting a message before the response
     /// is held, making a timeout explicitly ambiguous.
     pub accepted_before_reply: bool,
+    /// Optional card-content needle: only a call whose card JSON contains this
+    /// text is gated (lets a test park a later page's send).
+    pub card_needle: Option<String>,
 }
 
 /// A scripted `reply_card` outcome (spec #561, review #569).
@@ -515,6 +518,28 @@ impl RecordingPlatform {
             entered: entered.clone(),
             release: release.clone(),
             accepted_before_reply: false,
+            card_needle: None,
+        });
+        (entered, release)
+    }
+
+    /// Park the first matching card-bearing call whose card JSON contains
+    /// `needle` (e.g. a later page's page hint), leaving earlier pages free.
+    pub fn pause_card_containing(
+        &self,
+        method: &'static str,
+        target: &str,
+        needle: &str,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *self.pause_call.lock().unwrap() = Some(CallGate {
+            method,
+            target: target.to_string(),
+            entered: entered.clone(),
+            release: release.clone(),
+            accepted_before_reply: false,
+            card_needle: Some(needle.to_string()),
         });
         (entered, release)
     }
@@ -534,6 +559,7 @@ impl RecordingPlatform {
             entered: entered.clone(),
             release: release.clone(),
             accepted_before_reply: true,
+            card_needle: None,
         });
         (entered, release)
     }
@@ -559,12 +585,17 @@ impl RecordingPlatform {
     }
 
     /// Take the installed gate when this call matches it.
-    fn take_gate(&self, method: &str, target: &str) -> Option<CallGate> {
+    fn take_gate(&self, method: &str, target: &str, card: Option<&serde_json::Value>) -> Option<CallGate> {
         let mut slot = self.pause_call.lock().unwrap();
-        match slot.as_ref() {
-            Some(gate) if gate.method == method && gate.target == target => slot.take(),
-            _ => None,
-        }
+        let matches = slot.as_ref().is_some_and(|gate| {
+            gate.method == method
+                && gate.target == target
+                && gate
+                    .card_needle
+                    .as_deref()
+                    .is_none_or(|needle| card.is_some_and(|card| card.to_string().contains(needle)))
+        });
+        if matches { slot.take() } else { None }
     }
 
     /// Every card the app replied to a message with, in call order (C4 query

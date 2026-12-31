@@ -857,17 +857,60 @@ pub(crate) async fn send_settings_card(
             .reply_text(message_id, &error.unwrap_or_default())
             .await?;
     } else {
-        let mut message_ids = Vec::with_capacity(cards.len());
-        for card in &cards {
-            message_ids.push(handles.flow.platform.reply_card(message_id, card).await?);
-        }
         let Some(session_id) = session_id else {
             return Ok(());
         };
         let owner = crate::bridge::settings_pages::SettingsPageOwner::new(thread_key, &session_id);
-        handles.settings_pages.set_pages(&page_token, owner, message_ids);
+        if !handles
+            .settings_pages
+            .begin_send_pages(&page_token, owner.clone(), cards.len())
+        {
+            return Ok(());
+        }
+        for (index, card) in cards.iter().enumerate() {
+            match handles.flow.platform.reply_card(message_id, card).await {
+                Ok(id) => {
+                    handles.settings_pages.complete_page_slot(
+                        &page_token,
+                        index,
+                        crate::bridge::settings_pages::PageSlot::Written(id),
+                    );
+                }
+                Err(error) => {
+                    handles.settings_pages.abort_page_sends(&page_token, index);
+                    return Err(error);
+                }
+            }
+        }
+        reconcile_initial_settings_pages(handles, &page_token, &owner).await;
     }
     Ok(())
+}
+
+async fn reconcile_initial_settings_pages(
+    handles: &CommandHandles,
+    page_token: &str,
+    owner: &crate::bridge::settings_pages::SettingsPageOwner,
+) {
+    let Some(lock) = handles.settings_pages.action_lock(page_token) else {
+        return;
+    };
+    let _guard = lock.lock().await;
+    let Some((cards, slots)) = handles.settings_pages.current_render(page_token, owner) else {
+        return;
+    };
+    for (index, slot) in slots.iter().enumerate() {
+        let crate::bridge::settings_pages::PageSlot::Written(message_id) = slot else {
+            continue;
+        };
+        let card = cards
+            .get(index)
+            .cloned()
+            .unwrap_or_else(super::settings::build_settings_stale_page_card);
+        if let Err(error) = handles.flow.platform.update_message(message_id, &card).await {
+            tracing::warn!("settings initial-send reconcile failed: {error}");
+        }
+    }
 }
 
 /// Send the `/model` card surface's root page. The page is whatever the
@@ -899,9 +942,20 @@ pub(crate) async fn send_model_card(
         }
     };
     let built = super::picker::build_model_surface_cards_with_choices(thread_key, &surface, false);
+    let page_token = built.page_token.clone();
     handles.picker_choices.register(thread_key, built.choices);
-    for card in built.cards {
-        handles.flow.platform.reply_card(message_id, &card).await?;
+    if let Some(token) = page_token.as_deref() {
+        handles
+            .picker_choices
+            .register_pages(thread_key, token, built.cards.len());
+    }
+    for (index, card) in built.cards.iter().enumerate() {
+        let sent = handles.flow.platform.reply_card(message_id, card).await?;
+        if let Some(token) = page_token.as_deref() {
+            handles
+                .picker_choices
+                .complete_page(thread_key, token, index, sent);
+        }
     }
     Ok(())
 }
