@@ -61,10 +61,133 @@ impl AcpSessionStore {
             }
             return;
         }
-        if let Some(session) = state.sessions.get_mut(&neutral) {
-            apply_session_update(session, kind, params, &neutral);
+        let mut target = neutral.clone();
+        if matches!(kind, "session_message" | "session_message_chunk") {
+            match route_session_message(
+                &state,
+                &neutral,
+                generation,
+                wire_session_id,
+                kind,
+                params,
+                update,
+            ) {
+                MessageRoute::Outer => {}
+                MessageRoute::Child(child_id) => target = child_id,
+                MessageRoute::Ignore => {
+                    tracing::debug!(
+                        session = %neutral,
+                        wire = %wire_session_id,
+                        update = kind,
+                        "ignoring ACP session message whose recipient is not a known child"
+                    );
+                    return;
+                }
+            }
+        }
+        if let Some(session) = state.sessions.get_mut(&target) {
+            apply_session_update(session, kind, params, &target);
         }
     }
+}
+
+enum MessageRoute {
+    Outer,
+    Child(String),
+    Ignore,
+}
+
+fn route_session_message(
+    state: &super::StoreState,
+    outer_id: &str,
+    generation: u64,
+    outer_wire: &str,
+    kind: &str,
+    params: &Value,
+    update: &Value,
+) -> MessageRoute {
+    let recipient = update
+        .get("recipientSessionId")
+        .or_else(|| params.get("recipientSessionId"));
+    let Some(recipient) = recipient else {
+        if kind == "session_message_chunk" {
+            return route_chunk_by_message_id(state, outer_id, generation, update);
+        }
+        return MessageRoute::Outer;
+    };
+    let Some(recipient_wire) = recipient.as_str() else {
+        return MessageRoute::Ignore;
+    };
+    if recipient_wire == outer_wire {
+        return MessageRoute::Outer;
+    }
+    let Some(outer) = state.sessions.get(outer_id) else {
+        return MessageRoute::Ignore;
+    };
+    let mut matches = state.sessions.values().filter(|session| {
+        session.generation == generation
+            && session.lost.is_none()
+            && !session.abandoned
+            && session.wire_id == recipient_wire
+            && session
+                .child
+                .as_ref()
+                .is_some_and(|child| child.parent_id == outer_id)
+    });
+    if let Some(child) = matches.next() {
+        if matches.next().is_some() {
+            return MessageRoute::Ignore;
+        }
+        return MessageRoute::Child(child.id.clone());
+    }
+    if let Some(parent_id) = outer.child.as_ref().map(|child| child.parent_id.as_str())
+        && let Some(parent) = state.sessions.get(parent_id)
+        && parent.generation == generation
+        && parent.wire_id == recipient_wire
+        && parent.lost.is_none()
+        && !parent.abandoned
+    {
+        return MessageRoute::Outer;
+    }
+    MessageRoute::Ignore
+}
+
+fn route_chunk_by_message_id(
+    state: &super::StoreState,
+    outer_id: &str,
+    generation: u64,
+    update: &Value,
+) -> MessageRoute {
+    let Some(message_id) = update.get("messageId").and_then(Value::as_str) else {
+        return MessageRoute::Outer;
+    };
+    if state.sessions.get(outer_id).is_some_and(|session| {
+        session
+            .messages
+            .iter()
+            .any(|message| message.id.as_str() == message_id)
+    }) {
+        return MessageRoute::Outer;
+    }
+    let mut matches = state.sessions.values().filter(|session| {
+        session.generation == generation
+            && session.lost.is_none()
+            && !session.abandoned
+            && session
+                .child
+                .as_ref()
+                .is_some_and(|child| child.parent_id == outer_id)
+            && session
+                .messages
+                .iter()
+                .any(|message| message.id.as_str() == message_id)
+    });
+    if let Some(child) = matches.next()
+        && matches.next().is_none()
+    {
+        return MessageRoute::Child(child.id.clone());
+    }
+    MessageRoute::Outer
 }
 
 fn apply_session_update(session: &mut AcpSession, kind: &str, params: &Value, neutral: &str) {
