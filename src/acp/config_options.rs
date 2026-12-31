@@ -401,6 +401,12 @@ impl AcpClient {
         option_id: &str,
         value: &SessionConfigOptionValue,
     ) -> BridgeResult<Option<Vec<SessionConfigOption>>> {
+        if self.sessions.is_child(session_id) {
+            return Err(BridgeError::Client {
+                client: "acp",
+                detail: "ACP child sessions are observed only; session/set_config_option is not permitted for a child".to_string(),
+            });
+        }
         let session_lock = self.session_lock(session_id);
         let _operation = session_lock.lock().await;
         let (process, generation) = self.ensure_session_live(session_id).await?;
@@ -500,6 +506,13 @@ impl AcpClient {
     }
 
     pub(crate) async fn apply_agent_selection(&self, session_id: &str, agent: &str) -> BridgeResult<()> {
+        if self.sessions.is_child(session_id) {
+            return Err(BridgeError::Client {
+                client: "acp",
+                detail: "ACP child sessions are observed only; mode changes are not permitted for a child"
+                    .to_string(),
+            });
+        }
         let session_lock = self.session_lock(session_id);
         let _operation = session_lock.lock().await;
         let (process, generation) = self.ensure_session_live(session_id).await?;

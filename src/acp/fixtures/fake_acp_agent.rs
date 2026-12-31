@@ -58,6 +58,10 @@ fn main() {
     let mut hang_method_remaining: Option<u32> = None;
     let mut next_session = 0u64;
     let mut prompt_updates: Vec<String> = Vec::new();
+    let mut session_updates: Vec<(String, String)> = Vec::new();
+    let mut child_updates: Vec<String> = Vec::new();
+    let mut child_session_id = "fake-child-1".to_string();
+    let mut client_request_session_override: Option<String> = None;
     let mut defer_prompt_updates = false;
     let mut prompt_stop_reason = "end_turn".to_string();
     let mut cancel_stop_reason = "cancelled".to_string();
@@ -212,10 +216,28 @@ fn main() {
             "--hang-method-times" => {
                 hang_method_remaining = arguments.next().and_then(|value| value.parse().ok());
             }
-            "--prompt-update" => {
+            "--prompt-update" | "--subagent-update" => {
                 if let Some(update) = arguments.next() {
                     prompt_updates.push(update);
                 }
+            }
+            "--session-update" => {
+                if let (Some(session), Some(update)) = (arguments.next(), arguments.next()) {
+                    session_updates.push((session, update));
+                }
+            }
+            "--child-session-id" | "--child-id" | "--subagent-session-id" | "--subagent-id" => {
+                if let Some(id) = arguments.next() {
+                    child_session_id = id;
+                }
+            }
+            "--child-update" | "--child-session-update" | "--subagent-child-update" => {
+                if let Some(update) = arguments.next() {
+                    child_updates.push(update);
+                }
+            }
+            "--client-request-session" | "--client-request-child-session-id" => {
+                client_request_session_override = arguments.next();
             }
             "--defer-prompt-updates-until-client-requests" => defer_prompt_updates = true,
             "--prompt-stop-reason" => {
@@ -320,6 +342,9 @@ fn main() {
             }
             _ => {}
         }
+    }
+    for update in child_updates {
+        session_updates.push((child_session_id.clone(), update));
     }
     if let Some(text) = stderr_text {
         eprintln!("{text}");
@@ -520,8 +545,9 @@ fn main() {
             && (client_request_counter as usize) < client_requests.len()
         {
             let index = client_request_counter as usize;
-            let session_id =
-                string_field(line, "sessionId").unwrap_or_else(|| client_request_session.clone());
+            let session_id = client_request_session_override.clone().unwrap_or_else(|| {
+                string_field(line, "sessionId").unwrap_or_else(|| client_request_session.clone())
+            });
             if !send_client_request(
                 &mut stdout,
                 trace.as_deref(),
@@ -597,7 +623,9 @@ fn main() {
             if let Some(remaining) = client_request_times.as_mut() {
                 *remaining -= 1;
             }
-            client_request_session = string_field(line, "sessionId").unwrap_or_default();
+            client_request_session = client_request_session_override
+                .clone()
+                .unwrap_or_else(|| string_field(line, "sessionId").unwrap_or_default());
             client_request_request_id = id_token(line).map(str::to_string);
             client_request_next = Some(0);
             for notification in &client_notifications {
@@ -992,6 +1020,16 @@ fn main() {
                     return;
                 }
             }
+            for (target, update) in &session_updates {
+                let frame = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"{}\",\"update\":{}}}}}",
+                    escape(target),
+                    update
+                );
+                if writeln!(stdout, "{frame}").is_err() || stdout.flush().is_err() {
+                    return;
+                }
+            }
             if prompt_delay_ms > 0 && !prompt_wait_for_cancel && prompt_error.is_none() {
                 std::thread::sleep(std::time::Duration::from_millis(prompt_delay_ms));
             }
@@ -1128,6 +1166,7 @@ fn expand_request_placeholders(
     first_authenticate_id: Option<&str>,
 ) -> String {
     let mut body = template.replace("{{sessionId}}", &escape(session_id));
+    body = body.replace("{{childSessionId}}", &escape(session_id));
     let request_value = match request_id_token.map(str::trim) {
         Some(token) if !token.is_empty() => token.to_string(),
         _ => String::new(),

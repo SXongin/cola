@@ -626,7 +626,7 @@ impl AcpHost {
                     }
                 } else {
                     match self.sessions.session_info(&request.session_id) {
-                        Some(info) => directories_match(&info.directory, directory),
+                        Some(_) => self.session_in_directory(&request.session_id, directory),
                         // A request-scoped elicitation can outlive the local
                         // session record (e.g. during session/delete); keep it
                         // listable so its initiating Chat still receives it.
@@ -1009,8 +1009,7 @@ impl AcpHost {
                 request
                     .session_id
                     .as_deref()
-                    .and_then(|session_id| self.sessions.session_info(session_id))
-                    .is_some_and(|info| directories_match(&info.directory, directory))
+                    .is_some_and(|session_id| self.session_in_directory(session_id, directory))
             })
             .collect()
     }
@@ -1490,9 +1489,34 @@ impl AcpHost {
         Ok((neutral, cwd))
     }
 
+    fn session_in_directory(&self, session_id: &str, directory: &str) -> bool {
+        let mut current = Some(session_id.to_string());
+        for _ in 0..32 {
+            let Some(id) = current else { return false };
+            let Some(info) = self.sessions.session_info(&id) else {
+                return false;
+            };
+            if directories_match(&info.directory, directory) {
+                return true;
+            }
+            current = info.parent_id;
+        }
+        false
+    }
+
     fn resolve_session(&self, params: &Value) -> Result<(String, RootSet), RpcError> {
         let (neutral, cwd) = self.session_context(params)?;
-        let roots = RootSet::new(&cwd).map_err(RpcError::failed)?;
+        let additional = self
+            .sessions
+            .workspace_for(&neutral)
+            .map(|(_, directories)| directories)
+            .unwrap_or_default();
+        let roots = if additional.is_empty() {
+            RootSet::new(&cwd)
+        } else {
+            RootSet::new_with_additional(&cwd, &additional)
+        }
+        .map_err(RpcError::failed)?;
         Ok((neutral, roots))
     }
 
