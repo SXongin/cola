@@ -238,9 +238,14 @@ async fn child_state_idle_with_stop_reasons_maps_to_terminal_run_statuses() {
             RunStatus::Failed,
         ),
         (
+            json!({ "state": "idle", "stopReason": "refusal" }),
+            RunStatus::Failed,
+        ),
+        (
             json!({ "state": "idle", "error": { "message": "boom" } }),
             RunStatus::Failed,
         ),
+        (json!({ "state": "idle" }), RunStatus::Completed),
     ];
     for (state, expected) in cases {
         let args = state_args(state);
@@ -907,6 +912,32 @@ fn malformed_child_state_and_idle_error_are_not_completed() {
         .transcript_with_terminal_live(&parent, Some(1), &|_| None)
         .unwrap();
     assert_eq!(transcript.runs[0].status, RunStatus::Unknown);
+
+    for stop_reason in [json!(7), json!(null), json!({ "bad": true })] {
+        store_update_gen(
+            &store,
+            1,
+            "parent-wire",
+            json!({
+                "sessionUpdate": "subagent_update",
+                "sessionId": "child_1",
+                "state": { "state": "idle", "stopReason": stop_reason }
+            }),
+        );
+        let transcript = store
+            .transcript_with_terminal_live(&parent, Some(1), &|_| None)
+            .unwrap();
+        assert_eq!(
+            transcript.runs[0].status,
+            RunStatus::Unknown,
+            "malformed stopReason {stop_reason} must not fabricate completion"
+        );
+        assert_eq!(
+            store.child_evidence("child_1", Some(1)).unwrap(),
+            ChildEvidence::Unfinished,
+            "malformed stopReason {stop_reason} is not terminal evidence"
+        );
+    }
 
     store_update_gen(
         &store,
@@ -2342,4 +2373,259 @@ async fn child_cancel_admission_rechecks_permission_response_before_cancel() {
         response_pos < cancel_pos,
         "the cancelled permission response must be queued before session/cancel: {events:?}"
     );
+}
+
+#[tokio::test]
+async fn listed_child_before_announcement_is_promoted_under_parent() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    let child_dir = fake.dir().join("child-tree");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&child_dir).unwrap();
+    let project_s = project.to_string_lossy().into_owned();
+    let child_s = child_dir.to_string_lossy().into_owned();
+    let listed_child = json!({
+        "sessionId": "child_1",
+        "cwd": child_s,
+        "title": "Listed child"
+    })
+    .to_string();
+    let args = vec![
+        "--fixed-session-id".to_string(),
+        "parent-wire".to_string(),
+        "--session-capability".to_string(),
+        "list".to_string(),
+        "--listed-session".to_string(),
+        listed_child,
+        "--prompt-update".to_string(),
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child_1",
+            "title": "Announced child",
+            "cwd": child_s,
+            "additionalDirectories": [],
+            "capabilities": { "cancel": {} },
+            "state": { "state": "running" }
+        })
+        .to_string(),
+        "--child-session-id".to_string(),
+        "child_1".to_string(),
+        "--child-update".to_string(),
+        update(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "child only output" }
+        })),
+        "--child-update".to_string(),
+        update(json!({
+            "sessionUpdate": "session_message",
+            "messageId": "msg_listed_child",
+            "content": [{ "type": "text", "text": "hel" }]
+        })),
+        "--child-update".to_string(),
+        update(json!({
+            "sessionUpdate": "session_message_chunk",
+            "messageId": "msg_listed_child",
+            "content": { "type": "text", "text": "lo" }
+        })),
+        "--child-update".to_string(),
+        update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_listed_child",
+            "title": "Run child command",
+            "kind": "execute",
+            "status": "in_progress"
+        })),
+    ];
+    let session_file = fake.dir().join("acp_sessions.json");
+    let client = AcpClient::with_sessions_file(
+        config_with_args(&fake, &args),
+        crate::codex::Authorship::in_memory(),
+        session_file.clone(),
+        "acp",
+    )
+    .expect("persistent client");
+    let parent = create_session(&client, &project_s).await;
+    assert_eq!(parent, "parent-wire");
+
+    // session/list arrives before the parent's subagent_update announcement,
+    // so the listed row is initially adopted as a top-level Session.
+    let before = client
+        .list_sessions(SessionListQuery {
+            parent: ParentFilter::Any,
+            directory: None,
+            limit: None,
+        })
+        .await
+        .expect("initial list");
+    assert!(
+        before.sessions.iter().any(|row| row.id == "child_1"),
+        "the pre-announcement list row is top-level: {:?}",
+        before.sessions
+    );
+    assert!(!client.sessions.is_child("child_1"));
+
+    run_prompt(&client, &parent).await;
+
+    assert!(client.sessions.is_child("child_1"));
+    let info = client
+        .session_info("child_1", Some(&project_s))
+        .await
+        .expect("promoted child info");
+    assert_eq!(info.parent_id.as_deref(), Some(parent.as_str()));
+    assert_eq!(info.directory, child_s);
+
+    let parent_transcript = client.transcript(&parent).await.unwrap();
+    assert_eq!(parent_transcript.runs.len(), 1);
+    assert_eq!(parent_transcript.runs[0].run_id, "child_1");
+    assert_eq!(parent_transcript.runs[0].child_id.as_deref(), Some("child_1"));
+    assert_eq!(parent_transcript.runs[0].status, RunStatus::Running);
+    assert!(
+        !parent_transcript
+            .messages
+            .iter()
+            .any(|message| message.text().contains("child only output")),
+        "promoted child output stays out of the parent transcript"
+    );
+
+    let child_transcript = client.transcript("child_1").await.unwrap();
+    assert!(
+        child_transcript
+            .messages
+            .iter()
+            .any(|message| message.text().contains("child only output")),
+        "child updates attribute to the promoted child: {:?}",
+        child_transcript.messages
+    );
+    assert!(
+        child_transcript
+            .messages
+            .iter()
+            .any(|message| message.text() == "hello"),
+        "session_message_chunk concatenates in the promoted child transcript: {:?}",
+        child_transcript.messages
+    );
+    assert!(
+        child_transcript
+            .messages
+            .iter()
+            .flat_map(|message| &message.parts)
+            .any(|part| matches!(
+                part,
+                crate::backend::Part::Tool(call) if call.identity.call_id == "call_listed_child"
+            )),
+        "child tool updates route to the promoted child"
+    );
+
+    let after = client
+        .list_sessions(SessionListQuery {
+            parent: ParentFilter::Any,
+            directory: None,
+            limit: None,
+        })
+        .await
+        .expect("post-announcement list");
+    assert!(
+        after.sessions.iter().all(|row| row.id != "child_1"),
+        "promoted child is filtered from top-level listing: {:?}",
+        after.sessions
+    );
+    assert!(
+        client
+            .prompt("child_1", "no", &[], &[], None, None, None, None)
+            .await
+            .is_err(),
+        "promoted child stays restricted"
+    );
+    let persisted = std::fs::read_to_string(&session_file).expect("persisted metadata");
+    assert!(
+        persisted.contains("\"parent_id\":\"parent-wire\""),
+        "promotion persists the parent relation: {persisted}"
+    );
+    drop(client);
+
+    let restarted = AcpClient::with_sessions_file(
+        config_with_args(&fake, &args),
+        crate::codex::Authorship::in_memory(),
+        session_file,
+        "acp",
+    )
+    .expect("restarted client");
+    assert!(restarted.sessions.is_child("child_1"));
+    assert_eq!(
+        restarted
+            .session_info("child_1", Some(&project_s))
+            .await
+            .expect("restarted child info")
+            .parent_id
+            .as_deref(),
+        Some(parent.as_str())
+    );
+    let restarted_list = restarted
+        .list_sessions(SessionListQuery {
+            parent: ParentFilter::Any,
+            directory: None,
+            limit: None,
+        })
+        .await
+        .expect("restarted list");
+    assert!(
+        restarted_list.sessions.iter().all(|row| row.id != "child_1"),
+        "promoted child never resurfaces top-level after restart: {:?}",
+        restarted_list.sessions
+    );
+    assert!(
+        restarted
+            .prompt("child_1", "no", &[], &[], None, None, None, None)
+            .await
+            .is_err(),
+        "restarted promoted child remains restricted"
+    );
+}
+
+#[test]
+fn injected_listed_child_promotion_failure_restores_top_level_session() {
+    let (_dir, path, store) = open_sidecar();
+    let _parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    let listed = store
+        .upsert_listed(
+            ListedAcpSession {
+                wire_id: "child_1".into(),
+                cwd: "/listed-child".into(),
+                title: Some("Listed before announcement".into()),
+                updated_ms: Some(10),
+            },
+            1,
+        )
+        .expect("list child before announcement")
+        .expect("listed top-level session");
+    assert_eq!(listed, "child_1");
+    assert!(store.route_matches(&listed, 1));
+    store.set_persist_failure(true);
+    store_update_gen(
+        &store,
+        1,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child_1",
+            "state": { "state": "running" }
+        }),
+    );
+    assert!(!store.is_child("child_1"));
+    let info = store.session_info("child_1").expect("restored top-level info");
+    assert_eq!(info.parent_id, None);
+    assert_eq!(info.title.as_deref(), Some("Listed before announcement"));
+    assert_eq!(info.directory, "/listed-child");
+    assert!(
+        store.route_matches("child_1", 1),
+        "failed promotion restores the pre-existing listed route"
+    );
+    store.set_persist_failure(false);
+    drop(store);
+    let reopened = AcpSessionStore::open(path, "acp").expect("reopen sidecar");
+    let info = reopened.session_info("child_1").expect("reopened info");
+    assert_eq!(info.parent_id, None);
+    assert_eq!(info.title.as_deref(), Some("Listed before announcement"));
 }

@@ -930,3 +930,24 @@ drain notification with the existing deadline and retries, so the cancelled
 permission response frame is queued before `session/cancel`. Unconditional
 callers share the same recheck loop while retaining their non-conditional
 admission behavior.
+
+
+## Update (2027-01-01, ticket #1600 gate R2): listed-child promotion and malformed stop reasons
+
+- When `session/list` returns a child wire id before the parent's
+  `subagent_update`, `session/list` initially stores that row as a listed
+  top-level session at generation 0. When the parent announcement arrives, that
+  listed/restored inactive top-level session is promoted in place into the
+  announced child under its parent instead of being rejected: it keeps its
+  neutral id, route, title and workspace, receives child metadata and the
+  announcement state/capabilities, persists `parent_id`, and is filtered from
+  top-level listing thereafter. Persist-failure rollback restores the top-level
+  session and its pre-existing route/persisted record; a live
+  current-generation top-level session with the same wire id remains a rejected
+  collision, and a child under a different parent is never reparented.
+- A child `idle` state with a present non-string `stopReason` (including
+  `null`, a number, or an object) is malformed state and maps to Unknown with
+  Unfinished (non-terminal) child evidence, never Completed. An absent
+  `stopReason` keeps the ordinary-completion default: Completed when no error
+  payload is present, Failed when one is. Valid `cancelled`, `error`, `refusal`
+  and ordinary stop reasons retain their Cancelled/Failed/Completed mappings.
