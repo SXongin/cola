@@ -859,12 +859,21 @@ facts without adding a subagent card:
 - Child cleanup is persistence-first: `fail_load`, `mark_detached`, `mark_lost`
   and delete rollback build the updated sidecar records, persist them, and only
   then apply the in-memory session/route changes; a persistence failure returns
-  an error and leaves memory and disk unchanged. A stale-generation failed load
-  is ignored without touching a live generation's children, and callers surface
+  an error while persisted descendant records remain unchanged. On a failed
+  load or detach cleanup persistence failure the parent itself is still rolled
+  out of its transient live generation/session state, its route and descendant
+  routes are removed, and loading is cleared so the next operation retries
+  restore instead of treating the never-loaded generation as live; child
+  updates are never permanently historical. A stale-generation failed load is
+  ignored without touching a live generation's children, and callers surface
   failed-load/detach cleanup errors instead of silently succeeding.
-- A child `subagent_update` whose sidecar write fails rolls back the in-memory
-  child registration/update, keeping memory and disk consistent, and the wire id
-  remains fail-closed against `session/list` adoption for that process.
+- A child `subagent_update` is recorded as a child only after validation
+  succeeds; a stray update colliding with an existing top-level wire id never
+  poisons listing. If the child sidecar write fails, the in-memory child
+  registration/update rolls back and that wire id stays fail-closed against
+  `session/list` adoption for the process. Successful child cleanup clears the
+  in-process known-child wire ids so same-process top-level reuse/list adoption
+  of the freed wire id works again; delete rollback restores the restriction.
 - `interrupt` on an idle/terminal child sends no `session/cancel`; after a
   successful cancel for a live child the local child state records the
   cancelled outcome so the run settles even if the agent emits no follow-up
