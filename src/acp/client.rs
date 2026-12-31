@@ -101,6 +101,11 @@ pub(crate) struct AcpClient {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    /// Optional test seam: pauses synchronously inside the admission closure
+    /// after the session-store check matched and while its lock is still held,
+    /// before the frame can be sent. `None` in production.
+    pub(crate) child_cancel_admission_gate:
+        std::sync::Mutex<Option<(tokio::sync::oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     detaching: tokio::sync::watch::Sender<bool>,
     _detaching_keepalive: tokio::sync::watch::Receiver<bool>,
     tasks: TasksHandle,
@@ -143,6 +148,7 @@ impl AcpClient {
             connection_nonce: connection_nonce(),
             pass: tokio::sync::Mutex::new(()),
             child_cancel_gate: std::sync::Mutex::new(None),
+            child_cancel_admission_gate: std::sync::Mutex::new(None),
             detaching,
             _detaching_keepalive: detaching_keepalive,
             tasks: TasksHandle::new(),

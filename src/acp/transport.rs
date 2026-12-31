@@ -130,6 +130,30 @@ impl OutgoingFrame {
     }
 }
 
+/// A reserved outgoing slot carrying one frame for a conditional admission
+/// closure. The closure decides whether to send while any caller-side lock it
+/// needs is still held; dropping it releases the reserved slot without sending.
+pub(crate) struct ReservedFrame {
+    permit: mpsc::OwnedPermit<OutgoingFrame>,
+    frame: OutgoingFrame,
+    shared: Arc<ProcessShared>,
+}
+
+impl ReservedFrame {
+    /// Admit the frame into the transport only while the connection is still
+    /// open and its receiver is live. Returns false when the frame was dropped
+    /// or the channel closed before it could be sent. Tokio's `OwnedPermit::send`
+    /// returns the sender even after receiver close, so both the returned
+    /// sender's closed state and the shared connection flag are checked.
+    pub(crate) fn send(self) -> bool {
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        let sender = self.permit.send(self.frame);
+        !sender.is_closed() && !self.shared.closed.load(Ordering::SeqCst)
+    }
+}
+
 /// One URL elicitation frame's synchronous reservation: the agent-chosen id
 /// plus a token this exact arrival owns, so rejection cleanup never strips a
 /// concurrent valid create carrying the same id.
@@ -400,6 +424,10 @@ pub(crate) struct AcpProcess {
     shared: Arc<ProcessShared>,
     child: Arc<Mutex<Option<ChildSlot>>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Optional test seam: pauses a conditional frame admission after queue
+    /// reservation and permission waits, immediately before the admission
+    /// closure runs. `None` in production.
+    pub(crate) admission_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
 impl AcpProcess {
@@ -508,6 +536,7 @@ impl AcpProcess {
             shared,
             child,
             tasks: Mutex::new(vec![writer, reader, stderr_task, watcher]),
+            admission_gate: Mutex::new(None),
         }))
     }
 
@@ -666,23 +695,91 @@ impl AcpProcess {
         method: &str,
         timeout: Duration,
     ) -> Result<()> {
-        let sent = self
-            .enqueue_after_permission_responses_if(frame, permissions_session, method, timeout, || true)
-            .await?;
-        debug_assert!(sent, "an unconditional permission-ordered frame is sent");
-        Ok(())
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.shared.closed.load(Ordering::SeqCst) {
+                return Err(AcpError::NotRunning {
+                    command: self.shared.command.clone(),
+                    detail: self.shared.current_close_detail(),
+                });
+            }
+            let permit =
+                match tokio::time::timeout_at(deadline, self.shared.outgoing.clone().reserve_owned()).await {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => {
+                        return Err(AcpError::NotRunning {
+                            command: self.shared.command.clone(),
+                            detail: "the outgoing queue closed".to_string(),
+                        });
+                    }
+                    Err(_) => {
+                        return Err(AcpError::Timeout {
+                            command: self.shared.command.clone(),
+                            method: method.to_string(),
+                            millis: timeout.as_millis(),
+                        });
+                    }
+                };
+            {
+                let active = self
+                    .shared
+                    .inbound_permissions
+                    .lock()
+                    .expect("acp inbound permissions");
+                if active.get(permissions_session).copied().unwrap_or(0) == 0 {
+                    if self.shared.closed.load(Ordering::SeqCst) {
+                        return Err(AcpError::NotRunning {
+                            command: self.shared.command.clone(),
+                            detail: self.shared.current_close_detail(),
+                        });
+                    }
+                    permit.send(OutgoingFrame::plain(frame.clone()));
+                    return Ok(());
+                }
+            }
+            let notified = self.shared.inbound_permissions_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let count = {
+                let active = self
+                    .shared
+                    .inbound_permissions
+                    .lock()
+                    .expect("acp inbound permissions");
+                active.get(permissions_session).copied().unwrap_or(0)
+            };
+            if count == 0 {
+                continue;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Err(AcpError::Timeout {
+                    command: self.shared.command.clone(),
+                    method: method.to_string(),
+                    millis: timeout.as_millis(),
+                });
+            }
+        }
     }
 
-    async fn enqueue_after_permission_responses_if<F>(
+    async fn pause_admission_gate(&self) {
+        let gate = self.admission_gate.lock().expect("acp admission gate").take();
+        let Some((reached, release)) = gate else {
+            return;
+        };
+        let _ = reached.send(());
+        let _ = release.await;
+    }
+
+    async fn enqueue_after_permission_responses_admit<F>(
         &self,
         frame: Value,
         permissions_session: &str,
         method: &str,
         timeout: Duration,
-        should_send: F,
+        admit: F,
     ) -> Result<bool>
     where
-        F: Fn() -> bool + Send + Sync,
+        F: FnOnce(ReservedFrame) -> bool + Send,
     {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -732,25 +829,19 @@ impl AcpProcess {
                         detail: self.shared.current_close_detail(),
                     });
                 }
-                if !should_send() {
-                    return Ok(false);
-                }
+                self.pause_admission_gate().await;
                 if self.shared.closed.load(Ordering::SeqCst) {
                     return Err(AcpError::NotRunning {
                         command: self.shared.command.clone(),
                         detail: self.shared.current_close_detail(),
                     });
                 }
-                let active = self
-                    .shared
-                    .inbound_permissions
-                    .lock()
-                    .expect("acp inbound permissions");
-                if active.get(permissions_session).copied().unwrap_or(0) == 0 {
-                    permit.send(OutgoingFrame::plain(frame.clone()));
-                    return Ok(true);
-                }
-                continue;
+                let reserved = ReservedFrame {
+                    permit,
+                    frame: OutgoingFrame::plain(frame),
+                    shared: Arc::clone(&self.shared),
+                };
+                return Ok(admit(reserved));
             }
             let notified = self.shared.inbound_permissions_notify.notified();
             tokio::pin!(notified);
@@ -861,26 +952,35 @@ impl AcpProcess {
         permissions_session: &str,
         timeout: Duration,
     ) -> Result<()> {
-        let _ = self
-            .notify_after_permissions_if(method, params, permissions_session, timeout, || true)
-            .await?;
-        Ok(())
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return Err(AcpError::NotRunning {
+                command: self.shared.command.clone(),
+                detail: self.shared.current_close_detail(),
+            });
+        }
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        self.enqueue_after_permission_responses(frame, permissions_session, method, timeout)
+            .await
     }
 
-    /// Send one JSON-RPC notification once its permission ordering and queue
-    /// admission are satisfied, but only if `should_send` still holds at the
-    /// last responsible moment (synchronously after every await and
-    /// immediately before frame admission). Returns whether the frame was sent.
-    pub(crate) async fn notify_after_permissions_if<F>(
+    /// Reserve a permission-ordered outgoing slot after every await and
+    /// permission wait, then hand the reserved frame to `admit`. The closure
+    /// performs its final state check and sends the frame while holding any
+    /// caller-side state lock, with no transport lock held across it.
+    pub(crate) async fn notify_after_permissions_admit<F>(
         &self,
         method: &str,
         params: Value,
         permissions_session: &str,
         timeout: Duration,
-        should_send: F,
+        admit: F,
     ) -> Result<bool>
     where
-        F: Fn() -> bool + Send + Sync,
+        F: FnOnce(ReservedFrame) -> bool + Send,
     {
         if self.shared.closed.load(Ordering::SeqCst) {
             return Err(AcpError::NotRunning {
@@ -893,7 +993,7 @@ impl AcpProcess {
             "method": method,
             "params": params,
         });
-        self.enqueue_after_permission_responses_if(frame, permissions_session, method, timeout, should_send)
+        self.enqueue_after_permission_responses_admit(frame, permissions_session, method, timeout, admit)
             .await
     }
 

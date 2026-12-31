@@ -316,6 +316,32 @@ impl AcpSessionStore {
         )
     }
 
+    /// Run `admit` while holding the session-store lock, only if the child is
+    /// still the same live cancelable session. State transitions cannot
+    /// interleave between the check and the caller's synchronous frame send.
+    pub(crate) fn with_child_cancel_match<R>(
+        &self,
+        session_id: &str,
+        wire_id: &str,
+        generation: u64,
+        admit: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let state = self.state.lock().expect("acp sessions");
+        let session = state.sessions.get(session_id)?;
+        let child = session.child.as_ref()?;
+        let live = matches!(
+            child.state,
+            ChildWorkState::Running | ChildWorkState::RequiresAction
+        );
+        if session.wire_id == wire_id && session.generation == generation && child.cancel && live {
+            let admitted = admit();
+            drop(state);
+            Some(admitted)
+        } else {
+            None
+        }
+    }
+
     /// Locally record the cancelled outcome after a child `session/cancel` was
     /// sent, so the run does not remain live if the agent emits no follow-up
     /// `subagent_update`.

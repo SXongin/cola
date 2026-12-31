@@ -60,15 +60,23 @@ impl AcpClient {
                 return Ok(false);
             }
             let sessions = Arc::clone(&self.sessions);
+            let admission_gate = &self.child_cancel_admission_gate;
             let session = session_id.to_string();
             let wire = wire_id.clone();
             let sent = process
-                .notify_after_permissions_if(
+                .notify_after_permissions_admit(
                     "session/cancel",
                     json!({ "sessionId": &wire_id }),
                     &wire_id,
                     self.timeouts.request,
-                    move || sessions.child_cancel_matches(&session, &wire, generation),
+                    move |reserved| {
+                        sessions
+                            .with_child_cancel_match(&session, &wire, generation, || {
+                                pause_child_cancel_admission_gate(admission_gate);
+                                reserved.send()
+                            })
+                            .unwrap_or(false)
+                    },
                 )
                 .await
                 .map_err(AcpClient::client_error)?;
@@ -110,4 +118,15 @@ impl AcpClient {
         };
         self.sessions.child_evidence(child_id, live_generation)
     }
+}
+
+fn pause_child_cancel_admission_gate(
+    gate: &std::sync::Mutex<Option<(tokio::sync::oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+) {
+    let gate = gate.lock().expect("acp child cancel admission gate").take();
+    let Some((reached, release)) = gate else {
+        return;
+    };
+    let _ = reached.send(());
+    let _ = release.recv();
 }
