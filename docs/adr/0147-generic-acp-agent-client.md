@@ -951,3 +951,15 @@ admission behavior.
   `stopReason` keeps the ordinary-completion default: Completed when no error
   payload is present, Failed when one is. Valid `cancelled`, `error`, `refusal`
   and ordinary stop reasons retain their Cancelled/Failed/Completed mappings.
+
+## Update (2027-01-01, ticket #1600 gate R2 follow-up): unambiguous child resolution
+
+Child announcement resolution now inspects every session sharing the announced
+wire id. Promotion requires exactly one matching session, with no duplicate or
+stale record present; the candidate must be an inactive, non-lost, non-abandoned
+generation-0 top-level session, and no current-generation route may point away
+from it. Live current-generation collisions, stale lost records alongside a
+live session, ambiguous duplicate candidates, and route collisions reject the
+announcement before any session, route, persisted record, or known-child state
+mutates. A rolled-back promotion removes the newly added known-child wire
+marker so the restored top-level session remains listable in the same process.

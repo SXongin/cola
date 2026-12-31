@@ -222,6 +222,7 @@ struct ChildUpdateUndo {
     route_touched: Option<((u64, String), Option<String>)>,
     removed_route: Option<((u64, String), String)>,
     old_persisted: Option<PersistedAcpSession>,
+    remove_known_child_wire: Option<String>,
 }
 
 fn no_child_update() -> ChildUpdate {
@@ -269,6 +270,9 @@ impl ChildUpdate {
             None => {
                 state.persisted.remove(client_id, &undo.child_id);
             }
+        }
+        if let Some(wire) = undo.remove_known_child_wire {
+            state.known_child_wires.remove(&wire);
         }
     }
 }
@@ -796,7 +800,10 @@ impl AcpSessionStore {
         };
         let created = origin == ChildOrigin::Created;
         let promoted = origin == ChildOrigin::Promoted;
+        let known_child_wire_was_present = state.known_child_wires.contains(child_wire);
         state.known_child_wires.insert(child_wire.to_string());
+        let remove_known_child_wire =
+            (promoted && !known_child_wire_was_present).then(|| child_wire.to_string());
         let stamp = advance_clock(state);
         let old_generation = state.sessions.get(&child_id).map(|session| session.generation);
         let old_persisted = state.persisted.get(client_id, &child_id).cloned();
@@ -853,6 +860,7 @@ impl AcpSessionStore {
                 current_route_before,
                 removed_route,
                 old_persisted,
+                remove_known_child_wire,
             },
         )
         .unwrap_or_else(no_child_update)
@@ -932,6 +940,7 @@ struct ChildFinish<'a> {
     current_route_before: Option<String>,
     removed_route: Option<((u64, String), String)>,
     old_persisted: Option<PersistedAcpSession>,
+    remove_known_child_wire: Option<String>,
 }
 
 fn finish_child_update(
@@ -950,6 +959,7 @@ fn finish_child_update(
         current_route_before,
         removed_route,
         old_persisted,
+        remove_known_child_wire,
     } = finish;
     let effective_cwd = effective_workspace(state, &child_id).map(|(cwd, _)| cwd)?;
     let session = state.sessions.get_mut(&child_id)?;
@@ -974,6 +984,7 @@ fn finish_child_update(
         route_touched,
         removed_route,
         old_persisted,
+        remove_known_child_wire,
     });
     Some(ChildUpdate { changed, undo })
 }
@@ -1003,39 +1014,54 @@ fn child_would_cycle(state: &StoreState, parent_neutral: &str, child_id: &str) -
     true
 }
 
+fn route_matches_candidate(state: &StoreState, generation: u64, child_wire: &str, candidate: &str) -> bool {
+    state
+        .routes
+        .get(&(generation, child_wire.to_string()))
+        .is_none_or(|neutral| neutral == candidate)
+}
+
 fn resolve_child(
     state: &mut StoreState,
     parent_neutral: &str,
     generation: u64,
     child_wire: &str,
 ) -> Option<(String, ChildOrigin)> {
-    let existing = state
+    let same_wire: Vec<String> = state
         .sessions
         .iter()
-        .find(|(_, session)| session.wire_id == child_wire && session.child.is_some())
-        .map(|(id, _)| id.clone());
-    if let Some(existing) = existing {
-        let session = state.sessions.get(&existing)?;
-        let child = session.child.as_ref()?;
-        if child.parent_id != parent_neutral {
-            return None;
-        }
-        return Some((existing, ChildOrigin::Existing));
-    }
-    if let Some(existing) = state
-        .sessions
-        .iter()
-        .find(|(_, session)| session.wire_id == child_wire)
+        .filter(|(_, session)| session.wire_id == child_wire)
         .map(|(id, _)| id.clone())
-    {
-        let session = state.sessions.get(&existing)?;
-        if session.generation != 0 || session.abandoned || session.loading {
+        .collect();
+    if same_wire.len() > 1 {
+        return None;
+    }
+    if let Some(existing) = same_wire.first() {
+        let session = state.sessions.get(existing)?;
+        if let Some(child) = session.child.as_ref() {
+            if child.parent_id != parent_neutral {
+                return None;
+            }
+            if !route_matches_candidate(state, generation, child_wire, existing) {
+                return None;
+            }
+            return Some((existing.clone(), ChildOrigin::Existing));
+        }
+        if session.generation != 0
+            || session.abandoned
+            || session.loading
+            || session.lost.is_some()
+            || session.active_turn.is_some()
+            || session.status != SessionStatus::Idle
+            || child_would_cycle(state, parent_neutral, existing)
+            || !route_matches_candidate(state, generation, child_wire, existing)
+        {
             return None;
         }
-        if child_would_cycle(state, parent_neutral, &existing) {
-            return None;
-        }
-        return Some((existing, ChildOrigin::Promoted));
+        return Some((existing.clone(), ChildOrigin::Promoted));
+    }
+    if state.routes.contains_key(&(generation, child_wire.to_string())) {
+        return None;
     }
     let now = advance_clock(state);
     let neutral = allocate_neutral(state, child_wire, generation);

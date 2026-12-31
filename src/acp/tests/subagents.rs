@@ -2623,9 +2623,181 @@ fn injected_listed_child_promotion_failure_restores_top_level_session() {
         "failed promotion restores the pre-existing listed route"
     );
     store.set_persist_failure(false);
+    let relisted = store
+        .upsert_listed(
+            ListedAcpSession {
+                wire_id: "child_1".into(),
+                cwd: "/listed-child".into(),
+                title: Some("Relisted after rollback".into()),
+                updated_ms: Some(20),
+            },
+            1,
+        )
+        .expect("relist rolled-back promotion")
+        .expect("rolled-back promotion remains listable in the same process");
+    assert_eq!(relisted, "child_1");
+    let info = store.session_info("child_1").expect("relisted info");
+    assert_eq!(info.parent_id, None);
+    assert_eq!(info.title.as_deref(), Some("Relisted after rollback"));
+    assert!(store.route_matches("child_1", 1));
     drop(store);
     let reopened = AcpSessionStore::open(path, "acp").expect("reopen sidecar");
     let info = reopened.session_info("child_1").expect("reopened info");
     assert_eq!(info.parent_id, None);
-    assert_eq!(info.title.as_deref(), Some("Listed before announcement"));
+    assert_eq!(info.title.as_deref(), Some("Relisted after rollback"));
+}
+
+#[test]
+fn promotion_rejects_stale_lost_and_live_top_level_collision() {
+    let (_dir, path, store) = open_sidecar();
+    let old = store
+        .insert("X".into(), "/old".into(), 1, 1)
+        .expect("insert old X");
+    assert_eq!(old, "X");
+    store
+        .mark_lost(&old, "stale lost record")
+        .expect("mark old X lost");
+    drop(store);
+
+    let store = AcpSessionStore::open(path, "acp").expect("reopen with stale lost record");
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 2, 2)
+        .expect("insert parent");
+    let live = store
+        .insert("X".into(), "/live".into(), 2, 2)
+        .expect("insert live X collision");
+    assert_eq!(live, "X#2");
+    let listed = store
+        .upsert_listed(
+            ListedAcpSession {
+                wire_id: "X".into(),
+                cwd: "/live".into(),
+                title: Some("Live X".into()),
+                updated_ms: Some(20),
+            },
+            2,
+        )
+        .expect("list live X")
+        .expect("live X is listable");
+    assert_eq!(listed, live);
+    assert!(store.route_matches(&live, 2));
+    assert_eq!(
+        store.neutral_for_wire(2, "X").map(|(id, _)| id),
+        Some(live.clone())
+    );
+
+    store_update_gen(
+        &store,
+        2,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "X",
+            "title": "Must not promote",
+            "state": { "state": "running" }
+        }),
+    );
+
+    assert!(!store.is_child("X"));
+    assert!(!store.is_child(&live));
+    assert_eq!(store.session_info("X").unwrap().parent_id, None);
+    let live_info = store.session_info(&live).unwrap();
+    assert_eq!(live_info.parent_id, None);
+    assert_eq!(live_info.title.as_deref(), Some("Live X"));
+    assert_eq!(live_info.directory, "/live");
+    assert_eq!(
+        store.neutral_for_wire(2, "X").map(|(id, _)| id),
+        Some(live.clone()),
+        "live route is never overwritten"
+    );
+    assert!(store.route_matches(&live, 2));
+    let transcript = store
+        .transcript_with_terminal_live(&parent, Some(2), &|_| None)
+        .unwrap();
+    assert!(
+        transcript.runs.is_empty(),
+        "stale lost or live collision is not promoted into the parent: {:?}",
+        transcript.runs
+    );
+    let relisted = store
+        .upsert_listed(
+            ListedAcpSession {
+                wire_id: "X".into(),
+                cwd: "/live".into(),
+                title: Some("Still live".into()),
+                updated_ms: Some(30),
+            },
+            2,
+        )
+        .expect("relist live X after rejected announcement")
+        .expect("rejected announcement does not poison live listing");
+    assert_eq!(relisted, live);
+    assert_eq!(
+        store.session_info(&live).unwrap().title.as_deref(),
+        Some("Still live")
+    );
+}
+
+#[test]
+fn promotion_rejects_multiple_non_child_sessions_sharing_wire_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("acp_sessions.json");
+    let persisted = json!({
+        "version": 1,
+        "sessions": {
+            "acp": {
+                "X": {
+                    "wire_id": "X",
+                    "cwd": "/one",
+                    "title": "First candidate",
+                    "created_ms": 1,
+                    "updated_ms": 1,
+                    "lost": null,
+                    "default_mode": null,
+                    "parent_id": null
+                },
+                "X#2": {
+                    "wire_id": "X",
+                    "cwd": "/two",
+                    "title": "Second candidate",
+                    "created_ms": 2,
+                    "updated_ms": 2,
+                    "lost": null,
+                    "default_mode": null,
+                    "parent_id": null
+                }
+            }
+        }
+    });
+    std::fs::write(&path, persisted.to_string()).expect("write duplicate session sidecar");
+    let store = AcpSessionStore::open(path, "acp").expect("open duplicate candidates");
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 2, 2)
+        .expect("insert parent");
+    store_update_gen(
+        &store,
+        2,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "X",
+            "state": { "state": "running" }
+        }),
+    );
+    assert!(!store.is_child("X"));
+    assert!(!store.is_child("X#2"));
+    assert_eq!(store.session_info("X").unwrap().parent_id, None);
+    assert_eq!(store.session_info("X#2").unwrap().parent_id, None);
+    assert!(
+        store.neutral_for_wire(2, "X").is_none(),
+        "ambiguous candidates get no child route"
+    );
+    let transcript = store
+        .transcript_with_terminal_live(&parent, Some(2), &|_| None)
+        .unwrap();
+    assert!(
+        transcript.runs.is_empty(),
+        "no ambiguous candidate is promoted: {:?}",
+        transcript.runs
+    );
 }
