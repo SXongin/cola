@@ -11,7 +11,7 @@ use crate::backend::{Backend, ServerLifecycle};
 use crate::bridge::handler::App;
 use crate::bridge::test_support::{
     HostCardAction, PlatformCall, RecordingPlatform, card_buttons, card_text, incoming, seed_entry,
-    test_config, wait_for,
+    seed_pending, test_config, wait_for,
 };
 use crate::config::{SessionEntry, ThreadKey};
 use crate::state::StateLayout;
@@ -728,7 +728,17 @@ async fn bridge_app(
     client: Arc<AcpClient>,
     entries: &[(&str, &str, &str)],
 ) -> (Arc<App>, Arc<RecordingPlatform>) {
-    let cfg = test_config(&fake.dir().join("sessions.json"));
+    bridge_app_in(fake, client, entries, None).await
+}
+
+async fn bridge_app_in(
+    fake: &FakeAcpAgent,
+    client: Arc<AcpClient>,
+    entries: &[(&str, &str, &str)],
+    work_dir: Option<&str>,
+) -> (Arc<App>, Arc<RecordingPlatform>) {
+    let mut cfg = test_config(&fake.dir().join("sessions.json"));
+    cfg.bridge.work_dir = work_dir.map(std::path::PathBuf::from);
     let layout = StateLayout::from_config(&cfg);
     let platform = Arc::new(RecordingPlatform::new());
     let platform_dyn: Arc<dyn crate::feishu::Platform> = Arc::clone(&platform) as _;
@@ -941,6 +951,7 @@ async fn fresh_chat_message_auth_card_routes_to_chat_without_persisted_pending()
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join("project");
     std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
     let args = vec![
         "--auth-method".to_string(),
         auth_method("login", "浏览器登录"),
@@ -950,9 +961,9 @@ async fn fresh_chat_message_auth_card_routes_to_chat_without_persisted_pending()
         "1".to_string(),
     ];
     let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
-    let (app, platform) = bridge_app(&fake, Arc::clone(&client), &[]).await;
+    let (app, platform) = bridge_app_in(&fake, Arc::clone(&client), &[], Some(&project_text)).await;
     let chat = ThreadKey::new("chat_fresh".into(), "chat_fresh".into());
-    let directory = app.default_session_directory();
+    let directory = project_text.clone();
     let first = {
         let app = Arc::clone(&app);
         tokio::spawn(async move {
@@ -1029,6 +1040,143 @@ async fn fresh_chat_message_auth_card_routes_to_chat_without_persisted_pending()
     }
     assert_eq!(request_count(&fake, "authenticate"), 1);
     assert_eq!(request_count(&fake, "session/new"), 2);
+}
+
+#[tokio::test]
+async fn pending_in_same_directory_does_not_steal_fresh_chat_auth_or_consent_cards() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "requestId": "{{requestId}}",
+        "mode": "url",
+        "elicitationId": "oauth-fresh",
+        "url": "https://auth.example.test:8443/connect?elicitationId=oauth-fresh",
+        "message": "请授权仓库访问"
+    });
+    let mut args = vec![
+        "--auth-method".to_string(),
+        auth_method("login", "浏览器登录"),
+        "--auth-required-method".to_string(),
+        "session/new".to_string(),
+        "--auth-required-times".to_string(),
+        "1".to_string(),
+        "--client-request-trigger".to_string(),
+        "authenticate".to_string(),
+        "--client-request-times".to_string(),
+        "1".to_string(),
+        "--authenticate-wait-for-client-request".to_string(),
+    ];
+    args.extend(script_args(&[("elicitation/create", request)]));
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let (app, platform) = bridge_app_in(&fake, Arc::clone(&client), &[], Some(&project_text)).await;
+    let chat_a = ThreadKey::new("chat_a".into(), "chat_a".into());
+    let chat_b = ThreadKey::new("chat_b".into(), "chat_b".into());
+    seed_pending(
+        &app,
+        crate::bridge::session::PendingEntry::new(chat_b.clone(), project_text.clone()),
+    )
+    .await;
+    let first = {
+        let app = Arc::clone(&app);
+        tokio::spawn(async move {
+            app.handle_message(incoming(
+                "msg_fresh_a".into(),
+                "chat_a".into(),
+                "p2p".into(),
+                None,
+                "第一条".into(),
+                None,
+            ))
+            .await;
+        })
+    };
+    let pending = wait_auth(&client, &project_text, 1).await;
+    assert_eq!(pending[0].origin_thread, Some(chat_a.clone()));
+    let mut seen = std::collections::HashSet::new();
+    app.auth.sweep(&app.flow_handles(), &mut seen).await;
+    let auth_targets: Vec<String> = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter_map(|call| match call {
+            PlatformCall::SendCard { receive_id, .. } => Some(receive_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        auth_targets.iter().any(|target| target == "chat_a"),
+        "the auth card goes to the originating fresh Chat: {auth_targets:?}"
+    );
+    assert!(
+        !auth_targets.iter().any(|target| target == "chat_b"),
+        "the unrelated pending Chat must not receive the auth card: {auth_targets:?}"
+    );
+    let select_client = Arc::clone(&client);
+    let req_id = pending[0].id.clone();
+    let dir_for_select = project_text.clone();
+    let select = tokio::spawn(async move {
+        select_client
+            .select_auth_method("", &req_id, "login", Some(&dir_for_select))
+            .await
+    });
+    let questions = wait_until("auth URL elicitation", || async {
+        let questions = client
+            .list_questions(Some(&project_text))
+            .await
+            .expect("list questions");
+        (questions.len() == 1).then_some(questions)
+    })
+    .await;
+    let question = &questions[0];
+    assert!(question.is_directory());
+    app.question.sweep(&app.flow_handles(), &mut seen).await;
+    let calls = platform.calls.lock().await;
+    let consent_targets: Vec<(String, String)> = calls
+        .iter()
+        .filter_map(|call| match call {
+            PlatformCall::SendCard { receive_id, card, .. } => Some((receive_id.clone(), card_text(card))),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        consent_targets
+            .iter()
+            .any(|(target, text)| target == "chat_a" && text.contains("请授权仓库访问")),
+        "the directory-scoped consent card goes to the fresh Chat A: {consent_targets:?}"
+    );
+    assert!(
+        !consent_targets.iter().any(|(target, _)| target == "chat_b"),
+        "pending Chat B must not steal the fresh creation's consent card: {consent_targets:?}"
+    );
+    drop(calls);
+    client
+        .reply_question("", &question.id, &[], Some(&project_text))
+        .await
+        .expect("accept consent");
+    select
+        .await
+        .expect("select task")
+        .expect("authenticate")
+        .expect_none("accepted URL completes auth");
+    first.await.expect("first message task");
+    wait_for("fresh chat session mapped", || async {
+        app.sessions
+            .lock()
+            .await
+            .get_active(&chat_a)
+            .is_some()
+            .then_some(())
+    })
+    .await;
+    let store = app.sessions.lock().await;
+    assert!(store.pending_for(&chat_a).is_none());
+    assert!(
+        store.pending_for(&chat_b).is_some(),
+        "the unrelated pending Chat B remains intact"
+    );
 }
 
 #[test]
