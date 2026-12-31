@@ -366,6 +366,204 @@ async fn loopback_auth_url_shows_fallback_and_never_reports_success() {
     assert_eq!(request_count(&fake, "session/new"), 2);
 }
 
+#[test]
+fn loopback_auth_elicitation_is_recorded_synchronously_at_arrival() {
+    use crate::acp::host::AcpHost;
+    use crate::acp::session::AcpSessionStore;
+    use crate::acp::transport::{OriginInfo, RequestOrigins};
+    let auth = Arc::new(crate::acp::auth::AcpAuth::new("nonce", 1));
+    let sessions = Arc::new(AcpSessionStore::new());
+    let origins: RequestOrigins = Default::default();
+    let host = AcpHost::with_nonce_and_origins_and_auth(
+        sessions,
+        1,
+        "nonce",
+        Arc::clone(&origins),
+        Arc::clone(&auth),
+    );
+    let epoch = auth.epoch();
+    let _pending = auth
+        .register_at("", "/work", None, epoch)
+        .expect("not aborted")
+        .expect("pending auth request");
+    let auth_request_id = auth.list(None)[0].id.clone();
+    let _origin = origins.register_origin(
+        7,
+        OriginInfo {
+            session_id: None,
+            directory: Some("/work".into()),
+            auth_request_id: Some(auth_request_id.clone()),
+        },
+    );
+    let params = json!({
+        "requestId": "7",
+        "mode": "url",
+        "elicitationId": "loop-sync-1",
+        "url": "http://127.0.0.1:1455/callback",
+        "message": "请在主机完成登录"
+    });
+    let arrival = host.request_arrival_epoch("elicitation/create", &params);
+    assert_eq!(
+        arrival.origin_auth_request_id.as_deref(),
+        Some(auth_request_id.as_str())
+    );
+    assert!(arrival.loopback_recorded);
+    assert!(
+        auth.loopback_detected(&auth_request_id),
+        "the read-loop arrival hook must record loopback before any spawned handler can run"
+    );
+    let snapshot = auth.snapshot(&auth_request_id).expect("pending auth preserved");
+    assert_eq!(snapshot.fallback, Some(AuthFallback::Loopback));
+    assert!(snapshot.retryable);
+    assert!(snapshot.failure.is_none());
+    assert_eq!(auth.list(None).len(), 1);
+
+    let epoch = auth.epoch();
+    let _pending_non_loopback = auth
+        .register_at("", "/work", None, epoch)
+        .expect("not aborted")
+        .expect("second pending auth request");
+    let non_loopback_id = auth
+        .list(None)
+        .into_iter()
+        .find(|request| request.id != auth_request_id)
+        .expect("second request id")
+        .id;
+    let _origin_non_loopback = origins.register_origin(
+        8,
+        OriginInfo {
+            session_id: None,
+            directory: Some("/work".into()),
+            auth_request_id: Some(non_loopback_id.clone()),
+        },
+    );
+    let non_loopback = json!({
+        "requestId": "8",
+        "mode": "url",
+        "elicitationId": "ordinary-1",
+        "url": "https://auth.example.test/connect",
+        "message": "请授权"
+    });
+    let arrival = host.request_arrival_epoch("elicitation/create", &non_loopback);
+    assert!(!arrival.loopback_recorded);
+    let snapshot = auth.snapshot(&non_loopback_id).expect("pending auth preserved");
+    assert!(snapshot.fallback.is_none());
+    assert!(!auth.loopback_detected(&non_loopback_id));
+
+    let malformed = json!({
+        "requestId": "8",
+        "mode": "url",
+        "elicitationId": "malformed-1",
+        "url": "not-a-url",
+        "message": "坏链接"
+    });
+    let arrival = host.request_arrival_epoch("elicitation/create", &malformed);
+    assert!(!arrival.loopback_recorded);
+    let snapshot = auth.snapshot(&non_loopback_id).expect("pending auth preserved");
+    assert!(snapshot.fallback.is_none());
+}
+
+#[tokio::test]
+async fn loopback_arrival_is_recorded_before_authenticate_success_can_resolve() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "requestId": "{{requestId}}",
+        "mode": "url",
+        "elicitationId": "loop-race-1",
+        "url": "http://127.0.0.1:1455/callback",
+        "message": "请在主机完成登录"
+    });
+    let mut args = vec![
+        "--auth-method".to_string(),
+        auth_method("login", "浏览器登录"),
+        "--auth-required-method".to_string(),
+        "session/new".to_string(),
+        "--auth-required-times".to_string(),
+        "1".to_string(),
+        "--client-request-trigger".to_string(),
+        "authenticate".to_string(),
+        "--client-request-times".to_string(),
+        "1".to_string(),
+    ];
+    args.extend(script_args(&[("elicitation/create", request)]));
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let task_client = Arc::clone(&client);
+    let directory = project_text.clone();
+    let create = tokio::spawn(async move { task_client.create_session(&session_input(&directory)).await });
+    let pending = wait_auth(&client, &project_text, 1).await;
+    let updated = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.select_auth_method("", &pending[0].id, "login", Some(&project_text)),
+    )
+    .await
+    .expect("authenticate completes")
+    .expect("authenticate result")
+    .expect("loopback fallback keeps the auth surface instead of resolving success");
+    assert_eq!(updated.fallback, Some(AuthFallback::Loopback));
+    assert!(updated.failure.is_none());
+    assert!(updated.retryable);
+    assert!(
+        updated
+            .url
+            .as_deref()
+            .is_some_and(|url| url.contains("127.0.0.1"))
+    );
+    let card = crate::feishu::card::auth::build_auth_card(&updated, &project_text);
+    let card = card_text(&card);
+    assert!(card.contains("本机回环地址"), "{card}");
+    assert!(card.contains("🔄 重试"), "{card}");
+    assert!(!card.contains("认证已完成"), "{card}");
+    assert_eq!(
+        client
+            .list_auth_requests(Some(&project_text))
+            .await
+            .expect("list")
+            .len(),
+        1,
+        "the pending auth request is preserved for retry"
+    );
+    assert!(
+        !create.is_finished(),
+        "pending session/new is not reported success"
+    );
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({"action": "cancel"}),
+        "the loopback elicitation is still answered cancel: {responses:?}"
+    );
+    assert!(
+        client
+            .list_questions(Some(&project_text))
+            .await
+            .expect("list questions")
+            .is_empty(),
+        "no ordinary URL consent card is created"
+    );
+    assert_eq!(
+        client
+            .list_auth_requests(Some(&project_text))
+            .await
+            .expect("list")
+            .len(),
+        1
+    );
+    client
+        .retry_auth("", &pending[0].id, Some(&project_text))
+        .await
+        .expect("retry")
+        .expect_none("retry after host login resolves");
+    let session = create
+        .await
+        .expect("create task")
+        .expect("session created after retry");
+    assert!(!session.id.is_empty());
+    assert_eq!(request_count(&fake, "authenticate"), 2);
+}
+
 #[tokio::test]
 async fn loopback_absolute_dns_url_shows_fallback_and_never_ordinary_consent() {
     let fake = FakeAcpAgent::new();

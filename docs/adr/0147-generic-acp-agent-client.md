@@ -726,9 +726,11 @@ logout or interactive auth-status screen is added:
 - URL elicitations raised while `authenticate` is in flight render on the
   existing URL consent card (request-scoped to the initiating Session, or
   directory-scoped for `session/new`); a loopback target (`localhost`,
-  `127.0.0.1`, `::1`) is intercepted before a consent card exists, the agent's
-  elicitation is answered `cancel`, and the auth card shows host/external-login
-  fallback guidance with retry and never reports success. An `authenticate`
+  `127.0.0.1`, `::1`, including absolute-DNS trailing-dot spellings) is
+  classified synchronously at frame arrival — before any later authenticate
+  response can resolve — and intercepted before a consent card exists; the
+  agent's elicitation is answered `cancel`, and the auth card shows
+  host/external-login fallback guidance with retry and never reports success. An `authenticate`
   timeout (the per-client `auth` budget, default five minutes) shows the same
   fallback guidance with retry. cola introduces no proxy or tunnel for loopback
   URLs. Process death aborts pending auth waiters instead of leaving the
