@@ -738,12 +738,14 @@ logout or interactive auth-status screen is added:
   host/external-login fallback guidance with retry and never reports success. An
   `authenticate` timeout (the per-client `auth` budget, default five minutes)
   shows the same fallback guidance with retry. Auth-scoped origin attribution
-  for a timed-out `authenticate` request is retained on its pending auth surface
-  (bounded per request and released when the auth request resolves, is removed,
-  aborts, or the process dies), so a late elicitation carrying that request id
-  is still classified auth-scoped: loopback URLs are answered `cancel` and
-  update host-login fallback guidance, while late non-loopback URL/form
-  elicitations stay routed to the originating operation and record instructions
-  when the auth surface is alive. cola introduces no proxy or tunnel for
+  for every timed-out `authenticate` attempt is retained on its pending auth
+  surface for that request's lifetime — never evicting a still-live attempt
+  under retries; growth is bounded by the pending auth request lifecycle and
+  all retained origins are released when the auth request resolves, is removed,
+  aborts, or the process dies. A late elicitation carrying any timed-out
+  attempt's request id is still classified auth-scoped: loopback URLs are
+  answered `cancel` and update host-login fallback guidance, while late
+  non-loopback URL/form elicitations stay routed to the originating operation
+  and record instructions when the auth surface is alive. cola introduces no proxy or tunnel for
   loopback URLs. Process death aborts pending auth waiters instead of leaving
   the pending operation hanging.

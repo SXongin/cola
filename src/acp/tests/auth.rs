@@ -1621,7 +1621,7 @@ async fn prompt_auth_required_race_with_concurrent_authenticate_continues_prompt
 }
 
 #[test]
-fn retained_auth_origins_are_bounded_and_cleaned_on_lifecycle_end() {
+fn retained_auth_origins_are_kept_while_live_and_cleaned_on_lifecycle_end() {
     use crate::acp::transport::{OriginInfo, RequestOrigins};
     let origins: RequestOrigins = Default::default();
     let auth = Arc::new(crate::acp::auth::AcpAuth::new("nonce", 1));
@@ -1642,16 +1642,19 @@ fn retained_auth_origins_are_bounded_and_cleaned_on_lifecycle_end() {
         );
         auth.retain_request_origin(&auth_id, origin);
     }
-    assert!(
-        origins.lookup_origin("100").is_none(),
-        "the per-request cap evicts the oldest retained origin"
-    );
-    assert!(origins.lookup_origin("108").is_some());
+    for request_id in 100..109u64 {
+        assert!(
+            origins.lookup_origin(&request_id.to_string()).is_some(),
+            "no live retained origin is evicted ({request_id})"
+        );
+    }
     auth.resolve_all();
-    assert!(
-        origins.lookup_origin("108").is_none(),
-        "resolve_all drops the auth request's retained origins"
-    );
+    for request_id in 100..109u64 {
+        assert!(
+            origins.lookup_origin(&request_id.to_string()).is_none(),
+            "resolve_all drops every retained origin ({request_id})"
+        );
+    }
     drop(pending);
 
     let epoch = auth.epoch();
@@ -1660,21 +1663,25 @@ fn retained_auth_origins_are_bounded_and_cleaned_on_lifecycle_end() {
         .expect("not aborted")
         .expect("second pending auth request");
     let second_id = auth.list(None)[0].id.clone();
-    let origin = origins.register_origin(
-        201,
-        OriginInfo {
-            session_id: None,
-            directory: Some("/work".into()),
-            auth_request_id: Some(second_id.clone()),
-        },
-    );
-    auth.retain_request_origin(&second_id, origin);
+    for request_id in [201u64, 202u64] {
+        let origin = origins.register_origin(
+            request_id,
+            OriginInfo {
+                session_id: None,
+                directory: Some("/work".into()),
+                auth_request_id: Some(second_id.clone()),
+            },
+        );
+        auth.retain_request_origin(&second_id, origin);
+    }
     assert!(origins.lookup_origin("201").is_some());
+    assert!(origins.lookup_origin("202").is_some());
     auth.remove(&second_id);
     assert!(
         origins.lookup_origin("201").is_none(),
         "removing an auth request drops its retained origins"
     );
+    assert!(origins.lookup_origin("202").is_none());
 
     let epoch = auth.epoch();
     let _pending = auth
@@ -1682,21 +1689,25 @@ fn retained_auth_origins_are_bounded_and_cleaned_on_lifecycle_end() {
         .expect("not aborted")
         .expect("third pending auth request");
     let third_id = auth.list(None)[0].id.clone();
-    let origin = origins.register_origin(
-        301,
-        OriginInfo {
-            session_id: None,
-            directory: Some("/work".into()),
-            auth_request_id: Some(third_id.clone()),
-        },
-    );
-    auth.retain_request_origin(&third_id, origin);
+    for request_id in [301u64, 302u64] {
+        let origin = origins.register_origin(
+            request_id,
+            OriginInfo {
+                session_id: None,
+                directory: Some("/work".into()),
+                auth_request_id: Some(third_id.clone()),
+            },
+        );
+        auth.retain_request_origin(&third_id, origin);
+    }
     assert!(origins.lookup_origin("301").is_some());
+    assert!(origins.lookup_origin("302").is_some());
     auth.abort("agent exited");
     assert!(
         origins.lookup_origin("301").is_none(),
         "abort/process death drops retained origins"
     );
+    assert!(origins.lookup_origin("302").is_none());
 }
 
 #[tokio::test]
@@ -1813,6 +1824,147 @@ async fn late_loopback_url_after_authenticate_timeout_stays_auth_scoped() {
         client.request_origins.lookup_origin(&authenticate_id).is_none(),
         "resolution drops the retained origin"
     );
+    assert!(
+        client
+            .list_auth_requests(Some(&project_text))
+            .await
+            .expect("list")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn first_timed_out_authenticate_origin_survives_nine_retries_for_late_loopback() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let late_request = json!({
+        "method": "elicitation/create",
+        "params": {
+            "requestId": "{{firstAuthenticateId}}",
+            "mode": "url",
+            "elicitationId": "late-first-loop-1",
+            "url": "http://localhost.:1455/callback",
+            "message": "请在主机完成登录"
+        }
+    });
+    let args = vec![
+        "--auth-method".to_string(),
+        auth_method("login", "浏览器登录"),
+        "--auth-required-method".to_string(),
+        "session/new".to_string(),
+        "--auth-required-times".to_string(),
+        "1".to_string(),
+        "--hang-on-method".to_string(),
+        "authenticate".to_string(),
+        "--hang-method-times".to_string(),
+        "9".to_string(),
+        "--session-capability".to_string(),
+        "list".to_string(),
+        "--client-request-force-on".to_string(),
+        "session/list".to_string(),
+        "--client-request".to_string(),
+        late_request.to_string(),
+    ];
+    let client = Arc::new(
+        AcpClient::new(config_with_args(&fake, &args)).with_timeouts(AcpTimeouts {
+            auth: Duration::from_millis(60),
+            ..AcpTimeouts::default()
+        }),
+    );
+    let task_client = Arc::clone(&client);
+    let directory = project_text.clone();
+    let create = tokio::spawn(async move { task_client.create_session(&session_input(&directory)).await });
+    let pending = wait_auth(&client, &project_text, 1).await;
+    let timed_out = client
+        .select_auth_method("", &pending[0].id, "login", Some(&project_text))
+        .await
+        .expect("first authenticate attempt")
+        .expect("timeout keeps the auth surface");
+    assert_eq!(timed_out.fallback, Some(AuthFallback::Timeout));
+    for attempt in 2..=9 {
+        let outcome = client
+            .retry_auth("", &pending[0].id, Some(&project_text))
+            .await
+            .unwrap_or_else(|error| panic!("retry attempt {attempt} failed: {error}"));
+        let AuthRetryOutcome::Updated(updated) = outcome else {
+            panic!("retry attempt {attempt} must keep the timed-out auth surface: {outcome:?}");
+        };
+        assert_eq!(updated.fallback, Some(AuthFallback::Timeout));
+    }
+    let authenticate_ids: Vec<String> = fake
+        .requests()
+        .into_iter()
+        .filter(|(method, _)| method == "authenticate")
+        .map(|(_, request)| request["id"].to_string())
+        .collect();
+    assert_eq!(authenticate_ids.len(), 9);
+    let first_id = &authenticate_ids[0];
+    assert!(
+        client.request_origins.lookup_origin(first_id).is_some(),
+        "the first timed-out attempt stays retained after nine timeouts"
+    );
+
+    client
+        .list_sessions(crate::backend::types::SessionListQuery::default())
+        .await
+        .expect("late elicitation trigger request");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({"action": "cancel"}),
+        "late loopback URL from the first timed-out attempt is cancelled: {responses:?}"
+    );
+    assert!(
+        client
+            .list_questions(Some(&project_text))
+            .await
+            .expect("list questions")
+            .is_empty(),
+        "no ordinary consent question is created"
+    );
+    let requests = client
+        .list_auth_requests(Some(&project_text))
+        .await
+        .expect("list auth requests");
+    assert_eq!(requests.len(), 1, "pending auth request is preserved");
+    assert_eq!(requests[0].fallback, Some(AuthFallback::Loopback));
+    assert!(requests[0].retryable);
+    assert!(
+        requests[0]
+            .url
+            .as_deref()
+            .is_some_and(|url| url.contains("localhost."))
+    );
+    let card = crate::feishu::card::auth::build_auth_card(&requests[0], &project_text);
+    let card = card_text(&card);
+    assert!(card.contains("本机回环地址"), "{card}");
+    assert!(card.contains("🔄 重试"), "{card}");
+    assert!(!card.contains("认证已完成"), "{card}");
+    assert!(
+        !create.is_finished(),
+        "pending session/new is not reported success"
+    );
+    assert_eq!(
+        client
+            .retry_auth("", &pending[0].id, Some(&project_text))
+            .await
+            .expect("retry after host login"),
+        AuthRetryOutcome::Resolved
+    );
+    let session = create
+        .await
+        .expect("create task")
+        .expect("session created after retry");
+    assert!(!session.id.is_empty());
+    assert_eq!(request_count(&fake, "authenticate"), 10);
+    for id in &authenticate_ids {
+        assert!(
+            client.request_origins.lookup_origin(id).is_none(),
+            "resolution drops every retained origin ({id})"
+        );
+    }
     assert!(
         client
             .list_auth_requests(Some(&project_text))

@@ -80,6 +80,7 @@ fn main() {
     let mut client_request_session = String::new();
     let mut client_request_request_id: Option<String> = None;
     let mut last_authenticate_id: Option<String> = None;
+    let mut first_authenticate_id: Option<String> = None;
     let mut client_request_pending: HashMap<String, usize> = HashMap::new();
     let mut client_request_counter = 0u64;
     let mut client_request_terminal_id: Option<String> = None;
@@ -451,6 +452,7 @@ fn main() {
                                 client_request_terminal_id.as_deref(),
                                 client_request_request_id.as_deref(),
                                 last_authenticate_id.as_deref(),
+                                first_authenticate_id.as_deref(),
                                 &mut client_request_counter,
                                 &mut client_request_pending,
                             ) {
@@ -515,6 +517,7 @@ fn main() {
                 client_request_terminal_id.as_deref(),
                 None,
                 last_authenticate_id.as_deref(),
+                first_authenticate_id.as_deref(),
                 &mut client_request_counter,
                 &mut client_request_pending,
             ) {
@@ -563,7 +566,11 @@ fn main() {
             continue;
         };
         if method == "authenticate" {
-            last_authenticate_id = Some(id.trim_matches('"').to_string());
+            let authenticate_id = id.trim_matches('"').to_string();
+            if first_authenticate_id.is_none() {
+                first_authenticate_id = Some(authenticate_id.clone());
+            }
+            last_authenticate_id = Some(authenticate_id);
         }
         let line_session = string_field(line, "sessionId").unwrap_or_default();
         if method == client_request_trigger
@@ -609,6 +616,7 @@ fn main() {
                     client_request_terminal_id.as_deref(),
                     client_request_request_id.as_deref(),
                     last_authenticate_id.as_deref(),
+                    first_authenticate_id.as_deref(),
                     &mut client_request_counter,
                     &mut client_request_pending,
                 ) {
@@ -1102,6 +1110,7 @@ fn expand_request_placeholders(
     last_response: Option<&str>,
     remembered_terminal_id: Option<&str>,
     last_authenticate_id: Option<&str>,
+    first_authenticate_id: Option<&str>,
 ) -> String {
     let mut body = template.replace("{{sessionId}}", &escape(session_id));
     let request_value = match request_id_token.map(str::trim) {
@@ -1112,6 +1121,10 @@ fn expand_request_placeholders(
     body = body.replace(
         "{{authenticateId}}",
         &escape(last_authenticate_id.unwrap_or_default()),
+    );
+    body = body.replace(
+        "{{firstAuthenticateId}}",
+        &escape(first_authenticate_id.unwrap_or_default()),
     );
     while let Some(start) = body.find("{{last.") {
         let rest = &body[start + 7..];
@@ -1144,6 +1157,7 @@ fn send_client_request(
     remembered_terminal_id: Option<&str>,
     request_id_token: Option<&str>,
     last_authenticate_id: Option<&str>,
+    first_authenticate_id: Option<&str>,
     counter: &mut u64,
     pending: &mut HashMap<String, usize>,
 ) -> bool {
@@ -1157,6 +1171,7 @@ fn send_client_request(
         last_response,
         remembered_terminal_id,
         last_authenticate_id,
+        first_authenticate_id,
     );
     let trimmed = body.trim();
     if !trimmed.starts_with('{') {
@@ -1181,7 +1196,15 @@ fn send_client_notification(
     request_id_token: Option<&str>,
     last_response: Option<&str>,
 ) -> bool {
-    let body = expand_request_placeholders(template, session_id, request_id_token, last_response, None, None);
+    let body = expand_request_placeholders(
+        template,
+        session_id,
+        request_id_token,
+        last_response,
+        None,
+        None,
+        None,
+    );
     let trimmed = body.trim();
     if !trimmed.starts_with('{') {
         return false;
