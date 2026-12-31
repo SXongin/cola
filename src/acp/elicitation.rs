@@ -53,11 +53,15 @@ enum FieldConstraint {
     Number {
         minimum: Option<f64>,
         maximum: Option<f64>,
+        exclusive_minimum: Option<f64>,
+        exclusive_maximum: Option<f64>,
         values: Option<Vec<f64>>,
     },
     Integer {
         minimum: Option<IntegerBound>,
         maximum: Option<IntegerBound>,
+        exclusive_minimum: Option<IntegerBound>,
+        exclusive_maximum: Option<IntegerBound>,
         values: Option<Vec<i64>>,
     },
     Boolean {
@@ -98,38 +102,88 @@ enum IntegerBound {
 }
 
 impl IntegerBound {
-    fn violates_minimum(self, integer: i64) -> bool {
+    /// Smallest `i64` satisfying this bound (`>=` inclusive, `>` exclusive),
+    /// or `None` when no `i64` can satisfy it.
+    fn lowest_allowed(self, exclusive: bool) -> Option<i64> {
         match self {
-            Self::Exact(bound) => (integer as i128) < bound,
-            Self::Float(bound) => {
-                let threshold = bound.ceil();
-                if threshold <= INTEGER_MIN_F64 {
-                    false
-                } else if threshold >= INTEGER_LIMIT_F64 {
-                    true
+            Self::Exact(bound) => {
+                let target = if exclusive { bound.saturating_add(1) } else { bound };
+                if target <= i64::MIN as i128 {
+                    Some(i64::MIN)
+                } else if target > i64::MAX as i128 {
+                    None
                 } else {
-                    integer < threshold as i64
+                    Some(target as i64)
+                }
+            }
+            Self::Float(bound) => {
+                let floor = bound.floor();
+                if floor < INTEGER_MIN_F64 {
+                    Some(i64::MIN)
+                } else if floor >= INTEGER_LIMIT_F64 {
+                    None
+                } else {
+                    let floor_i = floor as i64;
+                    if exclusive || bound > floor {
+                        floor_i.checked_add(1)
+                    } else {
+                        Some(floor_i)
+                    }
                 }
             }
         }
     }
 
-    fn violates_maximum(self, integer: i64) -> bool {
+    /// Largest `i64` satisfying this bound (`<=` inclusive, `<` exclusive), or
+    /// `None` when no `i64` can satisfy it.
+    fn highest_allowed(self, exclusive: bool) -> Option<i64> {
         match self {
-            Self::Exact(bound) => (integer as i128) > bound,
-            Self::Float(bound) => {
-                let threshold = bound.floor();
-                if threshold < INTEGER_MIN_F64 {
-                    true
-                } else if threshold >= INTEGER_LIMIT_F64 {
-                    false
+            Self::Exact(bound) => {
+                let target = if exclusive { bound.saturating_sub(1) } else { bound };
+                if target < i64::MIN as i128 {
+                    None
+                } else if target >= i64::MAX as i128 {
+                    Some(i64::MAX)
                 } else {
-                    integer > threshold as i64
+                    Some(target as i64)
+                }
+            }
+            Self::Float(bound) => {
+                let floor = bound.floor();
+                if floor < INTEGER_MIN_F64 || (exclusive && floor == INTEGER_MIN_F64 && bound == floor) {
+                    None
+                } else if floor >= INTEGER_LIMIT_F64 {
+                    Some(i64::MAX)
+                } else {
+                    let floor_i = floor as i64;
+                    if exclusive && bound == floor {
+                        floor_i.checked_sub(1)
+                    } else {
+                        Some(floor_i)
+                    }
                 }
             }
         }
     }
+
+    fn violates_minimum(self, integer: i64, exclusive: bool) -> bool {
+        self.lowest_allowed(exclusive)
+            .is_none_or(|minimum| integer < minimum)
+    }
+
+    fn violates_maximum(self, integer: i64, exclusive: bool) -> bool {
+        self.highest_allowed(exclusive)
+            .is_none_or(|maximum| integer > maximum)
+    }
 }
+
+type NumberBounds = (Option<f64>, Option<f64>, Option<f64>, Option<f64>);
+type IntegerBounds = (
+    Option<IntegerBound>,
+    Option<IntegerBound>,
+    Option<IntegerBound>,
+    Option<IntegerBound>,
+);
 
 impl std::fmt::Display for IntegerBound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -360,8 +414,7 @@ fn parse_field(name: &str, raw: &Map<String, Value>, required: bool) -> Result<F
 fn parse_number_field(
     raw: &Map<String, Value>,
 ) -> Result<(FieldConstraint, Vec<QuestionOption>, bool, Option<FormValue>), String> {
-    let minimum = optional_f64(raw, "minimum")?;
-    let maximum = optional_f64(raw, "maximum")?;
+    let (minimum, maximum, exclusive_minimum, exclusive_maximum) = parse_number_bounds(raw)?;
     let values = parse_number_values(raw)?;
     let default_value = match raw.get("default") {
         None | Some(Value::Null) => None,
@@ -384,14 +437,26 @@ fn parse_number_field(
         if minimum.is_some_and(|min| number < min) {
             return Err(format!("number default is below the minimum {minimum:?}"));
         }
+        if exclusive_minimum.is_some_and(|min| number <= min) {
+            return Err(format!(
+                "number default is not above the exclusive minimum {exclusive_minimum:?}"
+            ));
+        }
         if maximum.is_some_and(|max| number > max) {
             return Err(format!("number default is above the maximum {maximum:?}"));
+        }
+        if exclusive_maximum.is_some_and(|max| number >= max) {
+            return Err(format!(
+                "number default is not below the exclusive maximum {exclusive_maximum:?}"
+            ));
         }
     }
     Ok((
         FieldConstraint::Number {
             minimum,
             maximum,
+            exclusive_minimum,
+            exclusive_maximum,
             values,
         },
         Vec::new(),
@@ -403,8 +468,7 @@ fn parse_number_field(
 fn parse_integer_field(
     raw: &Map<String, Value>,
 ) -> Result<(FieldConstraint, Vec<QuestionOption>, bool, Option<FormValue>), String> {
-    let minimum = optional_integer_bound(raw, "minimum")?;
-    let maximum = optional_integer_bound(raw, "maximum")?;
+    let (minimum, maximum, exclusive_minimum, exclusive_maximum) = parse_integer_bounds(raw)?;
     let values = parse_integer_values(raw)?;
     let default_value = match raw.get("default") {
         None | Some(Value::Null) => None,
@@ -424,20 +488,36 @@ fn parse_integer_field(
             return Err("integer default is not one of the allowed values".to_string());
         }
         if let Some(min) = minimum
-            && min.violates_minimum(integer)
+            && min.violates_minimum(integer, false)
         {
             return Err(format!("integer default is below the minimum {min}"));
         }
+        if let Some(min) = exclusive_minimum
+            && min.violates_minimum(integer, true)
+        {
+            return Err(format!(
+                "integer default is not above the exclusive minimum {min}"
+            ));
+        }
         if let Some(max) = maximum
-            && max.violates_maximum(integer)
+            && max.violates_maximum(integer, false)
         {
             return Err(format!("integer default is above the maximum {max}"));
+        }
+        if let Some(max) = exclusive_maximum
+            && max.violates_maximum(integer, true)
+        {
+            return Err(format!(
+                "integer default is not below the exclusive maximum {max}"
+            ));
         }
     }
     Ok((
         FieldConstraint::Integer {
             minimum,
             maximum,
+            exclusive_minimum,
+            exclusive_maximum,
             values,
         },
         Vec::new(),
@@ -834,6 +914,184 @@ fn parse_boolean_values(raw: &Map<String, Value>) -> Result<Option<Vec<bool>>, S
     Ok(Some(values))
 }
 
+fn parse_number_bounds(raw: &Map<String, Value>) -> Result<NumberBounds, String> {
+    let mut minimum = optional_f64(raw, "minimum")?;
+    let mut maximum = optional_f64(raw, "maximum")?;
+    let exclusive_minimum = match raw.get("exclusiveMinimum") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(true)) => Some(
+            minimum
+                .take()
+                .ok_or_else(|| "`exclusiveMinimum: true` requires `minimum`".to_string())?,
+        ),
+        Some(Value::Bool(false)) => None,
+        Some(value) => Some(
+            value
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| "`exclusiveMinimum` must be a finite number".to_string())?,
+        ),
+    };
+    let exclusive_maximum = match raw.get("exclusiveMaximum") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(true)) => Some(
+            maximum
+                .take()
+                .ok_or_else(|| "`exclusiveMaximum: true` requires `maximum`".to_string())?,
+        ),
+        Some(Value::Bool(false)) => None,
+        Some(value) => Some(
+            value
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| "`exclusiveMaximum` must be a finite number".to_string())?,
+        ),
+    };
+    if number_bounds_conflict(minimum, exclusive_minimum, maximum, exclusive_maximum) {
+        return Err("number bounds conflict: no value can satisfy them".to_string());
+    }
+    Ok((minimum, maximum, exclusive_minimum, exclusive_maximum))
+}
+
+fn number_lower(minimum: Option<f64>, exclusive_minimum: Option<f64>) -> Option<(f64, bool)> {
+    let mut lower = minimum.map(|value| (value, false));
+    if let Some(value) = exclusive_minimum {
+        lower = Some(match lower {
+            Some((current, exclusive)) if current > value => (current, exclusive),
+            Some((current, _)) if current == value => (current, true),
+            _ => (value, true),
+        });
+    }
+    lower
+}
+
+fn number_upper(maximum: Option<f64>, exclusive_maximum: Option<f64>) -> Option<(f64, bool)> {
+    let mut upper = maximum.map(|value| (value, false));
+    if let Some(value) = exclusive_maximum {
+        upper = Some(match upper {
+            Some((current, exclusive)) if current < value => (current, exclusive),
+            Some((current, _)) if current == value => (current, true),
+            _ => (value, true),
+        });
+    }
+    upper
+}
+
+fn number_bounds_conflict(
+    minimum: Option<f64>,
+    exclusive_minimum: Option<f64>,
+    maximum: Option<f64>,
+    exclusive_maximum: Option<f64>,
+) -> bool {
+    match (
+        number_lower(minimum, exclusive_minimum),
+        number_upper(maximum, exclusive_maximum),
+    ) {
+        (Some((low, low_exclusive)), Some((high, high_exclusive))) => {
+            low > high || (low == high && (low_exclusive || high_exclusive))
+        }
+        _ => false,
+    }
+}
+
+fn parse_integer_bounds(raw: &Map<String, Value>) -> Result<IntegerBounds, String> {
+    let mut minimum = optional_integer_bound(raw, "minimum")?;
+    let mut maximum = optional_integer_bound(raw, "maximum")?;
+    let exclusive_minimum = match raw.get("exclusiveMinimum") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(true)) => Some(
+            minimum
+                .take()
+                .ok_or_else(|| "`exclusiveMinimum: true` requires `minimum`".to_string())?,
+        ),
+        Some(Value::Bool(false)) => None,
+        Some(value) => Some(parse_integer_bound_value(value, "exclusiveMinimum")?),
+    };
+    let exclusive_maximum = match raw.get("exclusiveMaximum") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(true)) => Some(
+            maximum
+                .take()
+                .ok_or_else(|| "`exclusiveMaximum: true` requires `maximum`".to_string())?,
+        ),
+        Some(Value::Bool(false)) => None,
+        Some(value) => Some(parse_integer_bound_value(value, "exclusiveMaximum")?),
+    };
+    if integer_bounds_conflict(minimum, exclusive_minimum, maximum, exclusive_maximum) {
+        return Err("integer bounds conflict: no integer can satisfy them".to_string());
+    }
+    Ok((minimum, maximum, exclusive_minimum, exclusive_maximum))
+}
+
+fn integer_lower_threshold(
+    minimum: Option<IntegerBound>,
+    exclusive_minimum: Option<IntegerBound>,
+) -> Option<Option<i64>> {
+    let mut combined: Option<Option<i64>> = None;
+    for (bound, exclusive) in [(minimum, false), (exclusive_minimum, true)] {
+        if let Some(bound) = bound {
+            let threshold = bound.lowest_allowed(exclusive);
+            combined = Some(match (combined, threshold) {
+                (None, threshold) => threshold,
+                (Some(None), _) => None,
+                (Some(Some(current)), Some(next)) => Some(current.max(next)),
+                (Some(Some(_)), None) => None,
+            });
+        }
+    }
+    combined
+}
+
+fn integer_upper_threshold(
+    maximum: Option<IntegerBound>,
+    exclusive_maximum: Option<IntegerBound>,
+) -> Option<Option<i64>> {
+    let mut combined: Option<Option<i64>> = None;
+    for (bound, exclusive) in [(maximum, false), (exclusive_maximum, true)] {
+        if let Some(bound) = bound {
+            let threshold = bound.highest_allowed(exclusive);
+            combined = Some(match (combined, threshold) {
+                (None, threshold) => threshold,
+                (Some(None), _) => None,
+                (Some(Some(current)), Some(next)) => Some(current.min(next)),
+                (Some(Some(_)), None) => None,
+            });
+        }
+    }
+    combined
+}
+
+fn integer_bounds_conflict(
+    minimum: Option<IntegerBound>,
+    exclusive_minimum: Option<IntegerBound>,
+    maximum: Option<IntegerBound>,
+    exclusive_maximum: Option<IntegerBound>,
+) -> bool {
+    let lower = integer_lower_threshold(minimum, exclusive_minimum);
+    let upper = integer_upper_threshold(maximum, exclusive_maximum);
+    match (lower, upper) {
+        (Some(lower), Some(upper)) => match (lower, upper) {
+            (Some(low), Some(high)) => low > high,
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
+fn parse_integer_bound_value(value: &Value, key: &str) -> Result<IntegerBound, String> {
+    let number = value
+        .as_number()
+        .ok_or_else(|| format!("`{key}` must be a finite number"))?;
+    if let Some(integer) = number.as_i128() {
+        return Ok(IntegerBound::Exact(integer));
+    }
+    let float = number
+        .as_f64()
+        .filter(|number| number.is_finite())
+        .ok_or_else(|| format!("`{key}` must be a finite number"))?;
+    Ok(IntegerBound::Float(float))
+}
+
 fn optional_f64(object: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
     match object.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -848,19 +1106,7 @@ fn optional_f64(object: &Map<String, Value>, key: &str) -> Result<Option<f64>, S
 fn optional_integer_bound(object: &Map<String, Value>, key: &str) -> Result<Option<IntegerBound>, String> {
     match object.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => {
-            let number = value
-                .as_number()
-                .ok_or_else(|| format!("`{key}` must be a finite number"))?;
-            if let Some(integer) = number.as_i128() {
-                return Ok(Some(IntegerBound::Exact(integer)));
-            }
-            let float = number
-                .as_f64()
-                .filter(|number| number.is_finite())
-                .ok_or_else(|| format!("`{key}` must be a finite number"))?;
-            Ok(Some(IntegerBound::Float(float)))
-        }
+        Some(value) => Ok(Some(parse_integer_bound_value(value, key)?)),
     }
 }
 
@@ -897,13 +1143,31 @@ fn validate_field_value(field: &FormField, value: &FormValue) -> Result<Value, S
         FieldConstraint::Number {
             minimum,
             maximum,
+            exclusive_minimum,
+            exclusive_maximum,
             values,
-        } => validate_number_value(*minimum, *maximum, values.as_deref(), value),
+        } => validate_number_value(
+            *minimum,
+            *maximum,
+            *exclusive_minimum,
+            *exclusive_maximum,
+            values.as_deref(),
+            value,
+        ),
         FieldConstraint::Integer {
             minimum,
             maximum,
+            exclusive_minimum,
+            exclusive_maximum,
             values,
-        } => validate_integer_value(*minimum, *maximum, values.as_deref(), value),
+        } => validate_integer_value(
+            *minimum,
+            *maximum,
+            *exclusive_minimum,
+            *exclusive_maximum,
+            values.as_deref(),
+            value,
+        ),
         FieldConstraint::Boolean { values } => validate_boolean_value(values.as_deref(), value),
         FieldConstraint::Multiselect {
             values,
@@ -946,6 +1210,8 @@ fn validate_string_value(
 fn validate_number_value(
     minimum: Option<f64>,
     maximum: Option<f64>,
+    exclusive_minimum: Option<f64>,
+    exclusive_maximum: Option<f64>,
     values: Option<&[f64]>,
     value: &FormValue,
 ) -> Result<Value, String> {
@@ -963,8 +1229,18 @@ fn validate_number_value(
     if minimum.is_some_and(|min| *number < min) {
         return Err(format!("number is below the minimum {minimum:?}"));
     }
+    if exclusive_minimum.is_some_and(|min| *number <= min) {
+        return Err(format!(
+            "number is not above the exclusive minimum {exclusive_minimum:?}"
+        ));
+    }
     if maximum.is_some_and(|max| *number > max) {
         return Err(format!("number is above the maximum {maximum:?}"));
+    }
+    if exclusive_maximum.is_some_and(|max| *number >= max) {
+        return Err(format!(
+            "number is not below the exclusive maximum {exclusive_maximum:?}"
+        ));
     }
     form_value_json(value)
 }
@@ -972,6 +1248,8 @@ fn validate_number_value(
 fn validate_integer_value(
     minimum: Option<IntegerBound>,
     maximum: Option<IntegerBound>,
+    exclusive_minimum: Option<IntegerBound>,
+    exclusive_maximum: Option<IntegerBound>,
     values: Option<&[i64]>,
     value: &FormValue,
 ) -> Result<Value, String> {
@@ -984,14 +1262,24 @@ fn validate_integer_value(
         return Err(format!("`{integer}` is not one of the allowed values"));
     }
     if let Some(min) = minimum
-        && min.violates_minimum(*integer)
+        && min.violates_minimum(*integer, false)
     {
         return Err(format!("integer is below the minimum {min}"));
     }
+    if let Some(min) = exclusive_minimum
+        && min.violates_minimum(*integer, true)
+    {
+        return Err(format!("integer is not above the exclusive minimum {min}"));
+    }
     if let Some(max) = maximum
-        && max.violates_maximum(*integer)
+        && max.violates_maximum(*integer, false)
     {
         return Err(format!("integer is above the maximum {max}"));
+    }
+    if let Some(max) = exclusive_maximum
+        && max.violates_maximum(*integer, true)
+    {
+        return Err(format!("integer is not below the exclusive maximum {max}"));
     }
     Ok(json!(integer))
 }
