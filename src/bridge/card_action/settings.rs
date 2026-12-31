@@ -30,6 +30,14 @@ fn stale_result(text: &str) -> Option<CardActionResult> {
 }
 
 #[derive(Clone)]
+struct ParsedClick {
+    thread_key: crate::config::ThreadKey,
+    choice_key: String,
+    page: usize,
+    page_token: String,
+}
+
+#[derive(Clone)]
 struct SettingsClick {
     thread_key: crate::config::ThreadKey,
     session_id: String,
@@ -54,28 +62,17 @@ pub(crate) fn run<'a>(
     Box::pin(async move { handle_click(app, value, deadline).await })
 }
 
-fn parse_click(value: &Value) -> Result<SettingsClick, String> {
+fn parse_click(value: &Value) -> Result<ParsedClick, String> {
     let op = value.get("op").and_then(Value::as_str).unwrap_or("");
     if op != SETTINGS_OP_SELECT {
         return Err("⚠️ 未知的会话设置操作。".into());
     }
-    let session_id = value
-        .get("session_id")
+    let choice_key = value
+        .get("choice")
         .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| "⚠️ 无法定位会话，请重新打开 `/settings`。".to_string())?
+        .filter(|choice| !choice.is_empty())
+        .ok_or_else(|| "⚠️ 此设置卡片已过期，请重新发送 `/settings`。".to_string())?
         .to_string();
-    let option_id = value
-        .get("option_id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| "⚠️ 缺少会话设置项，请重新打开 `/settings`。".to_string())?
-        .to_string();
-    let option_value = match value.get("value") {
-        Some(Value::Bool(flag)) => SessionConfigOptionValue::Bool(*flag),
-        Some(Value::String(text)) => SessionConfigOptionValue::Select(text.clone()),
-        _ => return Err("⚠️ 缺少会话设置值，请重新打开 `/settings`。".into()),
-    };
     let page = value
         .get("page")
         .and_then(Value::as_u64)
@@ -87,11 +84,9 @@ fn parse_click(value: &Value) -> Result<SettingsClick, String> {
         .filter(|token| !token.is_empty())
         .ok_or_else(|| "⚠️ 此设置卡片已过期，请重新发送 `/settings`。".to_string())?
         .to_string();
-    Ok(SettingsClick {
+    Ok(ParsedClick {
         thread_key: thread_key_from_value(value),
-        session_id,
-        option_id,
-        option_value,
+        choice_key,
         page,
         page_token,
     })
@@ -158,8 +153,15 @@ async fn perform_select(core: Arc<SharedCore>, click: SettingsClick, action_seq:
         .await
     {
         Ok(Some(options)) => {
-            let cards =
+            let built =
                 build_settings_cards(&click.thread_key, &click.session_id, &options, &click.page_token);
+            if !handles
+                .settings_pages
+                .set_choices_if_latest(&click.page_token, action_seq, built.choices)
+            {
+                return SettingsWork::Superseded;
+            }
+            let cards = built.cards;
             let clicked_page = click.page.min(cards.len().saturating_sub(1));
             SettingsWork::Updated { cards, clicked_page }
         }
@@ -173,19 +175,33 @@ async fn perform_select(core: Arc<SharedCore>, click: SettingsClick, action_seq:
 }
 
 async fn handle_click(app: &Arc<App>, value: &Value, deadline: Instant) -> Option<CardActionResult> {
-    let click = match parse_click(value) {
+    let parsed = match parse_click(value) {
         Ok(click) => click,
         Err(text) => return stale_result(&text),
     };
-    let owner = SettingsPageOwner::new(&click.thread_key, &click.session_id);
-    let action_seq = match app.core.settings_pages.begin_action(&click.page_token, &owner) {
-        Ok(seq) => seq,
+    let (action_seq, owner, option_id, option_value) = match app.core.settings_pages.begin_action_click(
+        &parsed.page_token,
+        &parsed.thread_key,
+        &parsed.choice_key,
+    ) {
+        Ok((seq, owner, option_id, option_value)) => (seq, owner, option_id, option_value),
         Err(PageTokenError::Unknown) => {
             return stale_result("⚠️ 此设置卡片已过期，请重新发送 `/settings`。");
         }
         Err(PageTokenError::WrongOwner) => {
             return stale_result("⚠️ 此设置卡片属于其他会话，请重新发送 `/settings`。");
         }
+        Err(PageTokenError::StaleChoice) => {
+            return stale_result("⚠️ 此设置卡片已过期，请重新发送 `/settings`。");
+        }
+    };
+    let click = SettingsClick {
+        thread_key: parsed.thread_key,
+        session_id: owner.session_id.clone(),
+        option_id,
+        option_value,
+        page: parsed.page,
+        page_token: parsed.page_token,
     };
     let open_message_id = value
         .get("open_message_id")

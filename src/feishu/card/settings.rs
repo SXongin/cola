@@ -75,21 +75,64 @@ fn option_heading(option: &SessionConfigOption) -> String {
     heading
 }
 
-fn select_payload(
-    thread_key: &ThreadKey,
-    session_id: &str,
-    option_id: &str,
-    value: Value,
-    page_token: &str,
-) -> Value {
+/// The cards built for one `/settings` page set plus the server-side choice
+/// registry snapshot their buttons resolve through.
+pub(crate) struct SettingsCards {
+    pub(crate) cards: Vec<Value>,
+    /// `(choice_key, option_id, exact_value)` for every rendered button.
+    pub(crate) choices: Vec<(String, String, SessionConfigOptionValue)>,
+}
+
+struct ChoiceKeys {
+    choices: Vec<(String, String, SessionConfigOptionValue)>,
+}
+
+impl ChoiceKeys {
+    fn new() -> Self {
+        Self { choices: Vec::new() }
+    }
+
+    fn register(&mut self, option_id: &str, value: SessionConfigOptionValue) -> String {
+        let key = stable_choice_key(option_id, &value);
+        self.choices.push((key.clone(), option_id.to_string(), value));
+        key
+    }
+}
+
+/// Deterministic short key for one exact `(option_id, value)` target. Because
+/// the key is derived from the target, an unchanged choice keeps the same key
+/// across card rebuilds (so sibling/old cards stay usable) while a removed
+/// choice's key disappears from the rebuilt registry and fails closed as stale.
+fn stable_choice_key(option_id: &str, value: &SessionConfigOptionValue) -> String {
+    const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET_BASIS;
+    let mut feed = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u128::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    };
+    feed(option_id.as_bytes());
+    match value {
+        SessionConfigOptionValue::Bool(flag) => {
+            feed(&[0, u8::from(*flag)]);
+        }
+        SessionConfigOptionValue::Select(selected) => {
+            feed(&[1]);
+            feed(selected.as_bytes());
+        }
+    }
+    format!("{hash:032x}")
+}
+
+fn select_payload(thread_key: &ThreadKey, choice_key: &str, page_token: &str) -> Value {
     json!({
         "action": SETTINGS_ACTION,
         "op": SETTINGS_OP_SELECT,
         "chat_id": thread_key.chat_id,
         "thread_id": thread_key.thread_id,
-        "session_id": session_id,
-        "option_id": option_id,
-        "value": value,
+        "choice": choice_key,
         "page": 0,
         "page_token": page_token,
     })
@@ -97,10 +140,10 @@ fn select_payload(
 
 fn choice_button(
     thread_key: &ThreadKey,
-    session_id: &str,
     option_id: &str,
     choice: &SessionConfigOptionChoice,
     page_token: &str,
+    keys: &mut ChoiceKeys,
 ) -> Value {
     let raw_label = match choice
         .description
@@ -110,10 +153,11 @@ fn choice_button(
         Some(description) => format!("{} — {}", choice.name, description),
         None => choice.name.clone(),
     };
+    let key = keys.register(option_id, SessionConfigOptionValue::Select(choice.value.clone()));
     CardElement::button(
         button_label(&raw_label),
         "default",
-        select_payload(thread_key, session_id, option_id, json!(choice.value), page_token),
+        select_payload(thread_key, &key, page_token),
     )
     .into_value()
 }
@@ -125,18 +169,18 @@ struct SettingsBlock {
 
 fn settings_blocks(
     thread_key: &ThreadKey,
-    session_id: &str,
     options: &[SessionConfigOption],
     page_token: &str,
+    keys: &mut ChoiceKeys,
 ) -> Vec<SettingsBlock> {
     let mut blocks = Vec::new();
     for option in options {
         let buttons = match option.kind {
-            SessionConfigOptionKind::Boolean => boolean_buttons(thread_key, session_id, option, page_token),
+            SessionConfigOptionKind::Boolean => boolean_buttons(thread_key, option, page_token, keys),
             SessionConfigOptionKind::Select => option
                 .options
                 .iter()
-                .map(|choice| choice_button(thread_key, session_id, &option.id, choice, page_token))
+                .map(|choice| choice_button(thread_key, &option.id, choice, page_token, keys))
                 .collect(),
             SessionConfigOptionKind::GroupedSelect => Vec::new(),
         };
@@ -168,9 +212,7 @@ fn settings_blocks(
                         buttons: group
                             .options
                             .iter()
-                            .map(|choice| {
-                                choice_button(thread_key, session_id, &option.id, choice, page_token)
-                            })
+                            .map(|choice| choice_button(thread_key, &option.id, choice, page_token, keys))
                             .collect(),
                     });
                 }
@@ -186,19 +228,15 @@ fn settings_blocks(
 
 fn boolean_buttons(
     thread_key: &ThreadKey,
-    session_id: &str,
     option: &SessionConfigOption,
     page_token: &str,
+    keys: &mut ChoiceKeys,
 ) -> Vec<Value> {
     [("开启", true), ("关闭", false)]
         .into_iter()
         .map(|(label, value)| {
-            CardElement::button(
-                label,
-                "default",
-                select_payload(thread_key, session_id, &option.id, json!(value), page_token),
-            )
-            .into_value()
+            let key = keys.register(&option.id, SessionConfigOptionValue::Bool(value));
+            CardElement::button(label, "default", select_payload(thread_key, &key, page_token)).into_value()
         })
         .collect()
 }
@@ -290,7 +328,21 @@ fn split_block_buttons(
             added += 1;
         }
         if added == 0 {
-            current.push(block.buttons[index].clone());
+            // The button did not fit beside the prefix/current content. Try a
+            // fresh page for the single button; if even that cannot fit, emit a
+            // bounded refusal notice instead of an oversized card.
+            if !current.is_empty() {
+                pages.push(std::mem::take(current));
+            }
+            let button = block.buttons[index].clone();
+            if page_fits(session_id, std::slice::from_ref(&button)) {
+                current.push(button);
+            } else {
+                let notice = clipped_markdown("⚠️ 部分选项超出卡片大小限制，无法显示。");
+                if page_fits(session_id, std::slice::from_ref(&notice)) {
+                    current.push(notice);
+                }
+            }
             index += 1;
         } else {
             current.extend(block.buttons[index..index + added].iter().cloned());
@@ -307,10 +359,11 @@ fn settings_pages(
     session_id: &str,
     options: &[SessionConfigOption],
     page_token: &str,
+    keys: &mut ChoiceKeys,
 ) -> Vec<Vec<Value>> {
     let mut pages = Vec::new();
     let mut current = Vec::new();
-    for block in settings_blocks(thread_key, session_id, options, page_token) {
+    for block in settings_blocks(thread_key, options, page_token, keys) {
         append_block(&mut pages, &mut current, session_id, block);
     }
     if !current.is_empty() || pages.is_empty() {
@@ -326,11 +379,12 @@ pub(crate) fn build_settings_cards(
     session_id: &str,
     options: &[SessionConfigOption],
     page_token: &str,
-) -> Vec<Value> {
+) -> SettingsCards {
     let options = settings_options(options).into_iter().cloned().collect::<Vec<_>>();
-    let pages = settings_pages(thread_key, session_id, &options, page_token);
+    let mut keys = ChoiceKeys::new();
+    let pages = settings_pages(thread_key, session_id, &options, page_token, &mut keys);
     let total = pages.len();
-    pages
+    let cards = pages
         .into_iter()
         .enumerate()
         .map(|(index, mut elements)| {
@@ -343,7 +397,11 @@ pub(crate) fn build_settings_cards(
             all.extend(elements);
             card_shell("⚙️ 会话设置", "blue", all)
         })
-        .collect()
+        .collect();
+    SettingsCards {
+        cards,
+        choices: keys.choices,
+    }
 }
 
 fn annotate_buttons(elements: &mut [Value], page: usize) {

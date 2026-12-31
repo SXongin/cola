@@ -579,3 +579,17 @@ page set extends the tracked ids with the ids returned by the new sends so later
 clicks patch instead of reposting. Only the latest click action on a token
 patches its pages. New pages reply to the clicked message so a topic stays in
 its thread.
+
+
+## Update (2026-12-31, #1597 R2): server-side settings choice registry
+
+`/settings` button payloads carry only routing fields (action/op, Chat/Topic,
+short `page_token`, page index, and a short stable `choice` key). Exact option
+ids and exact choice values — including unbounded agent-supplied strings — live
+in the token's server-side choice snapshot and resolve on click; option ids,
+session ids, labels and choice values never enter callback payloads. A rebuild
+replaces the snapshot, with keys derived from `(option_id, value)` so an
+unchanged choice stays valid across pages/patches, while a removed choice or
+unknown/wrong-owner token fails closed as stale. Every page is fitted against
+its actual annotated payload; if even a single button cannot fit, it is
+replaced by a bounded refusal notice rather than emitting an oversized card.

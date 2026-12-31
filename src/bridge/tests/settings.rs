@@ -149,29 +149,33 @@ async fn settings_card_pins_json_callbacks_and_selection_write() {
         );
     }
 
-    let pick = card_buttons(&card)
-        .into_iter()
-        .find(|button| button["value"]["option_id"] == "speed" && button["value"]["value"] == "balanced")
-        .expect("select button");
+    let pick = card_button_by_label(&card, "Balanced").expect("select button");
     assert_eq!(
         value_keys(&pick["value"]),
         [
             "action",
             "chat_id",
+            "choice",
             "op",
-            "option_id",
             "page",
             "page_token",
-            "session_id",
-            "thread_id",
-            "value"
+            "thread_id"
         ]
     );
     assert_eq!(pick["value"]["action"], "settings");
     assert_eq!(pick["value"]["op"], "select");
-    assert_eq!(pick["value"]["session_id"], "ses_test");
-    assert_eq!(pick["value"]["option_id"], "speed");
-    assert_eq!(pick["value"]["value"], "balanced");
+    assert_eq!(pick["value"]["chat_id"], "chat_1");
+    assert_eq!(pick["value"]["thread_id"], "chat_1");
+    assert!(
+        pick["value"]["choice"]
+            .as_str()
+            .is_some_and(|choice| !choice.is_empty())
+    );
+    assert!(
+        pick["value"]["page_token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty())
+    );
 
     let ack = app
         .host_action(pick["value"].clone())
@@ -185,10 +189,7 @@ async fn settings_card_pins_json_callbacks_and_selection_write() {
     assert_eq!(calls[0].1, "speed");
     assert_eq!(calls[0].2, SessionConfigOptionValue::Select("balanced".into()));
 
-    let false_button = card_buttons(&card)
-        .into_iter()
-        .find(|button| button["value"]["option_id"] == "auto_approve" && button["value"]["value"] == false)
-        .expect("boolean false button");
+    let false_button = card_button_by_label(&updated, "关闭").expect("boolean false button");
     let ack = app
         .host_action(false_button["value"].clone())
         .await
@@ -229,15 +230,21 @@ async fn settings_command_and_clicks_obey_the_settings_capability_gate() {
         ),
         vec!["msg_settings_card".into()],
     );
+    app.core.settings_pages.set_choices(
+        &token,
+        vec![(
+            "choice_key".into(),
+            "speed".into(),
+            SessionConfigOptionValue::Select("balanced".into()),
+        )],
+    );
     let ack = app
         .host_action(serde_json::json!({
             "action": "settings",
             "op": "select",
             "chat_id": "chat_1",
             "thread_id": "chat_1",
-            "session_id": "ses_test",
-            "option_id": "speed",
-            "value": "balanced",
+            "choice": "choice_key",
             "page_token": token,
         }))
         .await;
@@ -508,11 +515,7 @@ async fn settings_click_reports_failure_and_refuses_stale_session() {
         settings_fixture(crate::backend::AgentCapabilities::full(), Some(sample_options())).await;
     let card = reply_card_after_command(&app, &platform, "/settings", "msg_settings").await;
     *handle.fail.lock().await = Some("write boom".to_string());
-    let pick = card_buttons(&card)
-        .into_iter()
-        .find(|button| button["value"]["option_id"] == "speed")
-        .expect("speed button")
-        .clone();
+    let pick = card_button_by_label(&card, "Fast").expect("speed button").clone();
     let ack = app
         .host_action(pick["value"].clone())
         .await
@@ -535,11 +538,7 @@ async fn settings_click_reports_failure_and_refuses_stale_session() {
     let (_dir, app, platform, handle) =
         settings_fixture(crate::backend::AgentCapabilities::full(), Some(sample_options())).await;
     let card = reply_card_after_command(&app, &platform, "/settings", "msg_settings_stale").await;
-    let pick = card_buttons(&card)
-        .into_iter()
-        .find(|button| button["value"]["option_id"] == "speed")
-        .expect("speed button")
-        .clone();
+    let pick = card_button_by_label(&card, "Fast").expect("speed button").clone();
     let mut other = crate::config::SessionEntry::new(
         crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
         "ses_other",
@@ -598,9 +597,7 @@ async fn slow_settings_and_model_config_picks_ack_early_and_patch_after_completi
     seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
     let card = reply_card_after_command(&app, &platform, "/settings", "msg_settings_slow").await;
-    let pick = card_buttons(&card)
-        .into_iter()
-        .find(|button| button["value"]["option_id"] == "speed" && button["value"]["value"] == "balanced")
+    let pick = card_button_by_label(&card, "Balanced")
         .expect("speed balanced button")
         .clone();
     let started = std::time::Instant::now();
@@ -980,7 +977,7 @@ async fn wrong_owner_page_token_is_rejected() {
         .expect("settings button")
         .clone();
     let mut value = button["value"].clone();
-    value["session_id"] = serde_json::json!("ses_other");
+    value["chat_id"] = serde_json::json!("chat_other");
     button["value"] = value;
     let ack = app
         .host_action_on_message(button["value"].clone(), "msg_wrong_owner")
@@ -1014,7 +1011,11 @@ async fn settings_page_token_eviction_fails_closed() {
         store.set_pages(&token, owner.clone(), vec!["msg_other".into()]);
     }
     assert_eq!(
-        store.begin_action(&first, &owner),
+        store.begin_action_click(
+            &first,
+            &crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
+            "choice_key"
+        ),
         Err(crate::bridge::settings_pages::PageTokenError::Unknown),
         "an evicted token fails closed"
     );
@@ -1274,14 +1275,10 @@ async fn overlapping_settings_clicks_serialize_writes_and_latest_wins() {
     let card = reply_card_after_command(&app, &platform, "/settings", "msg_overlap").await;
     let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     *gate_slot.lock().unwrap() = Some(std::sync::Arc::clone(&gate));
-    let older_button = card_buttons(&card)
-        .into_iter()
-        .find(|button| button["value"]["option_id"] == "speed" && button["value"]["value"] == "balanced")
+    let older_button = card_button_by_label(&card, "Balanced")
         .expect("older speed button")
         .clone();
-    let newer_button = card_buttons(&card)
-        .into_iter()
-        .find(|button| button["value"]["option_id"] == "speed" && button["value"]["value"] == "slow")
+    let newer_button = card_button_by_label(&card, "Slow")
         .expect("newer speed button")
         .clone();
 
@@ -1380,4 +1377,165 @@ async fn model_text_config_read_error_refuses_without_legacy_override() {
         calls.lock().await.is_empty(),
         "no config-option write happens when the read failed"
     );
+}
+
+#[tokio::test]
+async fn huge_choice_value_and_option_id_stay_within_card_budget_and_write_exact_value() {
+    let limit = crate::feishu::card::MAX_CARD_JSON_CHARS;
+    let huge_value = format!("value_{}", "v".repeat(limit + 256));
+    let huge_id = format!("option_{}", "i".repeat(limit + 128));
+    let huge_name = format!("OptionName_{}", "N".repeat(limit + 32));
+    let huge_description = "D".repeat(limit + 64);
+    let huge_choice_name = format!("HugeChoice_{}", "L".repeat(limit + 96));
+    let huge_choice_description = "E".repeat(limit + 128);
+    let options = vec![SessionConfigOption {
+        id: huge_id.clone(),
+        name: huge_name,
+        description: Some(huge_description),
+        category: Some("other".into()),
+        kind: SessionConfigOptionKind::Select,
+        current_value: SessionConfigOptionValue::Select("small".into()),
+        options: vec![
+            choice(&huge_value, &huge_choice_name, Some(&huge_choice_description)),
+            choice("small", "Small", None),
+        ],
+        groups: Vec::new(),
+    }];
+    let (_dir, app, platform, handle) =
+        settings_fixture(crate::backend::AgentCapabilities::full(), Some(options)).await;
+    send_command(&app, "/settings", "msg_huge_settings").await;
+    let cards = platform.replied_cards().await;
+    assert!(!cards.is_empty());
+    all_fit(&cards).await;
+    for card in &cards {
+        assert!(card.to_string().len() <= limit);
+        for button in card_buttons(card) {
+            let payload = button["value"].to_string();
+            assert!(payload.len() < 512, "callback payload stays tiny: {payload}");
+            assert!(!payload.contains("value_vv"), "huge value stays out of card");
+        }
+    }
+    let huge_button = card_buttons(&cards[0])
+        .into_iter()
+        .find(|button| {
+            button["value"]["action"] == "settings"
+                && button["text"]["content"]
+                    .as_str()
+                    .is_some_and(|label| label.starts_with("HugeChoice_"))
+        })
+        .expect("huge choice button")
+        .clone();
+    let ack = app
+        .host_action_on_message(huge_button["value"].clone(), "msg_huge_click")
+        .await
+        .expect("huge choice click acks");
+    if let Some(card) = ack.card {
+        assert!(crate::feishu::card::session::fits_card(&card));
+        assert!(card.to_string().len() <= limit);
+        for button in card_buttons(&card) {
+            assert!(button["value"].to_string().len() < 512);
+        }
+    }
+    let calls = handle.calls.lock().await.clone();
+    assert_eq!(calls.len(), 1, "exactly one config-option write: {calls:?}");
+    assert_eq!(calls[0].0, "ses_test");
+    assert_eq!(calls[0].1, huge_id);
+    assert_eq!(calls[0].2, SessionConfigOptionValue::Select(huge_value));
+}
+
+#[test]
+fn oversized_single_button_is_not_emitted() {
+    let huge = "c".repeat(crate::feishu::card::MAX_CARD_JSON_CHARS + 256);
+    let key = crate::config::ThreadKey::new(huge.clone(), huge);
+    let built = crate::feishu::card::settings::build_settings_cards(
+        &key,
+        "ses_test",
+        &sample_options(),
+        "token1234567890",
+    );
+    assert!(!built.cards.is_empty());
+    for (index, card) in built.cards.iter().enumerate() {
+        assert!(
+            crate::feishu::card::session::fits_card(card),
+            "card {index} must fit even when a single button cannot: {} bytes",
+            card.to_string().len()
+        );
+        assert!(card.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS);
+        for button in card_buttons(card) {
+            assert!(
+                button["value"].to_string().len() < 512,
+                "no oversized callback payload is emitted"
+            );
+        }
+    }
+    assert!(
+        built
+            .cards
+            .iter()
+            .any(|card| card_text(card).contains("超出卡片大小限制")),
+        "the impossible choices render a bounded refusal notice"
+    );
+}
+
+#[tokio::test]
+async fn removed_choice_key_fails_closed_as_stale_while_unchanged_choice_stays_valid() {
+    let options = vec![SessionConfigOption {
+        id: "speed".into(),
+        name: "Speed".into(),
+        description: None,
+        category: Some("other".into()),
+        kind: SessionConfigOptionKind::Select,
+        current_value: SessionConfigOptionValue::Select("fast".into()),
+        options: vec![choice("fast", "Fast", None), choice("balanced", "Balanced", None)],
+        groups: Vec::new(),
+    }];
+    let replacement = vec![SessionConfigOption {
+        id: "speed".into(),
+        name: "Speed".into(),
+        description: None,
+        category: Some("other".into()),
+        kind: SessionConfigOptionKind::Select,
+        current_value: SessionConfigOptionValue::Select("fast".into()),
+        options: vec![choice("fast", "Fast", None)],
+        groups: Vec::new(),
+    }];
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.with_session_config_options("ses_test", options);
+    *backend.set_config_option_result.lock().await = Some(replacement);
+    let calls = backend.set_config_option_calls.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+    let card = reply_card_after_command(&app, &platform, "/settings", "msg_stale_choice").await;
+    let fast = card_button_by_label(&card, "Fast").expect("fast button").clone();
+    let balanced = card_button_by_label(&card, "Balanced")
+        .expect("balanced button")
+        .clone();
+
+    let ack = app
+        .host_action_on_message(fast["value"].clone(), "msg_stale_choice_click")
+        .await
+        .expect("fast click acks");
+    assert!(ack.card.is_some());
+    assert_eq!(calls.lock().await.len(), 1);
+
+    let ack = app
+        .host_action_on_message(balanced["value"].clone(), "msg_stale_choice_click")
+        .await
+        .expect("removed choice still acks with a stale notice");
+    let card = ack.card.expect("stale notice card");
+    assert!(card_text(&card).contains("过期"), "{}", card_text(&card));
+    assert_eq!(
+        calls.lock().await.len(),
+        1,
+        "a removed choice key must not write the backend"
+    );
+
+    let ack = app
+        .host_action_on_message(fast["value"].clone(), "msg_stale_choice_click")
+        .await
+        .expect("unchanged choice key remains valid");
+    assert!(ack.card.is_some());
+    assert_eq!(calls.lock().await.len(), 2);
 }
