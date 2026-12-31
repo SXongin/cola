@@ -2074,3 +2074,131 @@ async fn acp_permission_wide_backtick_runs_stay_inside_code_not_live_markdown() 
         );
     }
 }
+
+fn attachment_turn_args(capabilities: &[&str]) -> Vec<String> {
+    let mut args: Vec<String> = capabilities
+        .iter()
+        .map(|capability| capability.to_string())
+        .collect();
+    args.push("--prompt-update".to_string());
+    args.push(update(json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": { "type": "text", "text": "附件已收到" }
+    })));
+    args
+}
+
+fn incoming_with_image_and_text_file(text: &str, message_id: &str) -> crate::bridge::IncomingMessage {
+    let mut message = incoming(
+        message_id.into(),
+        "chat_1".into(),
+        "p2p".into(),
+        None,
+        text.into(),
+        None,
+    );
+    message.images = vec![crate::feishu::client::ImageAttachment {
+        mime: "image/png".into(),
+        data: b"png".to_vec(),
+    }];
+    message.files = vec![crate::feishu::client::FileAttachment {
+        mime: "text/plain".into(),
+        name: "notes.md".into(),
+        data: b"hello".to_vec(),
+    }];
+    message
+}
+
+fn bridge_prompt_blocks(fake: &FakeAcpAgent) -> Vec<serde_json::Value> {
+    fake.requests()
+        .into_iter()
+        .filter(|(method, _)| method == "session/prompt")
+        .map(|(_, request)| request["params"]["prompt"].clone())
+        .collect()
+}
+
+fn bridge_block_types(blocks: &serde_json::Value) -> Vec<&str> {
+    blocks
+        .as_array()
+        .expect("prompt blocks array")
+        .iter()
+        .filter_map(|block| block["type"].as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn bridge_text_only_prompt_sends_only_a_text_block() {
+    let fixture = acp_bridge_app(&attachment_turn_args(&[
+        "--prompt-image",
+        "--prompt-embedded-context",
+    ]))
+    .await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "只要文字".into(),
+            None,
+        ))
+        .await;
+
+    assert_eq!(card_header(&final_card(&fixture.platform).await), "✅ 完成");
+    let prompts = bridge_prompt_blocks(&fixture.fake);
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(bridge_block_types(&prompts[0]), vec!["text"]);
+}
+
+#[tokio::test]
+async fn bridge_image_and_embedded_context_agent_receives_image_and_resource_blocks() {
+    let fixture = acp_bridge_app(&attachment_turn_args(&[
+        "--prompt-image",
+        "--prompt-embedded-context",
+    ]))
+    .await;
+    fixture
+        .app
+        .handle_message(incoming_with_image_and_text_file(
+            "[图片]\n[文件: notes.md]",
+            "msg_1",
+        ))
+        .await;
+
+    assert_eq!(card_header(&final_card(&fixture.platform).await), "✅ 完成");
+    let prompts = bridge_prompt_blocks(&fixture.fake);
+    assert_eq!(prompts.len(), 1);
+    let blocks = prompts[0].as_array().expect("blocks");
+    assert_eq!(bridge_block_types(&prompts[0]), vec!["text", "image", "resource"]);
+    assert_eq!(blocks[1]["data"], json!("cG5n"));
+    assert_eq!(blocks[1]["mimeType"], json!("image/png"));
+    assert_eq!(blocks[2]["resource"]["text"], json!("hello"));
+    assert_eq!(blocks[2]["resource"]["mimeType"], json!("text/plain"));
+}
+
+#[tokio::test]
+async fn bridge_baseline_agent_degrades_attachments_to_resource_links() {
+    let fixture = acp_bridge_app(&attachment_turn_args(&[])).await;
+    fixture
+        .app
+        .handle_message(incoming_with_image_and_text_file(
+            "[图片]\n[文件: notes.md]",
+            "msg_1",
+        ))
+        .await;
+
+    assert_eq!(card_header(&final_card(&fixture.platform).await), "✅ 完成");
+    let prompts = bridge_prompt_blocks(&fixture.fake);
+    assert_eq!(prompts.len(), 1);
+    let blocks = prompts[0].as_array().expect("blocks");
+    assert_eq!(
+        bridge_block_types(&prompts[0]),
+        vec!["text", "resource_link", "resource_link"]
+    );
+    assert_eq!(blocks[1]["uri"], json!("data:image/png;base64,cG5n"));
+    assert_eq!(blocks[1]["mimeType"], json!("image/png"));
+    assert_eq!(blocks[2]["uri"], json!("data:text/plain;base64,aGVsbG8="));
+    assert_eq!(blocks[2]["name"], json!("notes.md"));
+    assert_eq!(blocks[2]["mimeType"], json!("text/plain"));
+}

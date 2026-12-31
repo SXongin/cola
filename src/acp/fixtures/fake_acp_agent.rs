@@ -28,6 +28,10 @@ fn main() {
     let mut initialize_delay_ms = 0u64;
     let mut ignore_stdin_eof = false;
     let mut load_session = false;
+    let mut prompt_image = false;
+    let mut prompt_embedded_context = false;
+    let mut prompt_audio = false;
+    let mut omit_prompt_capabilities = false;
     let mut session_capabilities: Vec<String> = Vec::new();
     let mut listed_sessions: Vec<String> = Vec::new();
     let mut static_list_snapshot = false;
@@ -148,6 +152,10 @@ fn main() {
             }
             "--ignore-stdin-eof" => ignore_stdin_eof = true,
             "--load-session" => load_session = true,
+            "--prompt-image" => prompt_image = true,
+            "--prompt-embedded-context" => prompt_embedded_context = true,
+            "--prompt-audio" => prompt_audio = true,
+            "--omit-prompt-capabilities" => omit_prompt_capabilities = true,
             "--session-capability" => {
                 if let Some(capability) = arguments.next() {
                     session_capabilities.push(capability);
@@ -362,6 +370,13 @@ fn main() {
         .as_ref()
         .map(|modes| format!(",\"modes\":{modes}"))
         .unwrap_or_default();
+    let prompt_capabilities_json = if omit_prompt_capabilities {
+        String::new()
+    } else {
+        format!(
+            ",\"promptCapabilities\":{{\"image\":{prompt_image},\"audio\":{prompt_audio},\"embeddedContext\":{prompt_embedded_context}}}"
+        )
+    };
     let auth_methods_json = auth_methods.join(",");
     let auth_capability_json = if auth_status_states.is_empty() {
         String::new()
@@ -753,7 +768,7 @@ fn main() {
                 None => {
                     let render = |pad: &str| {
                         format!(
-                            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":{protocol_version},\"agentCapabilities\":{{\"loadSession\":{load_session},\"promptCapabilities\":{{\"image\":false}},\"mcpCapabilities\":{{\"http\":false,\"sse\":false}},\"sessionCapabilities\":{{{session_capabilities_json}}}{auth_capability_json}}},\"agentInfo\":{{\"name\":\"{}\",\"version\":\"{}\"}},\"authMethods\":[{auth_methods_json}],\"pad\":\"{pad}\"}}}}",
+                            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":{protocol_version},\"agentCapabilities\":{{\"loadSession\":{load_session}{prompt_capabilities_json},\"mcpCapabilities\":{{\"http\":false,\"sse\":false}},\"sessionCapabilities\":{{{session_capabilities_json}}}{auth_capability_json}}},\"agentInfo\":{{\"name\":\"{}\",\"version\":\"{}\"}},\"authMethods\":[{auth_methods_json}],\"pad\":\"{pad}\"}}}}",
                             escape(&agent_name),
                             escape(&agent_version)
                         )

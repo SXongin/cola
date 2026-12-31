@@ -749,3 +749,31 @@ logout or interactive auth-status screen is added:
   and record instructions when the auth surface is alive. cola introduces no proxy or tunnel for
   loopback URLs. Process death aborts pending auth waiters instead of leaving
   the pending operation hanging.
+
+
+## Update (2027-01-01, ticket #1599): prompt attachments map per promptCapabilities
+
+Feishu prompt attachments now map onto ACP `session/prompt` content blocks
+according to the agent's negotiated `promptCapabilities`, read from the live
+attachment's `initialize` response for each prompt:
+
+- The text block is always first. The baseline `resource_link` block is the
+  fallback for any attachment not sent as an advertised optional type; each
+  link carries a `data:` URI, the display name (the image mime when it has no
+  name), and `mimeType`. Missing or non-boolean `promptCapabilities` fields
+  read as false, so an agent advertising nothing optional gets baseline blocks.
+- Images become an ACP `image` block (`data` + `mimeType`) only when
+  `promptCapabilities.image` is true, and degrade to `resource_link` when false.
+  Text files become an embedded `resource` block (`uri`, `mimeType`, `text`)
+  only when `promptCapabilities.embeddedContext` is true and the payload decodes
+  as UTF-8, and degrade to `resource_link` otherwise. Other files (such as PDFs)
+  use `resource_link`. Audio is never sent and never converted into another
+  block, even when `promptCapabilities.audio` is advertised.
+- `Backend::prompt` uses this mapping and ACP no longer overrides
+  `Backend::steer`: the default steer fallback delegates to `prompt`, so a
+  steer submission carries the same blocks. No block type the agent did not
+  advertise is emitted on the wire. Existing OpenCode and Codex attachment
+  mappings and tests are unchanged.
+- Fake-agent wire, Backend conformance and bridge/card tests cover text-only
+  prompts, image + `embeddedContext` agents, baseline-only agents, omitted
+  capability objects, audio omission and the shared prompt/steer mapping.

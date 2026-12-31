@@ -34,12 +34,13 @@ use crate::backend::types::{
 };
 use crate::backend::{
     Backend, BackendDirectory, ChildAgentMode, MessageError, PendingRequestRecovery, PlanMode, PromptSkill,
-    QuestionMode, SessionTranscript, SkillInfo, SteerOutcome, TurnDiff, UsageMode,
+    QuestionMode, SessionTranscript, SkillInfo, TurnDiff, UsageMode,
 };
 use crate::bridge::tasks::TasksHandle;
 use crate::config::AcpConfig;
 use crate::error::{BridgeError, Result as BridgeResult};
 
+use super::attachments::{PromptCapabilities, prompt_blocks};
 use super::auth::{self, AcpAuth};
 use super::config_options::{config_options_field, legacy_modes_field};
 use super::error::{ACP_PROTOCOL_VERSION, AcpError, Result};
@@ -133,6 +134,10 @@ impl AcpInitialize {
 
     fn auth_status_advertised(&self) -> bool {
         auth::auth_status_advertised(&self.agent_capabilities)
+    }
+
+    fn prompt_capabilities(&self) -> PromptCapabilities {
+        PromptCapabilities::from_agent_capabilities(&self.agent_capabilities)
     }
 
     fn session_surfaces(&self) -> AcpSessionSurfaces {
@@ -764,6 +769,14 @@ impl AcpClient {
         slot.as_ref()
             .filter(|attached| attached.generation == generation)
             .map(|attached| (Arc::clone(&attached.host), Arc::clone(&attached.auth)))
+            .ok_or_else(|| unsupported("ACP agent is not attached"))
+    }
+
+    async fn prompt_capabilities_for_generation(&self, generation: u64) -> BridgeResult<PromptCapabilities> {
+        let slot = self.attached.lock().await;
+        slot.as_ref()
+            .filter(|attached| attached.generation == generation)
+            .map(|attached| attached.initialize.prompt_capabilities())
             .ok_or_else(|| unsupported("ACP agent is not attached"))
     }
 
@@ -1484,9 +1497,6 @@ impl Backend for AcpClient {
         _agent: Option<&str>,
         message_id: Option<&str>,
     ) -> BridgeResult<()> {
-        if !files.is_empty() {
-            return Err(unsupported("ACP prompt attachments are not available yet"));
-        }
         if !skills.is_empty() {
             return Err(unsupported("ACP prompt skills are not available yet"));
         }
@@ -1494,6 +1504,7 @@ impl Backend for AcpClient {
         let _operation = session_lock.lock().await;
         let (process, generation) = self.ensure_session_live(session_id).await?;
         let (host, auth) = self.host_and_auth(generation).await?;
+        let prompt_capabilities = self.prompt_capabilities_for_generation(generation).await?;
         let directory = self
             .sessions
             .session_info(session_id)
@@ -1519,7 +1530,7 @@ impl Backend for AcpClient {
         let cancel_wire_session_id = wire_session_id.clone();
         let params = json!({
             "sessionId": wire_session_id,
-            "prompt": [{ "type": "text", "text": text }],
+            "prompt": prompt_blocks(text, files, prompt_capabilities),
         });
         let start = PromptStart {
             store: Arc::clone(&self.sessions),
@@ -1938,21 +1949,6 @@ impl Backend for AcpClient {
 
     fn runs(&self) -> &crate::backend::runs::RunLifecycle {
         self.tasks.runs()
-    }
-
-    async fn steer(
-        &self,
-        _session_id: &str,
-        _text: &str,
-        _files: &[PromptFile],
-        _skills: &[PromptSkill],
-        _model: Option<&ModelInfo>,
-        _variant: Option<&str>,
-        _agent: Option<&str>,
-        _message_id: Option<&str>,
-        _may_start_turn: bool,
-    ) -> BridgeResult<SteerOutcome> {
-        Err(unsupported("ACP prompt steering is not available yet"))
     }
 }
 
