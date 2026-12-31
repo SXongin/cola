@@ -161,7 +161,7 @@ impl feishu::Platform for RecordingPlatform {
             }
             _ => {}
         }
-        if let Some(gate) = self.take_gate("reply", reply_to) {
+        if let Some(gate) = self.take_gate("reply", reply_to, Some(card)) {
             wait_gate(gate).await;
         }
         self.calls.lock().await.push(PlatformCall::ReplyCard {
@@ -177,7 +177,7 @@ impl feishu::Platform for RecordingPlatform {
         receive_id: &str,
         card: &serde_json::Value,
     ) -> crate::error::Result<String> {
-        if let Some(gate) = self.take_gate("send", receive_id) {
+        if let Some(gate) = self.take_gate("send", receive_id, Some(card)) {
             wait_gate(gate).await;
         }
         let remaining = self.fail_send_card.load(std::sync::atomic::Ordering::SeqCst);
@@ -242,7 +242,7 @@ impl feishu::Platform for RecordingPlatform {
                 failure
             }
         };
-        let gate = self.take_gate("update", message_id);
+        let gate = self.take_gate("update", message_id, Some(card));
         let accepted_before_reply = gate.as_ref().is_some_and(|gate| gate.accepted_before_reply);
         if accepted_before_reply {
             self.calls.lock().await.push(PlatformCall::UpdateMessage {
@@ -359,7 +359,7 @@ impl feishu::Platform for RecordingPlatform {
             message_id: message_id.into(),
             text: text.into(),
         });
-        if let Some(gate) = self.take_gate("reply_text", message_id) {
+        if let Some(gate) = self.take_gate("reply_text", message_id, None) {
             wait_gate(gate).await;
         }
         if self
@@ -536,7 +536,7 @@ impl feishu::Platform for RecordingPlatform {
 
     async fn get_card_view(&self, message_id: &str) -> crate::error::Result<serde_json::Value> {
         self.card_view_reads.lock().unwrap().push(message_id.to_string());
-        if let Some(gate) = self.take_gate("card_view", message_id) {
+        if let Some(gate) = self.take_gate("card_view", message_id, None) {
             wait_gate(gate).await;
         }
         let transport_failures = self
@@ -626,7 +626,7 @@ impl feishu::Platform for RecordingPlatform {
         // hold until released, so a concurrent resolver is forced to await it.
         // Taken BEFORE the scripted failure so a test can park a call that then
         // fails — the failure/waiter race the settle semantics pin (B1).
-        if let Some(gate) = self.take_gate("upload_image", "") {
+        if let Some(gate) = self.take_gate("upload_image", "", None) {
             wait_gate(gate).await;
         }
         if self
@@ -669,7 +669,7 @@ impl feishu::Platform for RecordingPlatform {
         }
         // A test may park the upload (the stale-panel test): signal entry, then
         // hold until released, so the panel can be replaced mid-upload.
-        if let Some(gate) = self.take_gate("upload_file", "") {
+        if let Some(gate) = self.take_gate("upload_file", "", None) {
             wait_gate(gate).await;
         }
         self.calls.lock().await.push(PlatformCall::UploadFile {
@@ -728,7 +728,7 @@ impl feishu::Platform for RecordingPlatform {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| "msg_file".into());
-        let gate = self.take_gate("send_message", message_id);
+        let gate = self.take_gate("send_message", message_id, None);
         let accepted_before_reply = gate.as_ref().is_some_and(|gate| gate.accepted_before_reply);
         if accepted_before_reply {
             self.calls.lock().await.push(PlatformCall::SendMessageReply {

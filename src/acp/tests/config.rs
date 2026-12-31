@@ -2506,3 +2506,212 @@ async fn lost_session_between_support_and_surface_or_agent_reads_propagates_erro
         "agent read error keeps /new remedy: {agent_error}"
     );
 }
+
+fn many_model_options(count: usize, current: &str) -> (Vec<String>, String, String) {
+    let pairs = (0..count)
+        .map(|index| (format!("m{index}"), format!("Choice {index}")))
+        .collect::<Vec<_>>();
+    let choice_value = Value::Array(
+        pairs
+            .iter()
+            .map(|(value, name)| json!({ "value": value, "name": name }))
+            .collect(),
+    );
+    let initial = select_option("model", "Model", "model", current, choice_value.clone());
+    let updated = select_option(
+        "model",
+        "Model",
+        "model",
+        &format!("m{}", count - 1),
+        choice_value,
+    );
+    let set_result = Value::Array(vec![serde_json::from_str::<Value>(&updated).unwrap()]).to_string();
+    (vec![initial], set_result, updated)
+}
+
+#[tokio::test]
+async fn slow_model_pick_on_later_page_patches_that_page_and_sibling_without_repost() {
+    let (options, set_result, _updated) = many_model_options(100, "m0");
+    let mut args = config_args(&options);
+    args.extend([
+        arg("--set-config-delay-ms"),
+        arg("1500"),
+        arg("--config-set-result"),
+        set_result,
+    ]);
+    let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+    for index in 0..30 {
+        platform.given_reply_id(&format!("msg_model_page_{index}"));
+    }
+    send_command(&app, "/model", "msg_multi_model_slow").await;
+    let cards = platform.replied_cards().await;
+    assert!(cards.len() > 1, "100 model choices must span multiple cards");
+    let total = cards.len();
+    for card in &cards {
+        assert_picker_card_fits(card);
+    }
+    let (page_index, clicked) = cards
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, card)| {
+            crate::bridge::test_support::card_button_by_label(card, "Choice 99")
+                .map(|button| (index, button.clone()))
+        })
+        .expect("last choice button on a later page");
+    assert!(page_index > 0, "clicked choice is on page 2+");
+    let clicked_message_id = format!("msg_model_page_{page_index}");
+    let posts_before = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                PlatformCall::ReplyCard { .. } | PlatformCall::SendCard { .. }
+            )
+        })
+        .count();
+    assert_eq!(posts_before, total);
+    let started = std::time::Instant::now();
+    let ack = app
+        .host_action_on_message(clicked["value"].clone(), &clicked_message_id)
+        .await
+        .expect("slow model click acks");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(
+        card_text(ack.card.as_ref().expect("progress card")).contains("正在更新模型"),
+        "slow model pick returns a progress card"
+    );
+    let clicked_page_hint = format!("（第 {} / {} 页）", page_index + 1, total);
+    wait_until(
+        "clicked later model page is patched with its rebuilt page",
+        || async {
+            platform
+                .calls
+                .lock()
+                .await
+                .iter()
+                .any(|call| match call {
+                    PlatformCall::UpdateMessage { message_id, card } if message_id == &clicked_message_id => {
+                        let text = card_text(card);
+                        text.contains(&clicked_page_hint)
+                            && text.contains("当前：Choice 99")
+                            && text.contains("Choice 99")
+                    }
+                    _ => false,
+                })
+                .then_some(())
+        },
+    )
+    .await;
+    wait_until(
+        "sibling model page is patched with the updated current value",
+        || async {
+            platform
+                .calls
+                .lock()
+                .await
+                .iter()
+                .any(|call| match call {
+                    PlatformCall::UpdateMessage { message_id, card } if message_id == "msg_model_page_0" => {
+                        card_text(card).contains("当前：Choice 99")
+                    }
+                    _ => false,
+                })
+                .then_some(())
+        },
+    )
+    .await;
+    let posts_after = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                PlatformCall::ReplyCard { .. } | PlatformCall::SendCard { .. }
+            )
+        })
+        .count();
+    assert_eq!(posts_after, posts_before, "slow completion must not repost pages");
+    let calls = platform.calls.lock().await.clone();
+    for call in calls {
+        if let PlatformCall::UpdateMessage { card, .. } = call {
+            assert_picker_card_fits(&card);
+        }
+    }
+    wait_until("exact model option write", || async {
+        fake.requests()
+            .into_iter()
+            .any(|(method, request)| {
+                method == "session/set_config_option"
+                    && request["params"]["configId"] == "model"
+                    && request["params"]["value"] == "m99"
+            })
+            .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fast_model_pick_on_later_page_returns_its_page_and_patches_sibling() {
+    let (options, set_result, _updated) = many_model_options(100, "m0");
+    let mut args = config_args(&options);
+    args.extend([arg("--config-set-result"), set_result]);
+    let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+    for index in 0..30 {
+        platform.given_reply_id(&format!("msg_model_fast_page_{index}"));
+    }
+    send_command(&app, "/model", "msg_multi_model_fast").await;
+    let cards = platform.replied_cards().await;
+    assert!(cards.len() > 1);
+    let total = cards.len();
+    let (page_index, clicked) = cards
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, card)| {
+            crate::bridge::test_support::card_button_by_label(card, "Choice 99")
+                .map(|button| (index, button.clone()))
+        })
+        .expect("last choice button on a later page");
+    assert!(page_index > 0);
+    let clicked_message_id = format!("msg_model_fast_page_{page_index}");
+    let ack = app
+        .host_action_on_message(clicked["value"].clone(), &clicked_message_id)
+        .await
+        .expect("fast model click acks");
+    let card = ack
+        .card
+        .expect("fast model pick returns its updated clicked page");
+    assert_picker_card_fits(&card);
+    let text = card_text(&card);
+    assert!(
+        text.contains(&format!("（第 {} / {} 页）", page_index + 1, total))
+            && text.contains("当前：Choice 99"),
+        "fast ack returns the clicked page with its updated current value: {text}"
+    );
+    wait_until("fast sibling model page patched", || async {
+        platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .any(|call| match call {
+                PlatformCall::UpdateMessage { message_id, card } if message_id == "msg_model_fast_page_0" => {
+                    card_text(card).contains("当前：Choice 99")
+                }
+                _ => false,
+            })
+            .then_some(())
+    })
+    .await;
+    assert!(fake.requests().into_iter().any(|(method, request)| {
+        method == "session/set_config_option"
+            && request["params"]["configId"] == "model"
+            && request["params"]["value"] == "m99"
+    }));
+}

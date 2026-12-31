@@ -620,3 +620,15 @@ ambiguous matches clearly. Model-surface and `/agent` read errors (including a
 failed restore after the per-Session support check) propagate through fallible
 bounds and render a clear error with the `/new` remedy instead of an empty
 picker or cached choices.
+
+## Update (2026-12-31, #1597 R5): early `/settings` send binding and tracked multi-page `/model`
+
+`/settings` binds its owner and reserves all page slots as `InFlight` before the
+initial send loop, completing each slot as sent; a click on an already-sent
+page resolves and writes while later pages are still in flight, and a final
+reconcile patches newly-sent pages with the latest rebuilt cards without
+resending in-flight pages. Multi-card `/model` surfaces carry a server-tracked
+page token/index in their buttons; slow and fast config-option picks rebuild
+all model cards, rely on server-side message-id tracking, patch the clicked
+page with the rebuilt page for that exact index plus tracked sibling pages, and
+never repost pages. Unknown/expired/wrong-owner page tokens fail closed.

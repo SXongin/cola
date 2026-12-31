@@ -48,6 +48,9 @@ struct TrackedPages {
     /// map is replaced on every card rebuild so an old button's key becomes
     /// stale instead of resolving to a different choice.
     choices: HashMap<String, (String, crate::backend::types::SessionConfigOptionValue)>,
+    /// Latest rebuilt cards for a click that completed while initial page
+    /// sends were still in flight.
+    latest_render: Option<(u64, Vec<serde_json::Value>)>,
 }
 
 #[derive(Default)]
@@ -116,6 +119,7 @@ impl SettingsPageStore {
                         owner: None,
                         slots: Vec::new(),
                         choices: HashMap::new(),
+                        latest_render: None,
                     },
                 );
                 prune(&mut state);
@@ -124,6 +128,7 @@ impl SettingsPageStore {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_pages(&self, token: &str, owner: SettingsPageOwner, ids: Vec<String>) {
         let mut state = self.state.lock().expect("settings pages");
         if !state.pages.contains_key(token) {
@@ -134,12 +139,14 @@ impl SettingsPageStore {
                     owner: None,
                     slots: Vec::new(),
                     choices: HashMap::new(),
+                    latest_render: None,
                 },
             );
         }
         if let Some(tracked) = state.pages.get_mut(token) {
             tracked.owner = Some(owner);
             tracked.slots = ids.into_iter().map(PageSlot::Written).collect();
+            tracked.latest_render = None;
         }
         state.latest_action.entry(token.to_string()).or_insert(0);
         state
@@ -147,6 +154,89 @@ impl SettingsPageStore {
             .entry(token.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())));
         prune(&mut state);
+    }
+
+    /// Bind the owning Chat/Topic/Session and reserve every page slot as
+    /// `InFlight` before the initial send loop, so a click on an already-sent
+    /// page resolves while later pages are still being sent.
+    pub(crate) fn begin_send_pages(&self, token: &str, owner: SettingsPageOwner, page_count: usize) -> bool {
+        let mut state = self.state.lock().expect("settings pages");
+        let Some(tracked) = state.pages.get_mut(token) else {
+            return false;
+        };
+        tracked.owner = Some(owner);
+        tracked.slots = vec![PageSlot::InFlight; page_count];
+        tracked.latest_render = None;
+        state.latest_action.entry(token.to_string()).or_insert(0);
+        state
+            .locks
+            .entry(token.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())));
+        true
+    }
+
+    /// A failed initial send leaves failed/unsent pages retryable (`Missing`)
+    /// while already-sent pages remain tracked as `Written`.
+    pub(crate) fn abort_page_sends(&self, token: &str, from_index: usize) {
+        let mut state = self.state.lock().expect("settings pages");
+        if let Some(tracked) = state.pages.get_mut(token) {
+            for slot in tracked.slots.iter_mut().skip(from_index) {
+                if matches!(slot, PageSlot::InFlight) {
+                    *slot = PageSlot::Missing;
+                }
+            }
+        }
+    }
+
+    /// Store the latest rebuilt cards for a still-latest action; the initial
+    /// send reconciliation patches pages that were in flight when the click
+    /// completed.
+    pub(crate) fn set_render_if_latest(
+        &self,
+        token: &str,
+        action_seq: u64,
+        cards: Vec<serde_json::Value>,
+    ) -> bool {
+        let mut state = self.state.lock().expect("settings pages");
+        let Some(session_id) = state
+            .pages
+            .get(token)
+            .and_then(|tracked| tracked.owner.as_ref())
+            .map(|owner| owner.session_id.clone())
+        else {
+            return false;
+        };
+        if state.latest_action.get(token) != Some(&action_seq)
+            || state.latest_session_action.get(&session_id) != Some(&action_seq)
+        {
+            return false;
+        }
+        let Some(tracked) = state.pages.get_mut(token) else {
+            return false;
+        };
+        tracked.latest_render = Some((action_seq, cards));
+        true
+    }
+
+    /// The latest rebuilt cards and current slots when that render is still
+    /// the latest action, for the initial-send reconciliation.
+    pub(crate) fn current_render(
+        &self,
+        token: &str,
+        owner: &SettingsPageOwner,
+    ) -> Option<(Vec<serde_json::Value>, Vec<PageSlot>)> {
+        let state = self.state.lock().expect("settings pages");
+        let tracked = state.pages.get(token)?;
+        if tracked.owner.as_ref() != Some(owner) {
+            return None;
+        }
+        let (seq, cards) = tracked.latest_render.as_ref()?;
+        if state.latest_action.get(token) != Some(seq)
+            || state.latest_session_action.get(&owner.session_id) != Some(seq)
+        {
+            return None;
+        }
+        Some((cards.clone(), tracked.slots.clone()))
     }
 
     /// Register the exact `(option_id, value)` targets for every choice key on

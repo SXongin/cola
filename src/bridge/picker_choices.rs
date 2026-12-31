@@ -12,16 +12,24 @@ use crate::config::ThreadKey;
 use crate::feishu::card::picker::{PickerChoiceTarget, PickerChoices};
 
 const MAX_TRACKED_PICKER_SETS: usize = 256;
+const MAX_TRACKED_PAGE_SETS: usize = 128;
 
 struct StoredPickerSet {
     owner: ThreadKey,
     choices: HashMap<String, PickerChoiceTarget>,
 }
 
+struct StoredPickerPages {
+    owner: ThreadKey,
+    slots: Vec<Option<String>>,
+}
+
 #[derive(Default)]
 struct State {
     sets: HashMap<String, StoredPickerSet>,
     order: VecDeque<String>,
+    pages: HashMap<String, StoredPickerPages>,
+    page_order: VecDeque<String>,
 }
 
 #[derive(Default)]
@@ -75,5 +83,82 @@ impl PickerChoiceStore {
             return None;
         }
         set.choices.get(choice_key).cloned()
+    }
+
+    /// Register one multi-card model page set before its pages are sent.
+    pub(crate) fn register_pages(&self, owner: &ThreadKey, token: &str, page_count: usize) {
+        let mut state = self.state.lock().expect("picker choices");
+        if !state.pages.contains_key(token) {
+            state.page_order.push_back(token.to_string());
+        }
+        state.pages.insert(
+            token.to_string(),
+            StoredPickerPages {
+                owner: owner.clone(),
+                slots: vec![None; page_count],
+            },
+        );
+        while state.page_order.len() > MAX_TRACKED_PAGE_SETS {
+            if let Some(evicted) = state.page_order.pop_front() {
+                state.pages.remove(&evicted);
+            }
+        }
+    }
+
+    /// Register a rebuilt page set against already-tracked existing messages,
+    /// so patched cards carry the new token and later clicks patch the right
+    /// pages without new posts.
+    pub(crate) fn register_page_slots(&self, owner: &ThreadKey, token: &str, slots: Vec<Option<String>>) {
+        let mut state = self.state.lock().expect("picker choices");
+        if !state.pages.contains_key(token) {
+            state.page_order.push_back(token.to_string());
+        }
+        state.pages.insert(
+            token.to_string(),
+            StoredPickerPages {
+                owner: owner.clone(),
+                slots,
+            },
+        );
+        while state.page_order.len() > MAX_TRACKED_PAGE_SETS {
+            if let Some(evicted) = state.page_order.pop_front() {
+                state.pages.remove(&evicted);
+            }
+        }
+    }
+
+    /// Record one sent page's message id at its page index.
+    pub(crate) fn complete_page(
+        &self,
+        owner: &ThreadKey,
+        token: &str,
+        index: usize,
+        message_id: String,
+    ) -> bool {
+        let mut state = self.state.lock().expect("picker choices");
+        let Some(set) = state.pages.get_mut(token) else {
+            return false;
+        };
+        if set.owner != *owner {
+            return false;
+        }
+        if set.slots.len() <= index {
+            set.slots.resize(index + 1, None);
+        }
+        if set.slots[index].is_some() {
+            return false;
+        }
+        set.slots[index] = Some(message_id);
+        true
+    }
+
+    /// The tracked message ids for a model page token, only for its owner.
+    pub(crate) fn page_slots(&self, owner: &ThreadKey, token: &str) -> Option<Vec<Option<String>>> {
+        let state = self.state.lock().expect("picker choices");
+        let set = state.pages.get(token)?;
+        if set.owner != *owner {
+            return None;
+        }
+        Some(set.slots.clone())
     }
 }

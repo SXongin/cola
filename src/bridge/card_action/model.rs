@@ -11,6 +11,25 @@ use crate::bridge::handler::{App, CardActionResult, thread_key_from_value};
 use crate::bridge::handles::{ModelPickDecision, PickReply, PickTarget, classify_pick};
 use crate::config::ThreadKey;
 
+#[derive(Clone)]
+struct ModelPageContext {
+    page_token: Option<String>,
+    clicked_page: usize,
+}
+
+impl ModelPageContext {
+    fn from_value(value: &Value) -> Self {
+        Self {
+            page_token: value
+                .get("picker_page_token")
+                .and_then(Value::as_str)
+                .filter(|token| !token.is_empty())
+                .map(str::to_string),
+            clicked_page: value.get("picker_page").and_then(Value::as_u64).unwrap_or(0) as usize,
+        }
+    }
+}
+
 pub(crate) fn run<'a>(
     app: &'a Arc<App>,
     value: &'a serde_json::Value,
@@ -21,6 +40,7 @@ pub(crate) fn run<'a>(
         let core = Arc::clone(&app.core);
         let surface_deadline = callback_started + crate::feishu::ws::CARD_ACK_BUDGET;
         let thread_key = thread_key_from_value(value);
+        let page_context = ModelPageContext::from_value(value);
         let level = value.get("level").and_then(Value::as_str).unwrap_or("");
         let has_registered_choice = value.get("picker_token").is_some();
         let is_config_option = has_registered_choice
@@ -44,13 +64,28 @@ pub(crate) fn run<'a>(
             surface_deadline,
         ));
         match tokio::time::timeout_at(deadline, &mut work).await {
-            Ok(Ok(result)) => result,
+            Ok(Ok(result)) => {
+                if is_config_option {
+                    finish_fast_model_pick(
+                        &core,
+                        &thread_key,
+                        &page_context,
+                        open_message_id.as_deref(),
+                        result,
+                    )
+                    .await
+                } else {
+                    result
+                }
+            }
             Ok(Err(_)) => Some(CardActionResult {
                 card: None,
                 toast: Some("⚠️ 模型操作失败，请重试。".to_string()),
             }),
             Err(_) => {
                 let platform = Arc::clone(&core.feishu);
+                let slow_thread_key = thread_key.clone();
+                let slow_page_context = page_context.clone();
                 tokio::spawn(async move {
                     let Ok(result) = work.await else {
                         return;
@@ -65,7 +100,14 @@ pub(crate) fn run<'a>(
                                 .as_deref()
                                 .is_some_and(|text| text.starts_with("Model:"));
                             if is_config_option && success {
-                                model_card_for(&core, &thread_key).await.or(result.card.take())
+                                refresh_model_pages(
+                                    &core,
+                                    &slow_thread_key,
+                                    &slow_page_context,
+                                    Some(&message_id),
+                                )
+                                .await
+                                .or_else(|| result.card.take())
                             } else {
                                 result.card.take().or_else(|| {
                                     result.toast.map(|text| {
@@ -91,7 +133,33 @@ pub(crate) fn run<'a>(
     })
 }
 
-async fn model_card_for(core: &Arc<SharedCore>, thread_key: &ThreadKey) -> Option<Value> {
+async fn finish_fast_model_pick(
+    core: &Arc<SharedCore>,
+    thread_key: &ThreadKey,
+    page: &ModelPageContext,
+    open_message_id: Option<&str>,
+    result: Option<CardActionResult>,
+) -> Option<CardActionResult> {
+    let mut result = result?;
+    if !result
+        .toast
+        .as_deref()
+        .is_some_and(|text| text.starts_with("Model:"))
+    {
+        return Some(result);
+    }
+    if let Some(card) = refresh_model_pages(core, thread_key, page, open_message_id).await {
+        result.card = Some(card);
+    }
+    Some(result)
+}
+
+async fn refresh_model_pages(
+    core: &Arc<SharedCore>,
+    thread_key: &ThreadKey,
+    page: &ModelPageContext,
+    open_message_id: Option<&str>,
+) -> Option<Value> {
     let handles = core.command_handles();
     let surface =
         match crate::feishu::card::command::model_surface(&handles, thread_key, None, None, None).await {
@@ -104,8 +172,63 @@ async fn model_card_for(core: &Arc<SharedCore>, thread_key: &ThreadKey) -> Optio
         };
     let built =
         crate::feishu::card::picker::build_model_surface_cards_with_choices(thread_key, &surface, false);
-    core.picker_choices.register(thread_key, built.choices);
-    built.cards.into_iter().next()
+    let crate::feishu::card::picker::PickerCards {
+        cards,
+        choices,
+        page_token,
+    } = built;
+    core.picker_choices.register(thread_key, choices);
+
+    let old_slots = page
+        .page_token
+        .as_deref()
+        .and_then(|token| core.picker_choices.page_slots(thread_key, token));
+    let mut targets = std::collections::HashMap::<String, usize>::new();
+    if let Some(slots) = &old_slots {
+        for (index, slot) in slots.iter().enumerate() {
+            if let Some(id) = slot {
+                let page_index = if open_message_id == Some(id.as_str()) {
+                    page.clicked_page
+                } else {
+                    index
+                };
+                targets.insert(id.clone(), page_index);
+            }
+        }
+    }
+    if let Some(id) = open_message_id {
+        targets.insert(id.to_string(), page.clicked_page);
+    }
+
+    for (message_id, index) in &targets {
+        if open_message_id == Some(message_id.as_str())
+            || (open_message_id.is_none() && *index == page.clicked_page)
+        {
+            continue;
+        }
+        let card = cards.get(*index).cloned().unwrap_or_else(|| {
+            crate::feishu::card::picker::build_model_error_card("⚠️ 此模型页已合并，请重新发送 `/model`。")
+        });
+        if let Err(error) = core.feishu.update_message(message_id, &card).await {
+            tracing::warn!("model sibling page update failed: {error}");
+        }
+    }
+
+    if cards.len() > 1
+        && let Some(token) = page_token.as_deref()
+    {
+        let mut slots = vec![None; cards.len()];
+        for (message_id, index) in targets {
+            if index < cards.len() {
+                slots[index] = Some(message_id);
+            }
+        }
+        core.picker_choices.register_page_slots(thread_key, token, slots);
+    }
+
+    Some(cards.get(page.clicked_page).cloned().unwrap_or_else(|| {
+        crate::feishu::card::picker::build_model_error_card("⚠️ 此模型页已合并，请重新发送 `/model`。")
+    }))
 }
 
 fn resolve_model_choice(
@@ -149,6 +272,15 @@ async fn run_action(
     surface_deadline: Instant,
 ) -> Option<CardActionResult> {
     let thread_key = thread_key_from_value(&value);
+    if let Some(token) = value.get("picker_page_token").and_then(Value::as_str)
+        && core.picker_choices.page_slots(&thread_key, token).is_none()
+    {
+        let text = "此模型卡片已过期，请重新发送 `/model`。";
+        return Some(CardActionResult {
+            card: Some(crate::feishu::card::picker::build_model_error_card(text)),
+            toast: Some(text.to_string()),
+        });
+    }
     let (level, picked) = match resolve_model_choice(&core, &thread_key, &value) {
         Ok(resolved) => resolved,
         Err(result) => return Some(result),
@@ -205,8 +337,11 @@ async fn run_action(
         };
         let built =
             crate::feishu::card::picker::build_model_surface_cards_with_choices(&thread_key, &surface, back);
-        core.picker_choices.register(&thread_key, built.choices);
-        return Some(picker_pages_result(&core, &thread_key, built.cards).await);
+        let open_message_id = value
+            .get("open_message_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        return Some(picker_pages_result(&core, &thread_key, built, open_message_id).await);
     }
     Some(pick_model_ref(&core, &thread_key, &picked, deadline).await)
 }
@@ -344,14 +479,39 @@ async fn pick_model_ref(
 async fn picker_pages_result(
     core: &Arc<SharedCore>,
     thread_key: &ThreadKey,
-    cards: Vec<Value>,
+    built: crate::feishu::card::picker::PickerCards,
+    open_message_id: Option<&str>,
 ) -> CardActionResult {
-    let (first, rest) = cards.split_first().map_or((None, &[][..]), |(f, r)| (Some(f), r));
-    for card in rest {
-        let _ = core.feishu.send_card("chat_id", &thread_key.chat_id, card).await;
+    let crate::feishu::card::picker::PickerCards {
+        cards,
+        choices,
+        page_token,
+    } = built;
+    core.picker_choices.register(thread_key, choices);
+    if let Some(token) = page_token.as_deref() {
+        core.picker_choices.register_pages(thread_key, token, cards.len());
+    }
+    let mut cards = cards.into_iter();
+    let Some(first) = cards.next() else {
+        return CardActionResult {
+            card: None,
+            toast: None,
+        };
+    };
+    if let (Some(token), Some(message_id)) = (page_token.as_deref(), open_message_id) {
+        core.picker_choices
+            .complete_page(thread_key, token, 0, message_id.to_string());
+    }
+    for (offset, card) in cards.enumerate() {
+        if let Ok(message_id) = core.feishu.send_card("chat_id", &thread_key.chat_id, &card).await
+            && let Some(token) = page_token.as_deref()
+        {
+            core.picker_choices
+                .complete_page(thread_key, token, offset + 1, message_id);
+        }
     }
     CardActionResult {
-        card: first.cloned(),
+        card: Some(first),
         toast: None,
     }
 }
