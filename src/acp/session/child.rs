@@ -111,13 +111,17 @@ fn parse_child_state(value: &Value) -> ChildWorkState {
     match state {
         "running" => ChildWorkState::Running,
         "requires_action" => ChildWorkState::RequiresAction,
-        "idle" => ChildWorkState::Idle {
-            stop_reason: object
-                .get("stopReason")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            error: object.get("error").cloned().filter(|error| !error.is_null()),
-        },
+        "idle" => {
+            let stop_reason = match object.get("stopReason") {
+                None => None,
+                Some(Value::String(reason)) => Some(reason.clone()),
+                Some(_) => return ChildWorkState::Unknown,
+            };
+            ChildWorkState::Idle {
+                stop_reason,
+                error: object.get("error").cloned().filter(|error| !error.is_null()),
+            }
+        }
         _ => ChildWorkState::Unknown,
     }
 }
@@ -215,7 +219,7 @@ struct ChildUpdateUndo {
     child_id: String,
     created: bool,
     snapshot: Option<ChildSessionSnapshot>,
-    inserted_route: Option<(u64, String)>,
+    route_touched: Option<((u64, String), Option<String>)>,
     removed_route: Option<((u64, String), String)>,
     old_persisted: Option<PersistedAcpSession>,
 }
@@ -234,27 +238,29 @@ impl ChildUpdate {
         };
         if undo.created {
             state.sessions.remove(&undo.child_id);
-            if let Some(key) = undo.inserted_route {
-                state.routes.remove(&key);
+        } else if let Some(snapshot) = undo.snapshot
+            && let Some(session) = state.sessions.get_mut(&undo.child_id)
+        {
+            session.title = snapshot.title;
+            session.cwd = snapshot.cwd;
+            session.generation = snapshot.generation;
+            session.updated_ms = snapshot.updated_ms;
+            session.last_time_ms = snapshot.last_time_ms;
+            session.lost = snapshot.lost;
+            session.child = snapshot.child;
+        }
+        if let Some((key, previous)) = undo.route_touched {
+            match previous {
+                Some(neutral) => {
+                    state.routes.insert(key, neutral);
+                }
+                None => {
+                    state.routes.remove(&key);
+                }
             }
-        } else {
-            if let Some(snapshot) = undo.snapshot
-                && let Some(session) = state.sessions.get_mut(&undo.child_id)
-            {
-                session.title = snapshot.title;
-                session.cwd = snapshot.cwd;
-                session.generation = snapshot.generation;
-                session.updated_ms = snapshot.updated_ms;
-                session.last_time_ms = snapshot.last_time_ms;
-                session.lost = snapshot.lost;
-                session.child = snapshot.child;
-            }
-            if let Some(key) = undo.inserted_route {
-                state.routes.remove(&key);
-            }
-            if let Some((key, neutral)) = undo.removed_route {
-                state.routes.insert(key, neutral);
-            }
+        }
+        if let Some((key, neutral)) = undo.removed_route {
+            state.routes.insert(key, neutral);
         }
         match undo.old_persisted {
             Some(record) => {
@@ -753,9 +759,12 @@ impl AcpSessionStore {
 
     /// Register or patch one child association announced on its immediate
     /// parent (`subagent_update`, ACP v1 subagents). The first update for an
-    /// unknown child creates the child session and routes its wire id; later
-    /// updates patch only the fields present. A child is never reparented.
-    /// The caller persists the returned mutation and rolls it back on failure.
+    /// unknown child creates the child session and routes its wire id; a
+    /// listed/restored inactive top-level session already owning the wire id is
+    /// promoted under its parent instead of rejected, while a live
+    /// current-generation top-level session remains a collision. Later updates
+    /// patch only fields present. A child is never reparented. The caller
+    /// persists the returned mutation and rolls it back on failure.
     pub(super) fn handle_subagent_update(
         state: &mut StoreState,
         client_id: &str,
@@ -781,9 +790,12 @@ impl AcpSessionStore {
             return no_child_update();
         }
         let historical = session_loading(state, parent_neutral);
-        let Some((child_id, created)) = resolve_child(state, parent_neutral, generation, child_wire) else {
+        let current_route_before = state.routes.get(&(generation, child_wire.to_string())).cloned();
+        let Some((child_id, origin)) = resolve_child(state, parent_neutral, generation, child_wire) else {
             return no_child_update();
         };
+        let created = origin == ChildOrigin::Created;
+        let promoted = origin == ChildOrigin::Promoted;
         state.known_child_wires.insert(child_wire.to_string());
         let stamp = advance_clock(state);
         let old_generation = state.sessions.get(&child_id).map(|session| session.generation);
@@ -791,44 +803,25 @@ impl AcpSessionStore {
         let snapshot = if created {
             None
         } else {
-            let Some(session) = state.sessions.get(&child_id) else {
+            let Some(snapshot) = child_session_snapshot(state, &child_id) else {
                 return no_child_update();
             };
-            Some(ChildSessionSnapshot {
-                title: session.title.clone(),
-                cwd: session.cwd.clone(),
-                generation: session.generation,
-                updated_ms: session.updated_ms,
-                last_time_ms: session.last_time_ms,
-                lost: session.lost.clone(),
-                child: session.child.clone(),
-            })
+            Some(snapshot)
         };
-        let removed_route = if !created
-            && let Some(old_generation) = old_generation
-            && old_generation != 0
-            && old_generation != generation
-        {
-            state
-                .routes
-                .get(&(old_generation, child_wire.to_string()))
-                .map(|neutral| ((old_generation, child_wire.to_string()), neutral.clone()))
+        let removed_route =
+            update_child_routes(state, &child_id, child_wire, generation, old_generation, created);
+        let announced_seq = if promoted {
+            state.next_child_seq += 1;
+            Some(state.next_child_seq)
         } else {
             None
         };
-        if let Some(old_generation) = old_generation
-            && old_generation != generation
-        {
-            if old_generation != 0 {
-                state.routes.remove(&(old_generation, child_wire.to_string()));
-            }
-            state
-                .routes
-                .insert((generation, child_wire.to_string()), child_id.clone());
-        }
         let Some(session) = state.sessions.get_mut(&child_id) else {
             return no_child_update();
         };
+        if let Some(seq) = announced_seq {
+            promote_child_session(session, parent_neutral, stamp, seq);
+        }
         if session.generation != generation {
             session.generation = generation;
             session.lost = None;
@@ -852,10 +845,12 @@ impl AcpSessionStore {
             ChildFinish {
                 child_id,
                 created,
+                promoted,
                 old_generation,
                 child_wire,
                 generation,
                 snapshot,
+                current_route_before,
                 removed_route,
                 old_persisted,
             },
@@ -864,13 +859,77 @@ impl AcpSessionStore {
     }
 }
 
+fn child_session_snapshot(state: &StoreState, child_id: &str) -> Option<ChildSessionSnapshot> {
+    let session = state.sessions.get(child_id)?;
+    Some(ChildSessionSnapshot {
+        title: session.title.clone(),
+        cwd: session.cwd.clone(),
+        generation: session.generation,
+        updated_ms: session.updated_ms,
+        last_time_ms: session.last_time_ms,
+        lost: session.lost.clone(),
+        child: session.child.clone(),
+    })
+}
+
+fn update_child_routes(
+    state: &mut StoreState,
+    child_id: &str,
+    child_wire: &str,
+    generation: u64,
+    old_generation: Option<u64>,
+    created: bool,
+) -> Option<((u64, String), String)> {
+    let removed_route = if !created
+        && let Some(old_generation) = old_generation
+        && old_generation != 0
+        && old_generation != generation
+    {
+        state
+            .routes
+            .get(&(old_generation, child_wire.to_string()))
+            .map(|neutral| ((old_generation, child_wire.to_string()), neutral.clone()))
+    } else {
+        None
+    };
+    if let Some(old_generation) = old_generation
+        && old_generation != generation
+    {
+        if old_generation != 0 {
+            state.routes.remove(&(old_generation, child_wire.to_string()));
+        }
+        state
+            .routes
+            .insert((generation, child_wire.to_string()), child_id.to_string());
+    }
+    removed_route
+}
+
+fn promote_child_session(session: &mut AcpSession, parent_neutral: &str, stamp: i64, seq: u64) {
+    let previous_cwd = session.cwd.clone();
+    session.child = Some(ChildSession {
+        parent_id: parent_neutral.to_string(),
+        description: None,
+        cancel: false,
+        state: ChildWorkState::Unconfirmed,
+        state_at: None,
+        run_started_at: None,
+        announced_at: stamp,
+        announced_seq: seq,
+        cwd_override: (!previous_cwd.is_empty()).then_some(previous_cwd),
+        additional_dirs_override: None,
+    });
+}
+
 struct ChildFinish<'a> {
     child_id: String,
     created: bool,
+    promoted: bool,
     old_generation: Option<u64>,
     child_wire: &'a str,
     generation: u64,
     snapshot: Option<ChildSessionSnapshot>,
+    current_route_before: Option<String>,
     removed_route: Option<((u64, String), String)>,
     old_persisted: Option<PersistedAcpSession>,
 }
@@ -883,10 +942,12 @@ fn finish_child_update(
     let ChildFinish {
         child_id,
         created,
+        promoted,
         old_generation,
         child_wire,
         generation,
         snapshot,
+        current_route_before,
         removed_route,
         old_persisted,
     } = finish;
@@ -904,20 +965,42 @@ fn finish_child_update(
     if changed {
         state.persisted.insert(client_id, &child_id, fresh);
     }
-    let inserted_route = if created || old_generation != Some(generation) {
-        Some((generation, child_wire.to_string()))
-    } else {
-        None
-    };
+    let route_touched = (created || promoted || old_generation != Some(generation))
+        .then(|| ((generation, child_wire.to_string()), current_route_before));
     let undo = changed.then_some(ChildUpdateUndo {
         child_id,
         created,
         snapshot,
-        inserted_route,
+        route_touched,
         removed_route,
         old_persisted,
     });
     Some(ChildUpdate { changed, undo })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildOrigin {
+    Created,
+    Existing,
+    Promoted,
+}
+
+fn child_would_cycle(state: &StoreState, parent_neutral: &str, child_id: &str) -> bool {
+    let mut current = Some(parent_neutral.to_string());
+    for _ in 0..32 {
+        let Some(id) = current else {
+            return false;
+        };
+        if id == child_id {
+            return true;
+        }
+        current = state
+            .sessions
+            .get(&id)
+            .and_then(|session| session.child.as_ref())
+            .map(|child| child.parent_id.clone());
+    }
+    true
 }
 
 fn resolve_child(
@@ -925,7 +1008,7 @@ fn resolve_child(
     parent_neutral: &str,
     generation: u64,
     child_wire: &str,
-) -> Option<(String, bool)> {
+) -> Option<(String, ChildOrigin)> {
     let existing = state
         .sessions
         .iter()
@@ -937,14 +1020,22 @@ fn resolve_child(
         if child.parent_id != parent_neutral {
             return None;
         }
-        return Some((existing, false));
+        return Some((existing, ChildOrigin::Existing));
     }
-    if state
+    if let Some(existing) = state
         .sessions
-        .values()
-        .any(|session| session.wire_id == child_wire)
+        .iter()
+        .find(|(_, session)| session.wire_id == child_wire)
+        .map(|(id, _)| id.clone())
     {
-        return None;
+        let session = state.sessions.get(&existing)?;
+        if session.generation != 0 || session.abandoned || session.loading {
+            return None;
+        }
+        if child_would_cycle(state, parent_neutral, &existing) {
+            return None;
+        }
+        return Some((existing, ChildOrigin::Promoted));
     }
     let now = advance_clock(state);
     let neutral = allocate_neutral(state, child_wire, generation);
@@ -962,7 +1053,7 @@ fn resolve_child(
     state
         .routes
         .insert((generation, child_wire.to_string()), neutral.clone());
-    Some((neutral, true))
+    Some((neutral, ChildOrigin::Created))
 }
 
 fn apply_child_patch(session: &mut AcpSession, update: &Value, historical: bool, stamp: i64) {
