@@ -84,51 +84,14 @@ pub(crate) fn run<'a>(
                 toast: Some("⚠️ 模型操作失败，请重试。".to_string()),
             }),
             Err(_) => {
-                let platform = Arc::clone(&core.feishu);
-                let slow_thread_key = thread_key.clone();
-                let slow_page_context = page_context.clone();
-                tokio::spawn(async move {
-                    let Ok(result) = work.await else {
-                        return;
-                    };
-                    let Some(message_id) = open_message_id else {
-                        return;
-                    };
-                    let card = match result {
-                        Some(mut result) => {
-                            let success = result
-                                .toast
-                                .as_deref()
-                                .is_some_and(|text| text.starts_with("Model:"));
-                            if is_config_option && success {
-                                let refresh = prepare_model_pages(
-                                    &core,
-                                    &slow_thread_key,
-                                    &slow_page_context,
-                                    Some(&message_id),
-                                    None,
-                                )
-                                .await;
-                                let clicked = refresh.clicked_card.clone();
-                                apply_model_refresh(Arc::clone(&core), slow_thread_key.clone(), refresh)
-                                    .await;
-                                Some(clicked)
-                            } else {
-                                result.card.take().or_else(|| {
-                                    result.toast.map(|text| {
-                                        crate::feishu::card::picker::build_model_error_card(&text)
-                                    })
-                                })
-                            }
-                        }
-                        None => Some(crate::feishu::card::picker::build_model_error_card(
-                            "当前 Agent Client 不提供模型选择，`/model` 不可用。",
-                        )),
-                    };
-                    if let Some(card) = card {
-                        let _ = platform.update_message(&message_id, &card).await;
-                    }
-                });
+                spawn_slow_model_completion(
+                    &core,
+                    thread_key.clone(),
+                    page_context.clone(),
+                    open_message_id,
+                    is_config_option,
+                    work,
+                );
                 Some(CardActionResult {
                     card: Some(crate::feishu::card::picker::build_model_progress_card()),
                     toast: Some("正在更新模型…".to_string()),
@@ -138,12 +101,60 @@ pub(crate) fn run<'a>(
     })
 }
 
-struct ModelPageRefresh {
-    clicked_card: Value,
-    sibling_patches: Vec<(String, Value)>,
-    growth_pages: Vec<(usize, Value)>,
+fn spawn_slow_model_completion(
+    core: &Arc<SharedCore>,
+    thread_key: ThreadKey,
+    page_context: ModelPageContext,
     open_message_id: Option<String>,
-    new_page_token: Option<String>,
+    is_config_option: bool,
+    work: tokio::task::JoinHandle<Option<CardActionResult>>,
+) {
+    let core = Arc::clone(core);
+    tokio::spawn(async move {
+        let Ok(result) = work.await else {
+            return;
+        };
+        let Some(message_id) = open_message_id else {
+            return;
+        };
+        let card = match result {
+            Some(mut result) => {
+                let success = result
+                    .toast
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("Model:"));
+                if is_config_option && success {
+                    let refresh =
+                        prepare_model_pages(&core, &thread_key, &page_context, Some(&message_id), None).await;
+                    apply_model_refresh(Arc::clone(&core), thread_key, refresh, Some(message_id.clone()))
+                        .await;
+                    None
+                } else {
+                    result.card.take().or_else(|| {
+                        result
+                            .toast
+                            .map(|text| crate::feishu::card::picker::build_model_error_card(&text))
+                    })
+                }
+            }
+            None => Some(crate::feishu::card::picker::build_model_error_card(
+                "当前 Agent Client 不提供模型选择，`/model` 不可用。",
+            )),
+        };
+        if let Some(card) = card {
+            let _ = core.feishu.update_message(&message_id, &card).await;
+        }
+    });
+}
+
+struct ModelPageRefresh {
+    cards: Vec<Value>,
+    clicked_card: Value,
+    open_message_id: Option<String>,
+    clicked_page: usize,
+    token: Option<String>,
+    action_seq: u64,
+    growth_pages: Vec<usize>,
 }
 
 async fn finish_fast_model_pick(
@@ -173,7 +184,7 @@ async fn finish_fast_model_pick(
             let core_for_patch = Arc::clone(core);
             let thread_for_patch = thread_key.clone();
             tokio::spawn(async move {
-                apply_model_refresh(core_for_patch, thread_for_patch, refresh).await;
+                apply_model_refresh(core_for_patch, thread_for_patch, refresh, None).await;
             });
         }
         Err(_) => {
@@ -185,11 +196,7 @@ async fn finish_fast_model_pick(
                 let refresh =
                     prepare_model_pages(&core_for_patch, &thread_for_patch, &page, open.as_deref(), None)
                         .await;
-                let clicked = refresh.clicked_card.clone();
-                apply_model_refresh(Arc::clone(&core_for_patch), thread_for_patch, refresh).await;
-                if let Some(message_id) = open {
-                    let _ = core_for_patch.feishu.update_message(&message_id, &clicked).await;
-                }
+                apply_model_refresh(core_for_patch, thread_for_patch, refresh, open).await;
             });
         }
     }
@@ -209,115 +216,186 @@ async fn prepare_model_pages(
             Ok(surface) => surface,
             Err(error) => {
                 return ModelPageRefresh {
+                    cards: Vec::new(),
                     clicked_card: crate::feishu::card::picker::build_model_error_card(&format!("⚠️ {error}")),
-                    sibling_patches: Vec::new(),
-                    growth_pages: Vec::new(),
                     open_message_id: open_message_id.map(str::to_string),
-                    new_page_token: None,
+                    clicked_page: page.clicked_page,
+                    token: None,
+                    action_seq: 0,
+                    growth_pages: Vec::new(),
                 };
             }
         };
     let built =
         crate::feishu::card::picker::build_model_surface_cards_with_choices(thread_key, &surface, false);
     let crate::feishu::card::picker::PickerCards {
-        cards,
+        mut cards,
         choices,
-        page_token,
+        page_token: built_token,
     } = built;
     core.picker_choices.register(thread_key, choices);
-
-    let old_slots = page
-        .page_token
-        .as_deref()
-        .and_then(|token| core.picker_choices.page_slots(thread_key, token));
-    let old_page_count = old_slots
-        .as_ref()
-        .map(Vec::len)
-        .or_else(|| page.page_token.is_none().then_some(1));
-    let mut targets = std::collections::HashMap::<String, usize>::new();
-    if let Some(slots) = &old_slots {
-        for (index, slot) in slots.iter().enumerate() {
-            if let Some(id) = slot {
-                let page_index = if open_message_id == Some(id.as_str()) {
-                    page.clicked_page
-                } else {
-                    index
-                };
-                targets.insert(id.clone(), page_index);
-            }
-        }
-    }
-    if let Some(id) = open_message_id {
-        targets.insert(id.to_string(), page.clicked_page);
-    }
-
-    let mut sibling_patches = Vec::new();
-    for (message_id, index) in &targets {
-        if open_message_id == Some(message_id.as_str())
-            || (open_message_id.is_none() && *index == page.clicked_page)
-        {
-            continue;
-        }
-        let card = cards.get(*index).cloned().unwrap_or_else(|| {
-            crate::feishu::card::picker::build_model_error_card("⚠️ 此模型页已合并，请重新发送 `/model`。")
-        });
-        sibling_patches.push((message_id.clone(), card));
-    }
-
-    let growth_pages = old_page_count
-        .map(|old_count| {
-            cards
-                .iter()
-                .enumerate()
-                .skip(old_count)
-                .map(|(index, card)| (index, card.clone()))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
+    let claim = core.picker_choices.claim_model_refresh(
+        thread_key,
+        built_token.as_deref(),
+        page.page_token.as_deref(),
+        open_message_id,
+        page.clicked_page,
+        cards.len(),
+    );
     if cards.len() > 1
-        && let Some(token) = page_token.as_deref()
+        && let Some(token) = claim.token.as_deref()
     {
-        let mut slots = vec![None; cards.len()];
-        for (message_id, index) in &targets {
-            if *index < cards.len() {
-                slots[*index] = Some(message_id.clone());
-            }
-        }
-        core.picker_choices.register_page_slots(thread_key, token, slots);
+        crate::feishu::card::picker::annotate_model_pages(&mut cards, token);
     }
-
+    if let Some(token) = claim.token.as_deref() {
+        core.picker_choices
+            .set_latest_model_cards(thread_key, token, claim.action_seq, cards.clone());
+    }
     let clicked_card = cards.get(page.clicked_page).cloned().unwrap_or_else(|| {
         crate::feishu::card::picker::build_model_error_card("⚠️ 此模型页已合并，请重新发送 `/model`。")
     });
     ModelPageRefresh {
+        cards,
         clicked_card,
-        sibling_patches,
-        growth_pages,
         open_message_id: open_message_id.map(str::to_string),
-        new_page_token: page_token,
+        clicked_page: page.clicked_page,
+        token: claim.token,
+        action_seq: claim.action_seq,
+        growth_pages: claim.growth_pages,
     }
 }
 
-async fn apply_model_refresh(core: Arc<SharedCore>, thread_key: ThreadKey, refresh: ModelPageRefresh) {
-    for (message_id, card) in refresh.sibling_patches {
-        if let Err(error) = core.feishu.update_message(&message_id, &card).await {
+fn model_page_stale_card() -> Value {
+    crate::feishu::card::picker::build_model_error_card("⚠️ 此模型页已合并，请重新发送 `/model`。")
+}
+
+async fn patch_model_pages(
+    core: &Arc<SharedCore>,
+    thread_key: &ThreadKey,
+    token: &str,
+    refresh: &ModelPageRefresh,
+    patch_clicked: Option<&str>,
+) {
+    let Some(slots) = core.picker_choices.page_slots(thread_key, token) else {
+        return;
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut patched_clicked = false;
+    for (index, slot) in slots.iter().enumerate() {
+        let Some(id) = slot.written_id() else {
+            continue;
+        };
+        let id = id.to_string();
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let is_open = refresh.open_message_id.as_deref() == Some(id.as_str());
+        if is_open && patch_clicked.is_none() {
+            continue;
+        }
+        if !core
+            .picker_choices
+            .is_latest_action(thread_key, token, refresh.action_seq)
+        {
+            return;
+        }
+        let page_index = if is_open { refresh.clicked_page } else { index };
+        let card = refresh
+            .cards
+            .get(page_index)
+            .cloned()
+            .unwrap_or_else(model_page_stale_card);
+        if let Err(error) = core.feishu.update_message(&id, &card).await {
             tracing::warn!("model sibling page update failed: {error}");
         }
+        if is_open {
+            patched_clicked = true;
+        }
     }
-    for (index, card) in refresh.growth_pages {
+    if let Some(message_id) = patch_clicked
+        && !patched_clicked
+        && !seen.contains(message_id)
+        && core
+            .picker_choices
+            .is_latest_action(thread_key, token, refresh.action_seq)
+        && let Err(error) = core
+            .feishu
+            .update_message(message_id, &refresh.clicked_card)
+            .await
+    {
+        tracing::warn!("model clicked page update failed: {error}");
+    }
+}
+
+async fn apply_model_refresh(
+    core: Arc<SharedCore>,
+    thread_key: ThreadKey,
+    refresh: ModelPageRefresh,
+    patch_clicked: Option<String>,
+) {
+    let Some(token) = refresh.token.clone() else {
+        if let Some(message_id) = patch_clicked
+            && let Err(error) = core
+                .feishu
+                .update_message(&message_id, &refresh.clicked_card)
+                .await
+        {
+            tracing::warn!("model clicked page update failed: {error}");
+        }
+        return;
+    };
+    let Some(lock) = core.picker_choices.refresh_lock(&thread_key, &token) else {
+        return;
+    };
+    let _guard = lock.lock().await;
+    if core
+        .picker_choices
+        .is_latest_action(&thread_key, &token, refresh.action_seq)
+    {
+        patch_model_pages(&core, &thread_key, &token, &refresh, patch_clicked.as_deref()).await;
+    }
+    for index in &refresh.growth_pages {
+        let Some(slots) = core.picker_choices.page_slots(&thread_key, &token) else {
+            break;
+        };
+        let Some(slot) = slots.get(*index) else {
+            continue;
+        };
+        if !matches!(slot, crate::bridge::picker_choices::PickerPageSlot::InFlight) {
+            continue;
+        }
+        if let Some(count) = core.picker_choices.latest_model_page_count(&thread_key, &token)
+            && *index >= count
+        {
+            core.picker_choices.mark_page_missing(&thread_key, &token, *index);
+            continue;
+        }
+        let card = core
+            .picker_choices
+            .latest_model_page(&thread_key, &token, *index)
+            .or_else(|| refresh.cards.get(*index).cloned());
+        let Some(card) = card else {
+            core.picker_choices.mark_page_missing(&thread_key, &token, *index);
+            continue;
+        };
         let sent = match refresh.open_message_id.as_deref() {
             Some(reply_to) => core.feishu.reply_card(reply_to, &card).await,
             None => core.feishu.send_card("chat_id", &thread_key.chat_id, &card).await,
         };
         match sent {
             Ok(message_id) => {
-                if let Some(token) = refresh.new_page_token.as_deref() {
+                core.picker_choices
+                    .complete_page(&thread_key, &token, *index, message_id);
+            }
+            Err(error) => {
+                tracing::warn!("model growth page send failed: {error}");
+                if error.is_definite_non_delivery() || error.is_rate_limited() {
+                    core.picker_choices.mark_page_missing(&thread_key, &token, *index);
+                } else {
                     core.picker_choices
-                        .complete_page(&thread_key, token, index, message_id);
+                        .mark_page_ambiguous(&thread_key, &token, *index);
                 }
             }
-            Err(error) => tracing::warn!("model growth page send failed: {error}"),
         }
     }
 }

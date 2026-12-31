@@ -641,3 +641,17 @@ sibling `update_message` patches and growth-page sends in the background so no
 sequential Feishu network work sits in the callback window. The new token is
 valid immediately (clicking a sibling card with it works before sibling patches
 land), and model page annotation now runs before the final card-budget check.
+
+## Update (2026-12-31, #1597 R7): retryable model growth slots and shared refresh reservations
+
+Model page sets now track explicit per-page slot states (`Missing`, `InFlight`,
+`Ambiguous`, `Written(id)`). A refresh reuses the owner's active page token and
+inherits its slots, deriving needed growth sends from slots that are actually
+missing rather than from the previous page count. A definite growth-send
+failure clears its reservation back to `Missing` so the next click retries that
+exact page; an accepted-but-lost/ambiguous send becomes `Ambiguous` and is never
+reposted. Each refresh takes a monotonic action sequence and a per-token apply
+lock: only one action can reserve a missing page `InFlight`, overlapping clicks
+never duplicate growth posts, and superseded refresh tasks still finish their
+reserved sends using the newest rebuilt cards while the latest action patches
+every tracked page so tokens and page content stay consistent.

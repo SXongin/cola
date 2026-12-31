@@ -575,9 +575,7 @@ pub(crate) fn build_model_surface_cards_with_choices(
     let page_token = if built.cards.len() > 1 {
         let raw = uuid::Uuid::new_v4().simple().to_string();
         let token = raw[..16].to_string();
-        for (page, card) in built.cards.iter_mut().enumerate() {
-            annotate_model_page(card, &token, page);
-        }
+        annotate_model_pages(&mut built.cards, &token);
         Some(token)
     } else {
         None
@@ -586,6 +584,15 @@ pub(crate) fn build_model_surface_cards_with_choices(
     built.cards = cards;
     built.page_token = page_token;
     built
+}
+
+/// Re-stamp every button on a multi-card model surface with its shared page
+/// token and page index. Reusing an active page token rewrites the same
+/// fixed-size fields so the bounded payload cannot grow.
+pub(crate) fn annotate_model_pages(cards: &mut [serde_json::Value], token: &str) {
+    for (page, card) in cards.iter_mut().enumerate() {
+        annotate_model_page(card, token, page);
+    }
 }
 
 fn annotate_model_page(card: &mut serde_json::Value, token: &str, page: usize) {
