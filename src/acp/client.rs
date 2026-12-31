@@ -718,8 +718,8 @@ async fn close_idle_session_owned(
                 let note = match persisted {
                     Ok(()) => "the session was marked lost because the close outcome is unknown".to_string(),
                     Err(persist) => format!(
-                        "the session was marked lost in memory because the close outcome is unknown, \
-                         but persisting the lost marker failed: {persist}"
+                        "the session could not be marked lost because the close outcome is unknown \
+                         and persisting the lost marker failed: {persist}"
                     ),
                 };
                 return Err(with_note(bridge, &note));
@@ -730,7 +730,7 @@ async fn close_idle_session_owned(
     .await;
     finish_cancellation_window_after_control(&host, &session_id).await;
     outcome?;
-    sessions.mark_detached(&session_id, generation);
+    sessions.mark_detached(&session_id, generation)?;
     Ok(true)
 }
 

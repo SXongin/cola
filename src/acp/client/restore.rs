@@ -146,13 +146,16 @@ impl AcpClient {
                 self.sessions.finish_load(session_id, generation);
                 Ok(result)
             }
-            Err(error) => {
-                self.sessions.fail_load(session_id, generation);
-                Err(lost_restore_error(
+            Err(error) => match self.sessions.fail_load(session_id, generation) {
+                Ok(()) => Err(lost_restore_error(
                     session_id,
                     format!("session/load failed: {error}"),
-                ))
-            }
+                )),
+                Err(cleanup) => Err(lost_restore_error(
+                    session_id,
+                    format!("session/load failed: {error}; child cleanup failed: {cleanup}"),
+                )),
+            },
         }
     }
 }

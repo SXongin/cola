@@ -26,10 +26,10 @@ impl AcpClient {
     pub(super) async fn cancel_child_if_advertised(&self, session_id: &str) -> BridgeResult<()> {
         let session_lock = self.session_lock(session_id);
         let _operation = session_lock.lock().await;
-        let Some((wire_id, generation, cancel)) = self.sessions.child_cancel_target(session_id) else {
+        let Some((wire_id, generation, cancel, live)) = self.sessions.child_cancel_target(session_id) else {
             return Ok(());
         };
-        if !cancel {
+        if !cancel || !live {
             return Ok(());
         }
         let (process, host) = {
@@ -59,7 +59,9 @@ impl AcpClient {
         }
         .await;
         finish_cancellation_window_after_control(&host, session_id).await;
-        outcome
+        outcome?;
+        self.sessions.mark_child_cancelled_locally(session_id);
+        Ok(())
     }
 
     pub(super) async fn child_evidence_for_connection(&self, child_id: &str) -> BridgeResult<ChildEvidence> {

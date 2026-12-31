@@ -853,3 +853,19 @@ facts without adding a subagent card:
   never lists, persists or adopts a child wire id as a top-level Session, and a
   restored child stays child-restricted (no prompt/load/resume).
   `Backend::child_evidence` errors for an unknown or non-child session.
+
+## Update (2027-01-01, ticket #1600 re-review): transactional child persistence
+
+- Child cleanup is persistence-first: `fail_load`, `mark_detached`, `mark_lost`
+  and delete rollback build the updated sidecar records, persist them, and only
+  then apply the in-memory session/route changes; a persistence failure returns
+  an error and leaves memory and disk unchanged. A stale-generation failed load
+  is ignored without touching a live generation's children, and callers surface
+  failed-load/detach cleanup errors instead of silently succeeding.
+- A child `subagent_update` whose sidecar write fails rolls back the in-memory
+  child registration/update, keeping memory and disk consistent, and the wire id
+  remains fail-closed against `session/list` adoption for that process.
+- `interrupt` on an idle/terminal child sends no `session/cancel`; after a
+  successful cancel for a live child the local child state records the
+  cancelled outcome so the run settles even if the agent emits no follow-up
+  `subagent_update`.

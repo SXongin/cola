@@ -346,6 +346,16 @@ async fn child_cancel_is_sent_only_with_cancel_capability_and_restricted_methods
 
     client.interrupt("child_1").await.expect("child cancel");
     fake.wait_for_requests("session/cancel", 1).await;
+    let transcript = client.transcript(&parent).await.unwrap();
+    assert_eq!(
+        transcript.runs[0].status,
+        RunStatus::Cancelled,
+        "local cancel settles a child that sends no follow-up update"
+    );
+    assert!(matches!(
+        client.child_evidence("child_1").await.unwrap(),
+        ChildEvidence::Terminal { .. }
+    ));
     let cancels: Vec<Value> = fake
         .requests()
         .into_iter()
@@ -814,7 +824,7 @@ fn failed_load_and_parent_delete_or_detach_remove_child_routes() {
         }),
     );
     assert!(store.neutral_for_wire(2, "child_1").is_some());
-    store.fail_load(&parent, 2);
+    store.fail_load(&parent, 2).expect("fail load");
     assert!(
         store.neutral_for_wire(2, "child_1").is_none(),
         "failed load removes the replayed child route"
@@ -847,7 +857,7 @@ fn failed_load_and_parent_delete_or_detach_remove_child_routes() {
         .insert("parent-wire".into(), "/work".into(), 1, 1)
         .expect("insert parent");
     announce_running_child(&store, 1, "child_1");
-    store.mark_detached(&parent, 1);
+    store.mark_detached(&parent, 1).expect("mark detached");
     assert!(store.neutral_for_wire(1, "child_1").is_none());
     assert!(!store.contains("child_1"));
 
@@ -1171,7 +1181,7 @@ fn durable_cleanup_never_resurrects_orphan_children_and_releases_wire_id() {
             "state": { "state": "running" }
         }),
     );
-    store.fail_load(&parent, 2);
+    store.fail_load(&parent, 2).expect("fail load");
     drop(store);
     let reopened = AcpSessionStore::open(path, "acp").expect("reopen after failed load");
     assert!(!reopened.contains("child_1"));
@@ -1183,7 +1193,7 @@ fn durable_cleanup_never_resurrects_orphan_children_and_releases_wire_id() {
         .insert("parent-wire".into(), "/work".into(), 1, 1)
         .expect("insert parent");
     announce_running_child(&store, 1, "child_1");
-    store.mark_detached(&parent, 1);
+    store.mark_detached(&parent, 1).expect("mark detached");
     drop(store);
     let reopened = AcpSessionStore::open(path, "acp").expect("reopen after detach");
     assert!(!reopened.contains("child_1"));
@@ -1237,4 +1247,160 @@ fn durable_delete_rollback_restores_descendant_records_and_relations() {
             .is_none(),
         "restored child stays child-restricted and unlisted"
     );
+}
+
+#[tokio::test]
+async fn idle_child_interrupt_sends_no_session_cancel() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let project = project.to_string_lossy().into_owned();
+    let args = vec![
+        "--prompt-update".to_string(),
+        update(json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child_idle",
+            "title": "Idle child",
+            "capabilities": { "cancel": {} },
+            "state": { "state": "idle", "stopReason": "end_turn" }
+        })),
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let parent = create_session(&client, &project).await;
+    run_prompt(&client, &parent).await;
+    client.interrupt("child_idle").await.expect("idle interrupt");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let cancels = fake
+        .requests()
+        .into_iter()
+        .filter(|(method, _)| method == "session/cancel")
+        .count();
+    assert_eq!(cancels, 0, "idle/terminal child is never sent session/cancel");
+    let transcript = client.transcript(&parent).await.unwrap();
+    assert_eq!(transcript.runs[0].status, RunStatus::Completed);
+}
+
+#[test]
+fn injected_persist_failure_keeps_failed_load_and_detach_transactional() {
+    // fail_load persist failure surfaces error and leaves memory/disk unchanged.
+    let (_dir, path, store) = open_sidecar();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_1");
+    store.begin_load(&parent, 2);
+    store_update_gen(
+        &store,
+        2,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child_1",
+            "state": { "state": "running" }
+        }),
+    );
+    store.set_persist_failure(true);
+    let error = store
+        .fail_load(&parent, 2)
+        .expect_err("failed load surfaces persist failure");
+    assert!(
+        error.to_string().contains("injected persistence failure"),
+        "{error}"
+    );
+    assert!(
+        store.neutral_for_wire(2, "child_1").is_some(),
+        "failed cleanup leaves child untouched in memory"
+    );
+    assert!(store.contains("child_1"));
+    drop(store);
+    let reopened = AcpSessionStore::open(path.clone(), "acp").expect("reopen after failed cleanup");
+    assert!(
+        reopened
+            .session_info("child_1")
+            .is_some_and(|info| info.parent_id.as_deref() == Some(parent.as_str())),
+        "reopen cannot surface an orphan; child remains under its parent"
+    );
+    drop(reopened);
+
+    // detach persist failure surfaces error and leaves memory/disk unchanged.
+    let (_dir, path, store) = open_sidecar();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_1");
+    store.set_persist_failure(true);
+    let error = store
+        .mark_detached(&parent, 1)
+        .expect_err("detach surfaces persist failure");
+    assert!(
+        error.to_string().contains("injected persistence failure"),
+        "{error}"
+    );
+    assert!(store.neutral_for_wire(1, "child_1").is_some());
+    assert!(store.contains("child_1"));
+    assert_eq!(store.generation(&parent), Some(1));
+    drop(store);
+    let reopened = AcpSessionStore::open(path, "acp").expect("reopen after detach failure");
+    assert_eq!(
+        reopened.session_info("child_1").and_then(|info| info.parent_id),
+        Some(parent),
+        "detach persist failure leaves the child under its parent"
+    );
+}
+
+#[test]
+fn injected_child_registration_persist_failure_rolls_back_and_filters_wire_id() {
+    let (_dir, path, store) = open_sidecar();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    store.set_persist_failure(true);
+    announce_running_child(&store, 1, "child_fail");
+    assert!(
+        !store.contains("child_fail"),
+        "failed child persistence rolls back memory registration"
+    );
+    assert!(store.neutral_for_wire(1, "child_fail").is_none());
+    assert!(
+        store
+            .upsert_listed(
+                ListedAcpSession {
+                    wire_id: "child_fail".into(),
+                    cwd: "/work".into(),
+                    title: None,
+                    updated_ms: Some(40),
+                },
+                1,
+            )
+            .expect("list after failed child registration")
+            .is_none(),
+        "wire id of a rolled-back child stays fail-closed for listing"
+    );
+    store.set_persist_failure(false);
+    drop(store);
+    let reopened = AcpSessionStore::open(path, "acp").expect("reopen after failed child persist");
+    assert!(!reopened.contains("child_fail"));
+    assert!(
+        reopened
+            .session_info(&parent)
+            .and_then(|info| info.parent_id)
+            .is_none()
+    );
+}
+
+#[test]
+fn stale_generation_fail_load_does_not_delete_live_children() {
+    let store = AcpSessionStore::new();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    store.bind_resumed(&parent, 2);
+    announce_running_child(&store, 2, "child_live");
+    assert!(store.neutral_for_wire(2, "child_live").is_some());
+    store
+        .fail_load(&parent, 1)
+        .expect("stale generation failure is harmless");
+    assert!(store.contains("child_live"));
+    assert!(store.neutral_for_wire(2, "child_live").is_some());
+    assert_eq!(store.generation(&parent), Some(2));
 }

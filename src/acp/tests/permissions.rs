@@ -1381,7 +1381,7 @@ async fn cancelled_late_permission_after_route_loss_answers_cancelled() {
     host.cancel_session_permissions(&session_id)
         .await
         .expect("cancel session permissions");
-    store.mark_detached(&session_id, 20);
+    store.mark_detached(&session_id, 20).expect("mark detached");
 
     let result = (handler.handle)(
         json!("acp-client-late"),

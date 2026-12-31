@@ -49,10 +49,15 @@ impl AcpSessionStore {
             return;
         }
         if kind == "subagent_update" {
-            let persist =
+            let update =
                 Self::handle_subagent_update(&mut state, &self.client_id, &neutral, generation, update);
-            if persist && let Err(error) = self.persist_records(&state.persisted) {
-                tracing::warn!("could not persist ACP child session relation: {error}");
+            if update.changed
+                && let Err(error) = self.persist_records(&state.persisted)
+            {
+                update.rollback(&mut state, &self.client_id);
+                tracing::warn!(
+                    "ACP child registration rolled back because sidecar persistence failed: {error}"
+                );
             }
             return;
         }
