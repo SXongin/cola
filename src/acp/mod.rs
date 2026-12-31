@@ -2,6 +2,7 @@
 //! one lazily spawned ACP v1 agent process per active client, JSON-RPC over
 //! stdio, and process-level diagnostics/restart.
 
+mod attachments;
 pub(crate) mod auth;
 pub(crate) mod client;
 mod command;

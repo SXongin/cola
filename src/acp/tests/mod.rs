@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde_json::json;
 
 mod agent;
+mod attachments;
 mod auth;
 mod bridge;
 mod config;
