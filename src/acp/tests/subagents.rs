@@ -1753,3 +1753,233 @@ async fn requires_action_child_is_live_for_activity_and_cancel() {
     let transcript = client.transcript(&parent).await.unwrap();
     assert_eq!(transcript.runs[0].status, RunStatus::Cancelled);
 }
+
+#[tokio::test]
+async fn child_cancel_skips_after_transport_admission_wait_when_child_finishes() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    let child_dir = fake.dir().join("child");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&child_dir).unwrap();
+    let project_s = project.to_string_lossy().into_owned();
+    let child_s = child_dir.to_string_lossy().into_owned();
+    let release = fake.dir().join("release-stall");
+    let args = vec![
+        "--stall-after-method".to_string(),
+        "session/prompt".to_string(),
+        "--stall-after-method-until".to_string(),
+        release.to_string_lossy().into_owned(),
+        "--prompt-update".to_string(),
+        announcement("child_1", &child_s, &[]),
+    ];
+    let args_with_cancel = {
+        let mut args = args;
+        // Replace the default announcement with a cancellable running child.
+        args.pop();
+        args.push(
+            json!({
+                "sessionUpdate": "subagent_update",
+                "sessionId": "child_1",
+                "title": "Admission race child",
+                "capabilities": { "cancel": {} },
+                "state": { "state": "running" }
+            })
+            .to_string(),
+        );
+        args
+    };
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args_with_cancel)));
+    let parent = create_session(&client, &project_s).await;
+    run_prompt(&client, &parent).await;
+    let process = super::process_of(&client).await;
+
+    // Fill the outgoing queue while the stalled agent stops reading stdin.
+    let pad = "x".repeat(16 * 1024);
+    let mut fill_count = 0usize;
+    while process
+        .notify_after_permissions(
+            "notifications/fill",
+            json!({ "pad": pad }),
+            &parent,
+            Duration::from_millis(20),
+        )
+        .await
+        .is_ok()
+    {
+        fill_count += 1;
+        assert!(fill_count < 500, "the stalled outgoing queue never filled");
+    }
+
+    // The pre-send gate proves the initial running snapshot was taken before
+    // the transition; release it and wait for the cancel to block on queue
+    // admission with the queue still full.
+    let (gate_reached_tx, gate_reached_rx) = tokio::sync::oneshot::channel();
+    let (gate_release_tx, gate_release_rx) = tokio::sync::oneshot::channel();
+    *client.child_cancel_gate.lock().expect("cancel gate") = Some((gate_reached_tx, gate_release_rx));
+    let task_client = Arc::clone(&client);
+    let task = tokio::spawn(async move { task_client.interrupt("child_1").await });
+    tokio::time::timeout(Duration::from_secs(5), gate_reached_rx)
+        .await
+        .expect("gate reached")
+        .expect("gate sender");
+    gate_release_tx.send(()).expect("release gate");
+    wait_until("cancel blocks on outgoing admission", || async {
+        (process.permission_ordered_waiters() >= 1).then_some(())
+    })
+    .await;
+
+    // Child finishes while the transport is still waiting for a queue slot.
+    let generation = client.sessions.generation(&parent).expect("parent generation");
+    let parent_wire = client.sessions.wire_id(&parent).expect("parent wire");
+    client.sessions.apply_update(
+        generation,
+        &json!({
+            "sessionId": parent_wire,
+            "update": {
+                "sessionUpdate": "subagent_update",
+                "sessionId": "child_1",
+                "state": { "state": "idle", "stopReason": "end_turn" }
+            }
+        }),
+    );
+
+    // Release the stalled agent so the writer drains and the cancel reaches
+    // the final frame-admission predicate.
+    std::fs::write(&release, b"go").unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("interrupt completes")
+        .expect("interrupt task");
+    outcome.expect("interrupt succeeds when admission predicate skips cancel");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let cancels = fake
+        .requests()
+        .into_iter()
+        .filter(|(method, _)| method == "session/cancel")
+        .count();
+    assert_eq!(
+        cancels, 0,
+        "a cancel frame is never admitted after the child became terminal"
+    );
+    let transcript = client.transcript(&parent).await.unwrap();
+    assert_eq!(transcript.runs[0].status, RunStatus::Completed);
+}
+
+#[tokio::test]
+async fn child_cancel_skips_when_child_finishes_during_permission_cancel_wait() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    let child_dir = fake.dir().join("child");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&child_dir).unwrap();
+    let project_s = project.to_string_lossy().into_owned();
+    let release = fake.dir().join("release-list-stall");
+    let args = vec![
+        "--session-capability".to_string(),
+        "list".to_string(),
+        "--prompt-update".to_string(),
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child_1",
+            "title": "Pending permission child",
+            "capabilities": { "cancel": {} },
+            "state": { "state": "running" }
+        })
+        .to_string(),
+        "--client-request-trigger".to_string(),
+        "session/list".to_string(),
+        "--client-request-session".to_string(),
+        "child_1".to_string(),
+        "--client-request".to_string(),
+        client_request(
+            "session/request_permission",
+            child_session_params(json!({
+                "toolCall": {
+                    "toolCallId": "call_child_pending",
+                    "title": "Run child command",
+                    "kind": "execute",
+                    "status": "pending",
+                    "rawInput": { "command": "cargo test" }
+                },
+                "options": [
+                    { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "reject-once", "name": "Reject", "kind": "reject_once" }
+                ]
+            })),
+        ),
+        "--stall-after-method".to_string(),
+        "session/list".to_string(),
+        "--stall-after-method-until".to_string(),
+        release.to_string_lossy().into_owned(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let parent = create_session(&client, &project_s).await;
+    run_prompt(&client, &parent).await;
+    client
+        .list_sessions(SessionListQuery {
+            parent: ParentFilter::Any,
+            directory: None,
+            limit: None,
+        })
+        .await
+        .expect("list sessions triggers child permission");
+    wait_until("pending child permission", || async {
+        let pending = client.list_permissions(None).await.expect("list permissions");
+        (pending.len() == 1).then_some(())
+    })
+    .await;
+    let process = super::process_of(&client).await;
+    let pad = "x".repeat(16 * 1024);
+    let mut fill_count = 0usize;
+    while process
+        .notify_after_permissions(
+            "notifications/fill",
+            json!({ "pad": pad }),
+            &parent,
+            Duration::from_millis(20),
+        )
+        .await
+        .is_ok()
+    {
+        fill_count += 1;
+        assert!(fill_count < 500, "the stalled outgoing queue never filled");
+    }
+    let task_client = Arc::clone(&client);
+    let task = tokio::spawn(async move { task_client.interrupt("child_1").await });
+    wait_until("child permission cancellation in flight", || async {
+        let pending = client.list_permissions(None).await.expect("list permissions");
+        pending.is_empty().then_some(())
+    })
+    .await;
+    let generation = client.sessions.generation(&parent).expect("generation");
+    let parent_wire = client.sessions.wire_id(&parent).expect("parent wire");
+    client.sessions.apply_update(
+        generation,
+        &json!({
+            "sessionId": parent_wire,
+            "update": {
+                "sessionUpdate": "subagent_update",
+                "sessionId": "child_1",
+                "state": { "state": "idle", "stopReason": "end_turn" }
+            }
+        }),
+    );
+    std::fs::write(&release, b"go").unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("interrupt completes")
+        .expect("interrupt task");
+    outcome.expect("interrupt succeeds when child finished during permission cancel");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let cancels = fake
+        .requests()
+        .into_iter()
+        .filter(|(method, _)| method == "session/cancel")
+        .count();
+    assert_eq!(
+        cancels, 0,
+        "no session/cancel is sent after child became terminal"
+    );
+    let transcript = client.transcript(&parent).await.unwrap();
+    assert_eq!(transcript.runs[0].status, RunStatus::Completed);
+}
