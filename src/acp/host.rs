@@ -193,19 +193,6 @@ struct Confirmations {
 /// The validated URL-mode `elicitationId` carried by an `elicitation/create`
 /// frame. Malformed URL requests reserve nothing, so a later unknown
 /// completion cannot tombstone an id that will be reused by a valid create.
-fn valid_url_elicitation_id(params: &Value) -> Option<String> {
-    if params.get("mode").and_then(Value::as_str) != Some("url") {
-        return None;
-    }
-    match elicitation::decode(params) {
-        Ok(parsed) => match parsed.mode {
-            ElicitationKind::Url { elicitation_id, .. } => Some(elicitation_id),
-            ElicitationKind::Form(_) => None,
-        },
-        Err(_) => None,
-    }
-}
-
 /// A random namespace for one ACP Agent Client connection. Cola persists
 /// standalone permission cards across process restarts, so request ids must
 /// never repeat across a fresh connection (or a later connection could
@@ -413,8 +400,10 @@ impl AcpHost {
         {
             if crate::acp::auth::is_loopback_url(url) {
                 self.release_url_arrival(arrival);
-                self.auth
-                    .record_loopback(auth_request_id, url.clone(), Some(parsed.message.clone()));
+                if !arrival.loopback_recorded {
+                    self.auth
+                        .record_loopback(auth_request_id, url.clone(), Some(parsed.message.clone()));
+                }
                 return Err(StartedElicitation::Immediate(Ok(json!({ "action": "cancel" }))));
             }
             self.auth.record_url_instructions(
@@ -909,16 +898,20 @@ impl AcpHost {
     /// a lookup between the arrival stamp and the cancellation epoch.
     pub(crate) fn request_arrival_epoch(&self, method: &str, params: &Value) -> RequestArrival {
         if method == "elicitation/create" {
-            let url_arrival = valid_url_elicitation_id(params).map(|elicitation_id| {
-                let token = self
-                    .elicitations
-                    .lock()
-                    .expect("acp elicitations")
-                    .reserve_url_arrival(&elicitation_id);
-                UrlArrival {
-                    elicitation_id,
-                    token,
+            let parsed = elicitation::decode(params).ok();
+            let url_arrival = parsed.as_ref().and_then(|parsed| match &parsed.mode {
+                ElicitationKind::Url { elicitation_id, .. } => {
+                    let token = self
+                        .elicitations
+                        .lock()
+                        .expect("acp elicitations")
+                        .reserve_url_arrival(elicitation_id);
+                    Some(UrlArrival {
+                        elicitation_id: elicitation_id.clone(),
+                        token,
+                    })
                 }
+                ElicitationKind::Form(_) => None,
             });
             let request_id = match params.get("requestId") {
                 Some(Value::String(id)) => Some(id.clone()),
@@ -926,12 +919,27 @@ impl AcpHost {
                 _ => None,
             };
             let origin = request_id.and_then(|id| self.request_origins.lookup_origin(&id));
+            let origin_session = origin.as_ref().and_then(|info| info.session_id.clone());
+            let origin_directory = origin.as_ref().and_then(|info| info.directory.clone());
+            let origin_auth_request_id = origin.and_then(|info| info.auth_request_id);
+            let mut loopback_recorded = false;
+            if let Some(auth_request_id) = origin_auth_request_id.as_deref()
+                && let Some(parsed) = &parsed
+                && let ElicitationKind::Url { url, .. } = &parsed.mode
+                && crate::acp::auth::is_loopback_url(url)
+            {
+                loopback_recorded = self
+                    .auth
+                    .record_loopback(auth_request_id, url.clone(), Some(parsed.message.clone()))
+                    .is_some();
+            }
             return RequestArrival {
                 epoch: self.cancel_clock.load(Ordering::SeqCst),
-                origin_session: origin.as_ref().and_then(|info| info.session_id.clone()),
-                origin_directory: origin.as_ref().and_then(|info| info.directory.clone()),
-                origin_auth_request_id: origin.and_then(|info| info.auth_request_id),
+                origin_session,
+                origin_directory,
+                origin_auth_request_id,
                 url_arrival,
+                loopback_recorded,
             };
         }
         if method != "session/request_permission" {
@@ -943,6 +951,7 @@ impl AcpHost {
             origin_directory: None,
             origin_auth_request_id: None,
             url_arrival: None,
+            loopback_recorded: false,
         }
     }
 

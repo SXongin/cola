@@ -158,6 +158,9 @@ pub(crate) struct RequestArrival {
     /// The exact URL arrival reservation made by this frame, when its
     /// parameters already validate as a URL elicitation.
     pub(crate) url_arrival: Option<UrlArrival>,
+    /// Whether the synchronous arrival hook already recorded a loopback
+    /// fallback for this auth-scoped URL elicitation.
+    pub(crate) loopback_recorded: bool,
 }
 
 /// The initiating context of one outgoing client request, attributed before
