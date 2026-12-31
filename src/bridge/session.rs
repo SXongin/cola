@@ -255,6 +255,12 @@ pub struct SessionStore {
     /// finishes (activation resolves its own generation) or is released by the
     /// failure path, so a restart leaves an ordinary pending to retry.
     creating: std::collections::HashMap<ThreadKey, CreationClaim>,
+    /// Transient originating Chat/Topic for fresh-session creations waiting on
+    /// authentication or consent (in memory only, never persisted and never a
+    /// Pending Session): directory-scoped auth/question cards route back to
+    /// the Chat that triggered the first message without making the thread
+    /// claimable as a Pending Session.
+    fresh_origins: Vec<FreshOrigin>,
     /// The identity of each thread's Pending Session, bumped whenever its
     /// declaration changes, so a creation or a pick that started on an older
     /// pending cannot resolve a replacement (`activate_created` and the pending
@@ -280,6 +286,13 @@ struct CreationClaim {
     generation: u64,
     /// The pending epoch the claim took; a replacement pending bumps it.
     epoch: u64,
+}
+
+#[derive(Debug, Clone)]
+struct FreshOrigin {
+    key: ThreadKey,
+    directory: String,
+    generation: u64,
 }
 
 /// A mirror write's verdict (issue #910).
@@ -498,6 +511,7 @@ impl SessionStore {
             pending: Arc::new(pending),
             writer,
             creating: std::collections::HashMap::new(),
+            fresh_origins: Vec::new(),
             pending_epoch: std::collections::HashMap::new(),
             next_pending_epoch: 0,
             next_creation: 0,
@@ -553,26 +567,6 @@ impl SessionStore {
         self.pending_mut().retain(|p| p.thread_key != pending.thread_key);
         self.pending_mut().push(pending);
         self.write_to_disk()
-    }
-
-    /// Remove a temporary Pending Session only while its epoch is still the
-    /// one the creator recorded, so a replacement pending is never cleared.
-    pub(crate) fn clear_pending_if_epoch(
-        &mut self,
-        key: &ThreadKey,
-        expected_epoch: u64,
-    ) -> crate::error::Result<bool> {
-        if self.pending_epoch.get(key).copied().unwrap_or_default() != expected_epoch {
-            return Ok(false);
-        }
-        if self.pending_for(key).is_none() {
-            return Ok(false);
-        }
-        let mut pending = (*self.pending).clone();
-        pending.retain(|pending| &pending.thread_key != key);
-        self.commit_state((*self.entries).clone(), pending)?;
-        self.prune_pending_epoch(key);
-        Ok(true)
     }
 
     /// Replace the pending only while its identity is still `expected_epoch`
@@ -826,6 +820,8 @@ impl SessionStore {
         // can be retried instead of half-resolving.
         self.commit_state(entries, pending)?;
         self.creating.remove(&key);
+        self.fresh_origins
+            .retain(|origin| !(origin.key == key && origin.generation == generation));
         self.prune_pending_epoch(&key);
         Ok(true)
     }
@@ -1155,6 +1151,44 @@ impl SessionStore {
         }
     }
 
+    /// Claim a fresh-chat creation in memory only (never a Pending Session):
+    /// the claim blocks a second message from starting a concurrent
+    /// `session/new`, while the transient origin routes directory-scoped
+    /// auth/consent cards back to the originating Chat. Returns `None` when the
+    /// thread already has a pending or in-flight creation.
+    pub(crate) fn begin_fresh_creation(&mut self, key: &ThreadKey, directory: &str) -> Option<u64> {
+        if self.creating.contains_key(key) || self.pending_for(key).is_some() {
+            return None;
+        }
+        self.next_creation += 1;
+        let generation = self.next_creation;
+        let epoch = self.pending_epoch.get(key).copied().unwrap_or_default();
+        self.creating
+            .insert(key.clone(), CreationClaim { generation, epoch });
+        self.fresh_origins.push(FreshOrigin {
+            key: key.clone(),
+            directory: directory.to_string(),
+            generation,
+        });
+        Some(generation)
+    }
+
+    /// Release a fresh-chat creation claim and its transient origin after a
+    /// failed or abandoned create/activation. A newer claim on the same thread
+    /// is left alone.
+    pub(crate) fn release_fresh_creation(&mut self, key: &ThreadKey, generation: u64) {
+        if self
+            .creating
+            .get(key)
+            .is_some_and(|claim| claim.generation == generation)
+        {
+            self.creating.remove(key);
+        }
+        self.fresh_origins
+            .retain(|origin| !(&origin.key == key && origin.generation == generation));
+        self.prune_pending_epoch(key);
+    }
+
     /// Rewrite a pending's worktree intent under ONE lock (ADR-0095): refused
     /// while a materialisation owns the pending, and once the checkout exists
     /// the directory is fixed. This is the atomic counterpart of the old
@@ -1433,6 +1467,7 @@ impl SessionStore {
     fn remove_thread(&mut self, key: &ThreadKey) -> Vec<SessionEntry> {
         let client_id = self.client_id.clone();
         self.creating.remove(key);
+        self.fresh_origins.retain(|origin| &origin.key != key);
         // A removed thread keeps no epoch entry (issue #910): the bump
         // invalidates any in-flight creation or pick, and with neither a claim
         // nor a pending left there is nothing to compare against.
@@ -1542,6 +1577,7 @@ impl SessionStore {
         for pending in &removed_pendings {
             let key = &pending.thread_key;
             self.creating.remove(key);
+            self.fresh_origins.retain(|origin| &origin.key != key);
             self.bump_pending_epoch(key);
             self.prune_pending_epoch(key);
         }
@@ -1560,6 +1596,7 @@ impl SessionStore {
         let removed = (*self.pending).clone();
         let entries = (*self.entries).clone();
         self.commit_state(entries, Vec::new())?;
+        self.fresh_origins.clear();
         for pending in &removed {
             let key = &pending.thread_key;
             self.creating.remove(key);
@@ -1594,10 +1631,11 @@ impl SessionStore {
             .map(|e| e.directory.clone())
     }
 
-    /// The newest Pending or mapped Chat/Topic for `directory`. A Pending
-    /// Session wins over mapped entries because it is the originating operation
-    /// for a directory-scoped auth/consent card (for example `/new` in chat B
-    /// while chat A already maps the same directory).
+    /// The newest Pending, fresh-creating or mapped Chat/Topic for
+    /// `directory`. A Pending Session or in-flight fresh creation wins over
+    /// mapped entries because it is the originating operation for a
+    /// directory-scoped auth/consent card (for example `/new` or a fresh chat
+    /// in chat B while chat A already maps the same directory).
     pub fn newest_thread_for_directory(&self, directory: &str) -> Option<ThreadKey> {
         if let Some(pending) = self
             .pending
@@ -1606,6 +1644,14 @@ impl SessionStore {
             .find(|pending| same_directory(&pending.directory, directory))
         {
             return Some(pending.thread_key.clone());
+        }
+        if let Some(origin) = self
+            .fresh_origins
+            .iter()
+            .rev()
+            .find(|origin| same_directory(&origin.directory, directory))
+        {
+            return Some(origin.key.clone());
         }
         self.entries
             .iter()
@@ -1625,13 +1671,19 @@ impl SessionStore {
         dirs
     }
 
-    /// Unique directories holding a Pending Session, so an auth poll can find a
-    /// directory-scoped `session/new` auth surface before the Session is mapped.
+    /// Unique directories holding a Pending Session or an in-flight fresh
+    /// creation, so an auth/question poll can find a directory-scoped
+    /// `session/new` surface before the Session is mapped.
     pub fn pending_directories(&self) -> Vec<String> {
         let mut dirs: Vec<String> = Vec::new();
-        for pending in self.pending.iter() {
-            if !dirs.contains(&pending.directory) {
-                dirs.push(pending.directory.clone());
+        for directory in self
+            .pending
+            .iter()
+            .map(|pending| &pending.directory)
+            .chain(self.fresh_origins.iter().map(|origin| &origin.directory))
+        {
+            if !dirs.contains(directory) {
+                dirs.push(directory.clone());
             }
         }
         dirs
@@ -3578,38 +3630,5 @@ mod tests {
             "the mutation is applied in memory"
         );
         assert!(!path.exists(), "nothing was written");
-    }
-}
-
-impl crate::bridge::handles::FlowHandles {
-    /// Create a fresh-chat Session while temporarily declaring the originating
-    /// thread as a Pending Session so a directory-scoped `session/new` auth or
-    /// consent card reaches this Chat before any Session is mapped. A failed
-    /// create clears only that temporary pending (never a replacement).
-    pub(crate) async fn create_session_for_thread(
-        &self,
-        thread_key: &ThreadKey,
-        directory: &str,
-        input: &crate::backend::types::CreateSessionInput,
-    ) -> crate::error::Result<crate::backend::types::Session> {
-        let temporary_pending = {
-            let mut store = self.sessions.store.lock().await;
-            if store.pending_for(thread_key).is_none() && store.get_active(thread_key).is_none() {
-                store.set_pending(PendingEntry::new(thread_key.clone(), directory.to_string()))?;
-                Some(store.pending_epoch_for(thread_key))
-            } else {
-                None
-            }
-        };
-        match self.backend.create_session(input).await {
-            Ok(session) => Ok(session),
-            Err(error) => {
-                if let Some(epoch) = temporary_pending {
-                    let mut store = self.sessions.store.lock().await;
-                    let _ = store.clear_pending_if_epoch(thread_key, epoch);
-                }
-                Err(error)
-            }
-        }
     }
 }

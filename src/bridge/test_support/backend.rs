@@ -251,6 +251,9 @@ pub struct MockBackend {
     pub auth_reply_not_found: bool,
     /// Number of initial `list_auth_requests` calls to hang forever.
     pub hang_list_auth_requests: Arc<std::sync::atomic::AtomicUsize>,
+    /// Number of initial `list_auth_requests` calls to fail with a transient
+    /// backend error.
+    pub fail_list_auth_requests: Arc<std::sync::atomic::AtomicUsize>,
     /// Delay every auth reply by this many milliseconds (slow-callback tests).
     pub auth_reply_delay_ms: Arc<std::sync::atomic::AtomicU64>,
     /// Directory → pending questions, served instead of [`Self::questions`]
@@ -878,6 +881,7 @@ impl MockBackend {
             fail_auth_reply_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             auth_reply_not_found: false,
             hang_list_auth_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            fail_list_auth_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             auth_reply_delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             questions_by_directory: std::collections::HashMap::new(),
             mcp_statuses: None,

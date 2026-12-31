@@ -230,6 +230,8 @@ impl AcpAuth {
         if let Some(entry) = state.requests.get_mut(request_id) {
             entry.snapshot.failure = None;
             entry.snapshot.fallback = None;
+            entry.snapshot.url = None;
+            entry.snapshot.instructions = None;
             entry.snapshot.retryable = false;
             entry.loopback_detected = false;
             if let Some(method_id) = method_id {

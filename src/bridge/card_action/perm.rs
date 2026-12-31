@@ -14,12 +14,12 @@ use crate::bridge::handler::App;
 pub(crate) fn run<'a>(
     app: &'a Arc<App>,
     value: &'a serde_json::Value,
-    _deadline: Instant,
+    deadline: Instant,
     _callback_started: Instant,
 ) -> VerbFuture<'a> {
     Box::pin(async move {
         app.permission
-            .handle_card_action(&app.flow_handles(), value)
+            .handle_card_action(&app.flow_handles(), value, deadline)
             .await
     })
 }

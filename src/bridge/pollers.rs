@@ -357,9 +357,10 @@ pub(crate) enum LocationTarget {
 }
 
 /// Resolve a directory-scoped card's delivery target (auth or directory-scoped
-/// elicitation): the directory's newest mapped Chat/Topic, else a Pending
-/// Session's Chat/Topic (so a `session/new` auth card reaches the Chat that
-/// triggered it). Falls back to the Chat lobby for an unresolved topic.
+/// elicitation): the directory's newest Pending or fresh-creating Chat/Topic
+/// (which wins over mapped entries), else its newest mapped Chat/Topic, so a
+/// `session/new` auth/consent card reaches the Chat that triggered it. Falls
+/// back to the Chat lobby for an unresolved topic.
 pub(crate) async fn resolve_directory_card_target(
     sessions: &SessionsHandle,
     platform: &Arc<dyn crate::feishu::Platform>,
@@ -694,8 +695,10 @@ pub(crate) fn poll_directories(
 }
 
 /// Resolve one listed request's standalone delivery target (bounded like every
-/// sweep read). A directory-scoped auth/elicitation routes through its
-/// directory's newest mapped or Pending Chat, else the Host main conversation.
+/// sweep read). A directory-scoped auth/elicitation carries its origin thread
+/// when known, else routes through its directory's newest Pending or fresh
+/// creating Chat (which wins over mapped entries), else the Host main
+/// conversation.
 pub(crate) async fn resolve_request_target(
     handles: &FlowHandles,
     req: &PendingRequest,
@@ -704,23 +707,12 @@ pub(crate) async fn resolve_request_target(
 ) -> Option<Result<Option<CardTarget>, crate::error::BridgeError>> {
     crate::bridge::bounded_call_quiet(timeout_ms, async {
         if req.is_directory_scoped() {
-            if let PendingRequest::Auth(auth) = req {
-                if let Some(thread_key) = &auth.origin_thread {
-                    return Ok::<_, crate::error::BridgeError>(Some(
-                        card_target_for_thread(&handles.sessions, &handles.platform, thread_key).await,
-                    ));
-                }
-                if !auth.session_id.is_empty() {
-                    let thread_key = {
-                        let store = handles.sessions.store.lock().await;
-                        store.thread_for_session(&auth.session_id)
-                    };
-                    if let Some(thread_key) = thread_key {
-                        return Ok::<_, crate::error::BridgeError>(Some(
-                            card_target_for_thread(&handles.sessions, &handles.platform, &thread_key).await,
-                        ));
-                    }
-                }
+            if let PendingRequest::Auth(auth) = req
+                && let Some(thread_key) = &auth.origin_thread
+            {
+                return Ok::<_, crate::error::BridgeError>(Some(
+                    card_target_for_thread(&handles.sessions, &handles.platform, thread_key).await,
+                ));
             }
             let directory = match req {
                 PendingRequest::Auth(auth) if !auth.directory.is_empty() => auth.directory.as_str(),

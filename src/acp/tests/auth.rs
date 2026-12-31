@@ -10,7 +10,8 @@ use crate::backend::types::{AuthFallback, AuthMethodKind, CreateSessionInput, Lo
 use crate::backend::{Backend, ServerLifecycle};
 use crate::bridge::handler::App;
 use crate::bridge::test_support::{
-    HostCardAction, PlatformCall, RecordingPlatform, card_buttons, card_text, seed_entry, test_config,
+    HostCardAction, PlatformCall, RecordingPlatform, card_buttons, card_text, incoming, seed_entry,
+    test_config, wait_for,
 };
 use crate::config::{SessionEntry, ThreadKey};
 use crate::state::StateLayout;
@@ -933,6 +934,120 @@ async fn directory_scoped_session_new_auth_card_click_authenticates_and_creates_
     assert!(!session.id.is_empty());
     assert_eq!(request_count(&fake, "authenticate"), 1);
     assert_eq!(request_count(&fake, "session/new"), 2);
+}
+
+#[tokio::test]
+async fn fresh_chat_message_auth_card_routes_to_chat_without_persisted_pending() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let args = vec![
+        "--auth-method".to_string(),
+        auth_method("login", "浏览器登录"),
+        "--auth-required-method".to_string(),
+        "session/new".to_string(),
+        "--auth-required-times".to_string(),
+        "1".to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let (app, platform) = bridge_app(&fake, Arc::clone(&client), &[]).await;
+    let chat = ThreadKey::new("chat_fresh".into(), "chat_fresh".into());
+    let directory = app.default_session_directory();
+    let first = {
+        let app = Arc::clone(&app);
+        tokio::spawn(async move {
+            app.handle_message(incoming(
+                "msg_fresh_auth".into(),
+                "chat_fresh".into(),
+                "p2p".into(),
+                None,
+                "第一条".into(),
+                None,
+            ))
+            .await;
+        })
+    };
+    let pending = wait_auth(&client, &directory, 1).await;
+    assert!(pending[0].session_id.is_empty());
+    assert_eq!(pending[0].origin_thread, Some(chat.clone()));
+    {
+        let store = app.sessions.lock().await;
+        assert!(
+            store.pending_for(&chat).is_none(),
+            "fresh chat auth wait must not create a durable Pending Session"
+        );
+        assert!(store.pending_directories().contains(&directory));
+        assert_eq!(store.newest_thread_for_directory(&directory), Some(chat.clone()));
+    }
+    let sessions_path = fake.dir().join("sessions.json");
+    let reloaded =
+        crate::bridge::session::SessionStore::for_client(sessions_path, crate::config::DEFAULT_CLIENT_ID)
+            .expect("reload sessions");
+    assert!(reloaded.pending_for(&chat).is_none());
+    let mut seen = std::collections::HashSet::new();
+    app.auth.sweep(&app.flow_handles(), &mut seen).await;
+    let card = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .find_map(|call| match call {
+            PlatformCall::SendCard { receive_id, card, .. } if receive_id == "chat_fresh" => {
+                Some(card.clone())
+            }
+            _ => None,
+        })
+        .expect("auth card sent to the originating fresh chat");
+    let message_id = app
+        .auth
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("auth standalone record")
+        .message_id
+        .clone();
+    let result = app
+        .host_action_on_message(card_buttons(&card)[0]["value"].clone(), &message_id)
+        .await
+        .expect("auth click");
+    assert!(card_text(&result.card.expect("completion card")).contains("认证已完成"));
+    first.await.expect("first message task");
+    wait_for("fresh chat session mapped", || async {
+        app.sessions
+            .lock()
+            .await
+            .get_active(&chat)
+            .is_some()
+            .then_some(())
+    })
+    .await;
+    {
+        let store = app.sessions.lock().await;
+        assert!(store.pending_for(&chat).is_none());
+        assert!(!store.pending_directories().contains(&directory));
+    }
+    assert_eq!(request_count(&fake, "authenticate"), 1);
+    assert_eq!(request_count(&fake, "session/new"), 2);
+}
+
+#[test]
+fn begin_attempt_clears_stale_url_instructions_and_failure() {
+    let auth = Arc::new(crate::acp::auth::AcpAuth::new("nonce", 1));
+    let _pending = auth.register("ses_1", "/work", None);
+    let request_id = auth.list(None)[0].id.clone();
+    auth.record_url_instructions(
+        &request_id,
+        Some("旧说明".into()),
+        Some("https://stale.example.test/auth".into()),
+    );
+    auth.set_failure(&request_id, "旧失败".into());
+    auth.begin_attempt(&request_id, Some("login"));
+    let snapshot = auth.snapshot(&request_id).expect("snapshot");
+    assert!(snapshot.url.is_none(), "{snapshot:?}");
+    assert!(snapshot.instructions.is_none(), "{snapshot:?}");
+    assert!(snapshot.failure.is_none(), "{snapshot:?}");
+    assert!(snapshot.fallback.is_none(), "{snapshot:?}");
 }
 
 #[test]

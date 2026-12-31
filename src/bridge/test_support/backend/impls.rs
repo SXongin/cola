@@ -1016,6 +1016,17 @@ impl crate::backend::Backend for MockBackend {
         _directory: Option<&str>,
     ) -> crate::error::Result<Vec<crate::backend::types::AuthRequest>> {
         hang_if_scripted(&self.hang_list_auth_requests).await;
+        if self
+            .fail_list_auth_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            self.fail_list_auth_requests
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(crate::error::BridgeError::OpenCode(
+                "simulated auth list failure".into(),
+            ));
+        }
         Ok(self.auth_requests.lock().await.clone())
     }
 
