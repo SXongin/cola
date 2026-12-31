@@ -94,6 +94,28 @@ fn typed_location_form(request_id: &str) -> QuestionRequest {
     )
 }
 
+/// A legacy V2 MCP Location Form with a required string and no minLength.
+/// Its empty value must remain unanswered (no accept with "") even though the
+/// ACP elicitation path opts into explicit-empty required strings.
+fn required_typed_location_form(request_id: &str) -> QuestionRequest {
+    QuestionRequest::location(
+        request_id,
+        "Context7 登录".into(),
+        vec![QuestionInfo {
+            key: "token".into(),
+            question: "令牌".into(),
+            header: "令牌".into(),
+            kind: FormFieldKind::String,
+            custom: Some(true),
+            required: true,
+            ..Default::default()
+        }],
+        Some("context7".into()),
+        Some("请输入访问令牌".into()),
+        None,
+    )
+}
+
 /// A Location Form whose only field is a multi-select: the partial-selection
 /// shape 「稍后」 must preserve through a reopen.
 fn multi_location_form(request_id: &str) -> QuestionRequest {
@@ -824,6 +846,74 @@ async fn a_typed_location_answer_keeps_its_directory_route() {
         answers[0].value,
         Some(crate::backend::types::FormValue::Text("hello".into())),
         "the typed text reaches the form reply"
+    );
+}
+
+/// A required legacy V2 string with no minLength rejects an explicit empty
+/// card submission instead of replying `""`; a real value still submits.
+#[tokio::test]
+async fn legacy_required_string_location_form_keeps_empty_unanswered() {
+    let fixture = fixture(
+        false,
+        &[("/work", required_typed_location_form("frm_required_empty"))],
+        &[entry("chat_1", "ses_1", "/work")],
+        |_| {},
+    )
+    .await;
+    sweep(&fixture).await;
+
+    let payload = serde_json::json!({
+        "event": {
+            "action": {
+                "name": "submit|frm_required_empty||0",
+                "form_value": {"custom_0": ""},
+            }
+        }
+    });
+    let value = crate::feishu::ws::extract_card_action_value(payload.to_string().as_bytes()).expect("value");
+    let result = fixture.app.host_action(value).await.expect("a validation result");
+    assert!(
+        result
+            .toast
+            .as_deref()
+            .is_some_and(|toast| toast.contains("必填")),
+        "the legacy required field rejects empty: {:?}",
+        result.toast
+    );
+    assert!(result.card.is_none(), "a rejected click does not settle the form");
+    assert!(
+        fixture.backend.location_reply_calls.lock().await.is_empty(),
+        "legacy required empty string must not submit an accept answer"
+    );
+
+    let valid = serde_json::json!({
+        "event": {
+            "action": {
+                "name": "submit|frm_required_empty||0",
+                "form_value": {"custom_0": "hello"},
+            }
+        }
+    });
+    let value = crate::feishu::ws::extract_card_action_value(valid.to_string().as_bytes()).expect("value");
+    let result = fixture
+        .app
+        .host_action(value)
+        .await
+        .expect("a typed submit result");
+    assert!(
+        result
+            .card
+            .as_ref()
+            .is_some_and(|card| card_text(card).contains("已回答")),
+        "a valid typed value still settles the location form"
+    );
+    let calls = fixture.backend.location_reply_calls.lock().await.clone();
+    assert_eq!(calls.len(), 1);
+    let answers = calls[0].1.as_ref().expect("keyed answers");
+    assert_eq!(
+        answers[0].value,
+        Some(crate::backend::types::FormValue::Text("hello".into())),
+        "the non-empty answer reaches the Location Form reply"
     );
 }
 

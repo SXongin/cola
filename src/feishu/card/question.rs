@@ -1500,15 +1500,18 @@ pub(crate) fn url_elicitation_host(url: &str) -> String {
     let Ok(parsed) = url::Url::parse(url) else {
         return String::new();
     };
-    let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) else {
-        return String::new();
+    let host = match parsed.host() {
+        Some(url::Host::Ipv6(address)) => format!("[{address}]"),
+        Some(url::Host::Ipv4(address)) => address.to_string(),
+        Some(url::Host::Domain(domain)) if !domain.is_empty() => domain.to_string(),
+        _ => return String::new(),
     };
     let port = parsed
         .port()
         .or_else(|| crate::backend::parsing::explicit_url_port(url));
     match port {
         Some(port) => format!("{host}:{port}"),
-        None => host.to_string(),
+        None => host,
     }
 }
 
@@ -4766,6 +4769,12 @@ mod tests {
             url_elicitation_host("https://user:pass@example.test:9443/x"),
             "example.test:9443"
         );
+        assert_eq!(
+            url_elicitation_host("https://[2001:db8::1]:8443/x"),
+            "[2001:db8::1]:8443",
+            "IPv6 host brackets keep the host and port unambiguous"
+        );
+        assert_eq!(url_elicitation_host("https://[2001:db8::1]/x"), "[2001:db8::1]");
     }
 
     /// Agent-controlled URL text cannot inject a clickable Markdown link or a
@@ -5223,6 +5232,7 @@ mod tests {
             custom: Some(false),
             required: true,
             min_length: None,
+            allow_empty_required: false,
             url: None,
             default_value: None,
             accept_blank_submit: false,

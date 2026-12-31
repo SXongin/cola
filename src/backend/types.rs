@@ -579,9 +579,11 @@ pub struct QuestionInfo {
     pub custom: Option<bool>,
     pub required: bool,
     /// Minimum character count for a string field when known (`minLength`).
-    /// A required string with no minimum accepts an explicit empty value; the
-    /// required rule is presence, enforced when the key is omitted.
     pub min_length: Option<usize>,
+    /// Whether an explicit empty string satisfies a required string field
+    /// (ACP elicitation JSON-schema presence semantics). Legacy MCP/Location
+    /// Form fields leave this false so empty remains unanswered/rejected.
+    pub allow_empty_required: bool,
     /// The link of an `external` field (not answerable; acknowledged).
     pub url: Option<String>,
     /// The schema's declared default value for the field, when it carries one.
@@ -817,7 +819,7 @@ pub fn validate_form_answer(field: &QuestionInfo, values: &[String]) -> Result<F
             {
                 return Err("请选择列表中的选项".to_string());
             }
-            if text.is_empty() && field.required && field.min_length.is_some_and(|min| min > 0) {
+            if text.is_empty() && field.required && !field.allow_empty_required {
                 return Err("此项为必填项".to_string());
             }
             if let Some(min) = field.min_length
@@ -2223,6 +2225,7 @@ mod tests {
                 key: "required".into(),
                 kind: FormFieldKind::String,
                 required: true,
+                allow_empty_required: true,
                 ..Default::default()
             },
         ];
@@ -2239,6 +2242,17 @@ mod tests {
             field_answer(&questions[2], &[String::new()]),
             Some(FormValue::Text(String::new())),
             "an explicit empty string is a present required string"
+        );
+        let legacy = QuestionInfo {
+            key: "legacy_required".into(),
+            kind: FormFieldKind::String,
+            required: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            field_answer(&legacy, &[String::new()]),
+            None,
+            "legacy required strings keep empty-means-unanswered"
         );
         let minimum_one = QuestionInfo {
             key: "required_min".into(),
