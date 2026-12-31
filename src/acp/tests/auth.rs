@@ -1256,10 +1256,213 @@ async fn pending_in_same_directory_does_not_steal_fresh_chat_auth_or_consent_car
     );
 }
 
+#[tokio::test]
+async fn auth_status_race_with_concurrent_authenticate_continues_session_new() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let args = vec![
+        "--auth-method".to_string(),
+        auth_method("login", "浏览器登录"),
+        "--auth-required-method".to_string(),
+        "session/new".to_string(),
+        "--auth-required-times".to_string(),
+        "1".to_string(),
+        "--auth-status-state".to_string(),
+        "authenticated".to_string(),
+        "--auth-status-state".to_string(),
+        "unauthenticated".to_string(),
+        "--hold-unauthenticated-status-until-session-new".to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let dir_a = project_text.clone();
+    let client_a = Arc::clone(&client);
+    let a = tokio::spawn(async move { client_a.create_session(&session_input(&dir_a)).await });
+    let pending = wait_auth(&client, &project_text, 1).await;
+    let dir_b = project_text.clone();
+    let client_b = Arc::clone(&client);
+    let b = tokio::spawn(async move { client_b.create_session(&session_input(&dir_b)).await });
+    fake.wait_for_requests("auth/status", 2).await;
+    client
+        .select_auth_method("", &pending[0].id, "login", Some(&project_text))
+        .await
+        .expect("authenticate")
+        .expect_none("success resolves");
+    let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
+        let a = a.await.expect("create A task").expect("session A created");
+        let b = b.await.expect("create B task").expect("session B created");
+        (a, b)
+    })
+    .await
+    .expect("both session/new operations continue after concurrent authenticate");
+    assert!(!a.id.is_empty());
+    assert!(!b.id.is_empty());
+    assert_ne!(a.id, b.id);
+    assert!(
+        client
+            .list_auth_requests(Some(&project_text))
+            .await
+            .expect("list auth requests")
+            .is_empty(),
+        "B must not leave a ghost auth request or stuck waiter"
+    );
+    assert_eq!(request_count(&fake, "authenticate"), 1);
+    assert_eq!(request_count(&fake, "session/new"), 3);
+}
+
+#[tokio::test]
+async fn prompt_auth_required_race_with_concurrent_authenticate_continues_prompt() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let args = vec![
+        "--auth-method".to_string(),
+        auth_method("login", "浏览器登录"),
+        "--auth-required-method".to_string(),
+        "session/prompt".to_string(),
+        "--auth-required-times".to_string(),
+        "2".to_string(),
+        "--hold-auth-required-at".to_string(),
+        "2".to_string(),
+        "--prompt-update".to_string(),
+        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "认证后回答"}})
+            .to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session_a = client
+        .create_session(&session_input(&project_text))
+        .await
+        .expect("create session A")
+        .id;
+    let session_b = client
+        .create_session(&session_input(&project_text))
+        .await
+        .expect("create session B")
+        .id;
+    client
+        .prompt(
+            &session_a,
+            "问题 A",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_prompt_a"),
+        )
+        .await
+        .expect("prompt A accepted");
+    let pending = wait_auth(&client, &project_text, 1).await;
+    client
+        .prompt(
+            &session_b,
+            "问题 B",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_prompt_b"),
+        )
+        .await
+        .expect("prompt B accepted");
+    fake.wait_for_requests("session/prompt", 2).await;
+    client
+        .select_auth_method(&session_a, &pending[0].id, "login", Some(&project_text))
+        .await
+        .expect("authenticate")
+        .expect_none("success resolves");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for (label, session) in [("A", &session_a), ("B", &session_b)] {
+            wait_until(&format!("prompt {label} continues after auth"), || async {
+                let status = client.session_status(session, None).await.ok()??;
+                if status != SessionStatus::Idle {
+                    return None;
+                }
+                let transcript = client.transcript(session).await.ok()?;
+                transcript
+                    .messages
+                    .iter()
+                    .any(|message| message.text().contains("认证后回答"))
+                    .then_some(())
+            })
+            .await;
+        }
+    })
+    .await
+    .expect("both prompts complete after concurrent authenticate");
+    assert!(
+        client
+            .list_auth_requests(Some(&project_text))
+            .await
+            .expect("list auth requests")
+            .is_empty(),
+        "B must not leave a ghost auth request or stuck waiter"
+    );
+    assert_eq!(request_count(&fake, "authenticate"), 1);
+    assert_eq!(request_count(&fake, "session/prompt"), 4);
+}
+
+#[test]
+fn register_at_observed_epoch_resolves_immediately_when_epoch_advanced() {
+    let auth = Arc::new(crate::acp::auth::AcpAuth::new("nonce", 1));
+    let observed = auth.epoch();
+    let pending = auth
+        .register_at("ses_1", "/work", None, observed)
+        .expect("not aborted")
+        .expect("unchanged epoch registers a pending surface");
+    assert_eq!(auth.list(None).len(), 1);
+    drop(pending);
+    assert!(auth.list(None).is_empty());
+
+    let observed = auth.epoch();
+    auth.resolve_all();
+    let pending = auth
+        .register_at("ses_1", "/work", None, observed)
+        .expect("not aborted");
+    assert!(
+        pending.is_none(),
+        "an epoch advance after the observed check resolves immediately"
+    );
+    assert!(
+        auth.list(None).is_empty(),
+        "no ghost auth request is inserted after authentication already succeeded"
+    );
+
+    let observed = auth.epoch();
+    auth.abort("agent exited");
+    assert!(
+        auth.register_at("ses_1", "/work", None, observed).is_err(),
+        "process abort still fails the operation"
+    );
+    assert!(auth.list(None).is_empty());
+}
+
+#[tokio::test]
+async fn await_authentication_with_observed_epoch_does_not_wait_after_advance() {
+    let auth = Arc::new(crate::acp::auth::AcpAuth::new("nonce", 1));
+    let observed = auth.epoch();
+    auth.resolve_all();
+    tokio::time::timeout(
+        Duration::from_millis(100),
+        crate::acp::auth::await_authentication(&auth, None, "/work", None, observed),
+    )
+    .await
+    .expect("a stale observed epoch resolves immediately instead of waiting forever")
+    .expect("resolved");
+    assert!(auth.list(None).is_empty());
+}
+
 #[test]
 fn begin_attempt_clears_stale_url_instructions_and_failure() {
     let auth = Arc::new(crate::acp::auth::AcpAuth::new("nonce", 1));
-    let _pending = auth.register("ses_1", "/work", None);
+    let epoch = auth.epoch();
+    let _pending = auth
+        .register_at("ses_1", "/work", None, epoch)
+        .expect("not aborted")
+        .expect("unchanged epoch registers");
     let request_id = auth.list(None)[0].id.clone();
     auth.record_url_instructions(
         &request_id,

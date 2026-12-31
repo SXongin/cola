@@ -33,8 +33,8 @@ pub(crate) struct PromptStart {
     pub(crate) cancel_rx: tokio::sync::watch::Receiver<bool>,
 }
 
-pub(crate) fn spawn_waiter(start: PromptStart, pending: AcpRequest) {
-    let waiter = PromptWaiter::new(start, pending);
+pub(crate) fn spawn_waiter(start: PromptStart, pending: AcpRequest, request_epoch: u64) {
+    let waiter = PromptWaiter::new(start, pending, request_epoch);
     tokio::spawn(waiter.run());
 }
 
@@ -67,6 +67,7 @@ pub(crate) fn spawn_after_auth(start: PromptStart, pending: PendingAuth) {
                 return;
             }
         }
+        let request_epoch = start.auth.epoch();
         let pending = match start
             .process
             .start_request_with_origin(
@@ -90,7 +91,7 @@ pub(crate) fn spawn_after_auth(start: PromptStart, pending: PendingAuth) {
                 return;
             }
         };
-        PromptWaiter::new(start, pending).run().await;
+        PromptWaiter::new(start, pending, request_epoch).run().await;
     });
 }
 
@@ -146,10 +147,11 @@ struct PromptWaiter {
     directory: String,
     timeouts: AcpTimeouts,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
+    request_epoch: u64,
 }
 
 impl PromptWaiter {
-    fn new(start: PromptStart, pending: AcpRequest) -> Self {
+    fn new(start: PromptStart, pending: AcpRequest, request_epoch: u64) -> Self {
         Self {
             pending,
             store: start.store,
@@ -166,6 +168,7 @@ impl PromptWaiter {
             directory: start.directory,
             timeouts: start.timeouts,
             cancel_rx: start.cancel_rx,
+            request_epoch,
         }
     }
 
@@ -195,7 +198,7 @@ impl PromptWaiter {
                     return;
                 }
                 WaitStep::Finished(Err(error)) if auth::is_auth_required_error(&error) => {
-                    if !self.handle_auth_required().await {
+                    if !self.handle_auth_required(self.request_epoch).await {
                         return;
                     }
                     deadline = tokio::time::Instant::now() + self.timeouts.prompt;
@@ -217,9 +220,27 @@ impl PromptWaiter {
     /// the same prompt request. Returns `true` when a new pending request is
     /// in flight; `false` when the turn was settled (cancelled, aborted or
     /// request-start failure).
-    async fn handle_auth_required(&mut self) -> bool {
-        let pending = self.auth.register(&self.session, &self.directory, None);
-        match wait_auth_or_cancel(&self.auth, pending.baseline(), &mut self.cancel_rx).await {
+    async fn handle_auth_required(&mut self, observed_epoch: u64) -> bool {
+        let pending = match self
+            .auth
+            .register_at(&self.session, &self.directory, None, observed_epoch)
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                let _operation = self.session_lock.lock().await;
+                self.store.fail_prompt(
+                    &self.session,
+                    self.generation,
+                    self.turn_id,
+                    MessageError::unclassified(error.to_string()),
+                );
+                return false;
+            }
+        };
+        let baseline = pending
+            .as_ref()
+            .map_or(observed_epoch, |pending| pending.baseline());
+        match wait_auth_or_cancel(&self.auth, baseline, &mut self.cancel_rx).await {
             AuthWait::Resolved => {
                 drop(pending);
             }
@@ -242,6 +263,7 @@ impl PromptWaiter {
                 return false;
             }
         }
+        let request_epoch = self.auth.epoch();
         match self
             .process
             .start_request_with_origin(
@@ -255,6 +277,7 @@ impl PromptWaiter {
         {
             Ok(pending) => {
                 self.pending = pending;
+                self.request_epoch = request_epoch;
                 true
             }
             Err(error) => {

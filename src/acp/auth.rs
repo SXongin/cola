@@ -100,13 +100,34 @@ impl AcpAuth {
         self.state.lock().expect("acp auth state").status_advertised
     }
 
-    pub(crate) fn register(
+    /// The current authentication epoch. Callers observe it BEFORE the
+    /// operation's `auth/status` check or request that may answer
+    /// `auth_required`, then pass it to [`Self::register_at`], so a successful
+    /// `authenticate` that lands between the check and registration resolves
+    /// this waiter immediately instead of waiting for another authentication.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.state.lock().expect("acp auth state").epoch
+    }
+
+    /// Register a pending auth surface only when `observed_epoch` is still the
+    /// current epoch. `Ok(None)` means authentication already succeeded after
+    /// the operation's check/request: no ghost request is inserted and the
+    /// caller should retry/continue its operation. `Err` preserves process
+    /// abort semantics.
+    pub(crate) fn register_at(
         self: &Arc<Self>,
         session_id: &str,
         directory: &str,
         origin_thread: Option<crate::config::ThreadKey>,
-    ) -> PendingAuth {
+        observed_epoch: u64,
+    ) -> Result<Option<PendingAuth>, BridgeError> {
         let mut state = self.state.lock().expect("acp auth state");
+        if let Some(detail) = &state.aborted {
+            return Err(aborted_error(detail));
+        }
+        if state.epoch != observed_epoch {
+            return Ok(None);
+        }
         state.next_seq = state.next_seq.wrapping_add(1);
         let sequence = state.next_seq;
         let id = format!("acp-auth-{}-{}-{sequence}", self.nonce, self.generation);
@@ -132,12 +153,12 @@ impl AcpAuth {
                 loopback_detected: false,
             },
         );
-        PendingAuth {
+        Ok(Some(PendingAuth {
             auth: Arc::clone(self),
             id,
-            baseline: state.epoch,
+            baseline: observed_epoch,
             armed: true,
-        }
+        }))
     }
 
     pub(crate) fn remove(&self, request_id: &str) {
@@ -333,10 +354,7 @@ impl AcpAuth {
             {
                 let state = self.state.lock().expect("acp auth state");
                 if let Some(detail) = &state.aborted {
-                    return Err(BridgeError::Client {
-                        client: "acp",
-                        detail: format!("ACP agent authentication aborted: {detail}"),
-                    });
+                    return Err(aborted_error(detail));
                 }
                 if state.epoch != baseline {
                     return Ok(());
@@ -344,6 +362,13 @@ impl AcpAuth {
             }
             notified.await;
         }
+    }
+}
+
+fn aborted_error(detail: &str) -> BridgeError {
+    BridgeError::Client {
+        client: "acp",
+        detail: format!("ACP agent authentication aborted: {detail}"),
     }
 }
 
@@ -451,8 +476,17 @@ pub(crate) async fn await_authentication(
     session_id: Option<&str>,
     directory: &str,
     origin_thread: Option<&crate::config::ThreadKey>,
+    observed_epoch: u64,
 ) -> Result<(), BridgeError> {
-    let mut pending = auth.register(session_id.unwrap_or(""), directory, origin_thread.cloned());
+    let Some(mut pending) = auth.register_at(
+        session_id.unwrap_or(""),
+        directory,
+        origin_thread.cloned(),
+        observed_epoch,
+    )?
+    else {
+        return Ok(());
+    };
     let result = auth.wait_resolved(pending.baseline()).await;
     if result.is_ok() {
         pending.disarm();
