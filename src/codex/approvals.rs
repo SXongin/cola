@@ -1792,6 +1792,7 @@ fn question_from_tool_input(input: &ToolInput) -> std::result::Result<QuestionRe
                 custom: Some(question.is_other || question.options.as_deref().is_none_or(|o| o.is_empty())),
                 required: false,
                 min_length: None,
+                allow_empty_required: false,
                 url: None,
                 default_value: None,
                 accept_blank_submit: false,

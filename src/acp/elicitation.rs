@@ -337,6 +337,9 @@ fn parse_field(name: &str, raw: &Map<String, Value>, required: bool) -> Result<F
         FieldConstraint::String { min_length, .. } => *min_length,
         _ => None,
     };
+    let allow_empty_required = required
+        && matches!(&constraint, FieldConstraint::String { .. })
+        && min_length.is_none_or(|min| min == 0);
     let info = QuestionInfo {
         key: name.to_string(),
         question,
@@ -346,6 +349,7 @@ fn parse_field(name: &str, raw: &Map<String, Value>, required: bool) -> Result<F
         custom: Some(custom),
         required,
         min_length,
+        allow_empty_required,
         url: None,
         default_value,
         accept_blank_submit: true,

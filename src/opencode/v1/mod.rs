@@ -896,6 +896,7 @@ impl WireQuestion {
                     custom: question.custom,
                     required: false,
                     min_length: None,
+                    allow_empty_required: false,
                     url: None,
                     default_value: None,
                     accept_blank_submit: false,

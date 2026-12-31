@@ -2820,7 +2820,7 @@ async fn list_questions_maps_the_global_elicitation_to_a_location_owner() {
                         "server": "context7",
                         "message": "请先登录 Context7",
                     },
-                    "fields": [{"key": "q0", "type": "string", "title": "账号"}],
+                    "fields": [{"key": "q0", "type": "string", "title": "账号", "required": true}],
                 },
                 {
                     "id": "frm_unmarked",
@@ -2857,6 +2857,17 @@ async fn list_questions_maps_the_global_elicitation_to_a_location_owner() {
     );
     assert_eq!(location.server.as_deref(), Some("context7"));
     assert_eq!(location.message.as_deref(), Some("请先登录 Context7"));
+    let required = &location.questions[0];
+    assert!(required.required);
+    assert!(
+        !required.allow_empty_required,
+        "V2 MCP required strings keep the legacy empty-means-unanswered rule"
+    );
+    let empty = crate::backend::types::build_form_answers(&location.questions, &[Some(vec![String::new()])]);
+    assert_eq!(
+        empty[0].value, None,
+        "an empty V2 required string remains unanswered"
+    );
 
     let unmarked = forms.iter().find(|form| form.id == "frm_unmarked").unwrap();
     assert_eq!(
