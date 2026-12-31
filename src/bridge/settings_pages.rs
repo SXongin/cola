@@ -175,12 +175,30 @@ impl SettingsPageStore {
         true
     }
 
-    /// A failed initial send leaves failed/unsent pages retryable (`Missing`)
-    /// while already-sent pages remain tracked as `Written`.
-    pub(crate) fn abort_page_sends(&self, token: &str, from_index: usize) {
+    /// Classify one failed initial page send like growth sends: a definite
+    /// non-delivery or rate-limit refusal clears the failed slot back to
+    /// retryable `Missing`, while an accepted-but-lost/ambiguous outcome
+    /// settles as `Ambiguous` so it is never reposted. Every later unsent slot
+    /// becomes `Missing` (never `InFlight`); already-sent pages stay `Written`.
+    pub(crate) fn record_initial_send_failure(
+        &self,
+        token: &str,
+        index: usize,
+        error: &crate::error::BridgeError,
+    ) {
+        let failed = if error.is_definite_non_delivery() || error.is_rate_limited() {
+            PageSlot::Missing
+        } else {
+            PageSlot::Ambiguous
+        };
         let mut state = self.state.lock().expect("settings pages");
         if let Some(tracked) = state.pages.get_mut(token) {
-            for slot in tracked.slots.iter_mut().skip(from_index) {
+            if let Some(slot) = tracked.slots.get_mut(index)
+                && matches!(slot, PageSlot::InFlight)
+            {
+                *slot = failed;
+            }
+            for slot in tracked.slots.iter_mut().skip(index + 1) {
                 if matches!(slot, PageSlot::InFlight) {
                     *slot = PageSlot::Missing;
                 }

@@ -669,3 +669,12 @@ provider-drilldown multi-page sends now transition a failed page to `Missing`
 (accepted-but-lost) and mark every unsent later slot `Missing`, so no slot is
 left permanently `InFlight`; later refreshes retry `Missing` pages and never
 repost `Ambiguous` ones.
+
+## Update (2026-12-31, #1597 R9): initial `/settings` page failure classification
+
+Initial `/settings` page sends now classify failures like growth/model sends:
+definite non-delivery or rate-limit refusals leave the failed slot `Missing`
+(retryable), accepted-but-lost/ambiguous outcomes settle it as `Ambiguous`
+(never reposted), and every later unsent slot becomes `Missing` rather than
+`InFlight`. Later clicks retry only missing pages. `/help` now describes
+`/settings` as spanning paginated cards.
