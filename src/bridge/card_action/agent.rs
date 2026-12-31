@@ -8,9 +8,6 @@ use crate::bridge::card_action::VerbFuture;
 use crate::bridge::handler::{App, CardActionResult, thread_key_from_value};
 use crate::bridge::handles::{PickReply, classify_pick};
 
-/// An `/agent` option pick: record the per-session override — and on a durable
-/// generation (V2) or ACP mode option switch the session's agent. Refreshes
-/// the card so the current agent updates.
 pub(crate) fn run<'a>(
     app: &'a Arc<App>,
     value: &'a serde_json::Value,
@@ -20,10 +17,6 @@ pub(crate) fn run<'a>(
     Box::pin(async move { pick(app, value, false, deadline).await })
 }
 
-/// The dedicated `agent_clear` control, which on V2 switches to the server's
-/// default agent id. Clearing is carried by the ACTION tag, never a value word
-/// — an agent literally named like a clear verb stays selectable (ADR-0020), so
-/// `clear` is a dispatch flag, not a value predicate.
 pub(crate) fn run_clear<'a>(
     app: &'a Arc<App>,
     value: &'a serde_json::Value,
@@ -33,10 +26,10 @@ pub(crate) fn run_clear<'a>(
     Box::pin(async move { pick(app, value, true, deadline).await })
 }
 
-fn timeout_toast() -> Option<CardActionResult> {
+fn toast(text: impl Into<String>) -> Option<CardActionResult> {
     Some(CardActionResult {
         card: None,
-        toast: Some("⚠️ 切换 Agent 超时，请稍后重试。".to_string()),
+        toast: Some(text.into()),
     })
 }
 
@@ -52,20 +45,56 @@ async fn pick(
         .unwrap_or("")
         .to_string();
     let thread_key = thread_key_from_value(value);
-    match tokio::time::timeout_at(deadline, pick_inner(app, &thread_key, picked, clear)).await {
-        Ok(result) => result,
-        Err(_) => timeout_toast(),
+    let open_message_id = value
+        .get("open_message_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let mut work = tokio::spawn(pick_inner(Arc::clone(app), thread_key, picked.clone(), clear));
+    match tokio::time::timeout_at(deadline, &mut work).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => toast("⚠️ 切换 Agent 失败，请重试。"),
+        Err(_) => {
+            let platform = Arc::clone(&app.core.feishu);
+            tokio::spawn(async move {
+                let Ok(result) = work.await else {
+                    return;
+                };
+                let Some(message_id) = open_message_id else {
+                    return;
+                };
+                let card = match result {
+                    Some(mut result) => result.card.take().or_else(|| {
+                        result
+                            .toast
+                            .map(|text| crate::feishu::card::picker::build_agent_error_card(&text))
+                    }),
+                    None => Some(crate::feishu::card::picker::build_agent_error_card(
+                        "当前 Agent Client 不提供 Agent 选择，`/agent` 不可用。",
+                    )),
+                };
+                if let Some(card) = card {
+                    let _ = platform.update_message(&message_id, &card).await;
+                }
+            });
+            Some(CardActionResult {
+                card: Some(crate::feishu::card::picker::build_agent_progress_card()),
+                toast: Some("正在切换 Agent…".to_string()),
+            })
+        }
     }
 }
 
+use serde_json::Value;
+
 async fn pick_inner(
-    app: &Arc<App>,
-    thread_key: &crate::config::ThreadKey,
+    app: Arc<App>,
+    thread_key: crate::config::ThreadKey,
     picked: String,
     clear: bool,
 ) -> Option<CardActionResult> {
     let core = &app.core;
-    let settings = core.session_settings(thread_key).await;
+    let settings = core.session_settings(&thread_key).await;
     let session_id = settings
         .as_ref()
         .and_then(|settings| settings.session_id.as_deref());
@@ -73,25 +102,22 @@ async fn pick_inner(
         .as_ref()
         .map(|settings| settings.directory.as_str())
         .filter(|directory| !directory.is_empty());
-    if !core.client.session_supports_agent(session_id, directory).await {
-        return None;
+    match core.client.session_supports_agent(session_id, directory).await {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => return toast(format!("⚠️ {error}")),
     }
     let agent = if clear { None } else { Some(picked.clone()) };
-    let outcome = core.pick_agent(thread_key, agent).await;
+    let outcome = core.pick_agent(&thread_key, agent).await;
     match classify_pick(
         outcome,
         "Agent",
-        crate::bridge::display::feishu_side_label(thread_key),
+        crate::bridge::display::feishu_side_label(&thread_key),
     ) {
         PickReply::Applied { .. } => {}
-        PickReply::Failed(text) => {
-            return Some(CardActionResult {
-                card: None,
-                toast: Some(text),
-            });
-        }
+        PickReply::Failed(text) => return toast(text),
     }
-    let (card, _error) = crate::feishu::card::command::agent_card(&core.command_handles(), thread_key).await;
+    let (card, _error) = crate::feishu::card::command::agent_card(&core.command_handles(), &thread_key).await;
     Some(CardActionResult {
         card,
         toast: Some(if clear {

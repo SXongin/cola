@@ -606,6 +606,26 @@ fn current_model_line(current: Option<&crate::backend::types::ModelSelection>) -
         .unwrap_or_default()
 }
 
+/// The control-free card that acknowledges a slow `/agent` pick before the
+/// background switch finishes; the result card patches the clicked message.
+pub(crate) fn build_agent_progress_card() -> serde_json::Value {
+    card_shell("🤖 选择 Agent", "blue", vec![markdown_element("正在切换 Agent…")])
+}
+
+/// The control-free card that acknowledges a slow `/model` pick before the
+/// background switch finishes.
+pub(crate) fn build_model_progress_card() -> serde_json::Value {
+    card_shell("🎯 选择模型", "blue", vec![markdown_element("正在更新模型…")])
+}
+
+pub(crate) fn build_model_error_card(text: &str) -> serde_json::Value {
+    card_shell("🎯 选择模型", "orange", vec![markdown_element(text)])
+}
+
+pub(crate) fn build_agent_error_card(text: &str) -> serde_json::Value {
+    card_shell("🤖 选择 Agent", "orange", vec![markdown_element(text)])
+}
+
 /// Max picker buttons per card. Feishu counts each button's inner `plain_text`
 /// as a separate element against the JSON 2.0 ceiling of 200 elements+components
 /// (error 300305 / 11310 "element exceeds the limit" — measured via the cardkit

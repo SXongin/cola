@@ -13,6 +13,16 @@
 > delegation. The `mcp` axis is the statuses plus the directory-owned Location
 > Form (ADR-0103 forbids a status-only card).
 
+> **Amended (2026-12-31, #1597, per-Session refinement)**: the attachment
+> `AgentCapabilities` read remains one declaration per attachment, but ACP
+> Session Config Options can differ per **Session**. ACP's `models`/`modes`/
+> `settings` axes report the intersection across live, restored Sessions; the
+> deciding gate for `/model`, `/agent`, `/settings` and their card actions is
+> the per-Session `session_supports_*` check after the Session is made live or
+> restored. A missing per-Session category answers 不可用 rather than an empty
+> picker. Card-action `Gate` stays attachment-level (`Always`/`Diffs`); the
+> per-Session config-option verbs resolve support in their async body.
+
 ## Context
 
 Every surface cola can show is optional, and the **Agent Client** is the only one
@@ -181,3 +191,22 @@ summary entry). OpenCode and Codex declare `models = true` and
 so a missing `model`/`mode`/remaining category leaves that surface absent rather
 than rendering an empty card. Existing OpenCode/Codex `/model` and `/agent`
 behavior is unchanged.
+
+
+## Update (2026-12-31, #1597 re-review): per-Session Session Config Option gates
+
+Sessions served by one attachment can advertise different config-option
+categories (one Session has `model`, another has none). The attachment's
+`AgentCapabilities` stays read per attachment, with ACP's `models`, `modes` and
+`settings` axes reporting the intersection across live, restored Sessions; a
+restored Session that has not resumed yet and an abandoned Session do not keep
+an axis alive. The per-Session `Backend::session_supports_model` /
+`session_supports_agent` / `session_supports_settings` checks are the deciding
+gates after the Session is made live (which can trigger `session/resume` or
+`session/load`): a Session missing the category answers 不可用 rather than
+rendering an empty picker, and a restore failure propagates its typed error and
+`/new` remedy instead of masquerading as 不可用. The card-action `Gate` enum
+remains the attachment-level gate (`Always`, `Diffs`); the config-option card
+verbs (`model`, `agent`, `settings`) resolve their per-Session support in the
+async body after ack budgeting, so a persisted card clicked after a restart can
+restore its Session before judging the surface.

@@ -26,7 +26,7 @@ const SETTINGS_PAGE_BUTTONS: usize = 60;
 const SETTINGS_BLOCK_CHARS: usize = 1_200;
 const SETTINGS_LABEL_CHARS: usize = 80;
 const SETTINGS_SUMMARY_CHARS: usize = 400;
-const PAGE_HINT_RESERVE: &str = "（第 99 / 99 页）";
+const PAGE_HINT_RESERVE: &str = "（第 999999 / 999999 页）";
 
 fn clipped_markdown(content: &str) -> Value {
     let clipped = clip::clip(content).cut(SurfaceBudget::chars(SETTINGS_BLOCK_CHARS));
@@ -83,6 +83,7 @@ fn select_payload(thread_key: &ThreadKey, session_id: &str, option_id: &str, val
         "session_id": session_id,
         "option_id": option_id,
         "value": value,
+        "page": 0,
     })
 }
 
@@ -305,6 +306,7 @@ pub(crate) fn build_settings_cards(
     thread_key: &ThreadKey,
     session_id: &str,
     options: &[SessionConfigOption],
+    page_messages: &[String],
 ) -> Vec<Value> {
     let options = settings_options(options).into_iter().cloned().collect::<Vec<_>>();
     let pages = settings_pages(thread_key, session_id, &options);
@@ -313,15 +315,62 @@ pub(crate) fn build_settings_cards(
         .into_iter()
         .enumerate()
         .map(|(index, mut elements)| {
-            let mut all = Vec::with_capacity(elements.len() + 2);
-            all.push(clipped_markdown(&settings_intro(session_id, total, index)));
-            if options.is_empty() {
+            if options.is_empty() && index == 0 {
                 elements.push(clipped_markdown("_(没有可修改的会话设置)_"));
             }
+            annotate_buttons(&mut elements, index, page_messages);
+            let mut all = Vec::with_capacity(elements.len() + 1);
+            all.push(clipped_markdown(&settings_intro(session_id, total, index)));
             all.extend(elements);
             card_shell("⚙️ 会话设置", "blue", all)
         })
         .collect()
+}
+
+fn annotate_buttons(elements: &mut [Value], page: usize, page_messages: &[String]) {
+    for element in elements {
+        if !is(element, ElementTag::Button) {
+            continue;
+        }
+        let Some(value) = element.get_mut("value") else {
+            continue;
+        };
+        value["page"] = json!(page);
+        if !page_messages.is_empty() {
+            value["page_messages"] = json!(page_messages);
+        }
+    }
+}
+
+/// Add the tracked page message ids to already-built cards (the initial send
+/// learns the created message ids after the cards go out).
+pub(crate) fn attach_page_messages(cards: &mut [Value], page_messages: &[String]) {
+    for (page, card) in cards.iter_mut().enumerate() {
+        let Some(elements) = card
+            .get_mut("body")
+            .and_then(|body| body.get_mut("elements"))
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        annotate_buttons(elements, page, page_messages);
+    }
+}
+
+pub(crate) fn build_settings_progress_card() -> Value {
+    card_shell("⚙️ 会话设置", "blue", vec![clipped_markdown("正在更新会话设置…")])
+}
+
+pub(crate) fn build_settings_error_card(text: &str) -> Value {
+    card_shell("⚙️ 会话设置", "orange", vec![clipped_markdown(text)])
+}
+
+pub(crate) fn build_settings_stale_page_card() -> Value {
+    card_shell(
+        "⚙️ 会话设置",
+        "grey",
+        vec![clipped_markdown("此页已合并，请使用当前设置页。")],
+    )
 }
 
 /// The Session Card's read-only config summary entry. `None` when the read

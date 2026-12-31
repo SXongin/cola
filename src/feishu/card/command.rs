@@ -687,20 +687,24 @@ pub(crate) async fn agent_card(
     };
     let session_id = settings.session_id.as_deref();
     let directory = (!settings.directory.is_empty()).then_some(settings.directory.as_str());
-    if !handles
+    match handles
         .flow
         .backend
         .session_supports_agent(session_id, directory)
         .await
     {
-        return (
-            None,
-            Some(crate::bridge::command::capability_unavailable(
-                handles,
-                "不提供 Agent 选择",
-                "/agent",
-            )),
-        );
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                None,
+                Some(crate::bridge::command::capability_unavailable(
+                    handles,
+                    "不提供 Agent 选择",
+                    "/agent",
+                )),
+            );
+        }
+        Err(error) => return (None, Some(format!("⚠️ {error}"))),
     }
     let agents = handles.flow.backend.list_agents_for_session(session_id).await;
     let default = server_default_agent(&agents);
@@ -755,20 +759,24 @@ pub(crate) async fn settings_card_data(
         );
     };
     let directory = (!settings.directory.is_empty()).then_some(settings.directory.as_str());
-    if !handles
+    match handles
         .flow
         .backend
         .session_supports_settings(Some(session_id), directory)
         .await
     {
-        return (
-            Vec::new(),
-            Some(crate::bridge::command::capability_unavailable(
-                handles,
-                "不提供会话设置",
-                "/settings",
-            )),
-        );
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                Vec::new(),
+                Some(crate::bridge::command::capability_unavailable(
+                    handles,
+                    "不提供会话设置",
+                    "/settings",
+                )),
+            );
+        }
+        Err(error) => return (Vec::new(), Some(format!("⚠️ {error}"))),
     }
     match handles
         .flow
@@ -777,7 +785,7 @@ pub(crate) async fn settings_card_data(
         .await
     {
         Ok(Some(options)) if !super::settings::settings_options(&options).is_empty() => (
-            super::settings::build_settings_cards(thread_key, session_id, &options),
+            super::settings::build_settings_cards(thread_key, session_id, &options, &[]),
             None,
         ),
         Ok(_) => (
@@ -798,7 +806,7 @@ pub(crate) async fn send_settings_card(
     thread_key: &ThreadKey,
     message_id: &str,
 ) -> Result<()> {
-    let (cards, error) = settings_card_data(handles, thread_key).await;
+    let (mut cards, error) = settings_card_data(handles, thread_key).await;
     if cards.is_empty() {
         handles
             .flow
@@ -806,8 +814,17 @@ pub(crate) async fn send_settings_card(
             .reply_text(message_id, &error.unwrap_or_default())
             .await?;
     } else {
+        let mut message_ids = Vec::with_capacity(cards.len());
         for card in &cards {
-            handles.flow.platform.reply_card(message_id, card).await?;
+            message_ids.push(handles.flow.platform.reply_card(message_id, card).await?);
+        }
+        if cards.len() > 1 && !message_ids.is_empty() {
+            super::settings::attach_page_messages(&mut cards, &message_ids);
+            for (message_id, card) in message_ids.iter().zip(cards.iter()) {
+                if let Err(error) = handles.flow.platform.update_message(message_id, card).await {
+                    tracing::warn!("settings page tracking update failed: {error}");
+                }
+            }
         }
     }
     Ok(())

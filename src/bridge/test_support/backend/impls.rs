@@ -810,6 +810,12 @@ impl crate::backend::Backend for MockBackend {
                 detail: error,
             });
         }
+        let delay_ms = self
+            .set_config_option_delay_ms
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
         hang_if_scripted(&self.hang_set_config_option).await;
         let mut guard = self.session_config_options.lock().await;
         let Some(options) = guard.get_mut(session_id) else {

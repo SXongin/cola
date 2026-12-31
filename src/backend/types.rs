@@ -1788,15 +1788,21 @@ pub struct AgentCapabilities {
     /// Whether the client can select an **agent** (`/agent`): an agent list
     /// plus a per-session selection/override. This is agent *selection*, not
     /// mere agent metadata — a client with a fixed single agent declares false
-    /// and the command reports the surface as unsupported.
+    /// and the command reports the surface as unsupported. ACP reports the
+    /// intersection across live, restored Sessions; each Session is still
+    /// checked through `session_supports_agent` after restore.
     pub modes: bool,
-    /// Whether the client exposes a **Model Surface** (`/model`). ACP declares
-    /// it only when a Session advertises a `model`-category Session Config
-    /// Option; OpenCode and Codex always do.
+    /// Whether the client exposes a **Model Surface** (`/model`). ACP reports
+    /// the intersection across live, restored Sessions that advertise a
+    /// `model`-category Session Config Option; OpenCode and Codex always
+    /// declare true. Each Session is still checked through
+    /// `session_supports_model` after restore.
     pub models: bool,
     /// Whether the client exposes generic **Session Config Options**
-    /// (`/settings`). ACP declares it only when a Session carries a select or
-    /// boolean option outside the `model`/`mode` categories.
+    /// (`/settings`). ACP reports the intersection across live, restored
+    /// Sessions carrying a select/boolean option outside `model`/`mode`; each
+    /// Session is still checked through `session_supports_settings` after
+    /// restore.
     pub settings: bool,
     /// Whether the client has a session/turn diff read (the card's change
     /// index and its button).

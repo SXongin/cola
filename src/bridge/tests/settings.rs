@@ -160,6 +160,7 @@ async fn settings_card_pins_json_callbacks_and_selection_write() {
             "chat_id",
             "op",
             "option_id",
+            "page",
             "session_id",
             "thread_id",
             "value"
@@ -373,6 +374,13 @@ async fn large_settings_cards_split_within_feishu_limits() {
     options.push(many_option());
     let (_dir, app, platform, _handle) =
         settings_fixture(crate::backend::AgentCapabilities::full(), Some(options)).await;
+    for index in 0..20 {
+        platform
+            .reply_ids
+            .lock()
+            .unwrap()
+            .push_back(format!("msg_page_{index}"));
+    }
     send_command(&app, "/settings", "msg_large_settings").await;
     let cards: Vec<serde_json::Value> = platform
         .calls
@@ -400,21 +408,95 @@ async fn large_settings_cards_split_within_feishu_limits() {
         );
     }
 
-    let button = card_buttons(&cards[0])
+    let page_two_card = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .rev()
+        .find_map(|call| match call {
+            PlatformCall::UpdateMessage { message_id, card } if message_id == "msg_page_1" => {
+                Some(card.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| cards[1].clone());
+    let page_two_button = card_buttons(&page_two_card)
         .into_iter()
-        .find(|button| button["value"]["action"] == "settings")
-        .expect("a settings control on the first page")
+        .find(|button| button["value"]["action"] == "settings" && button["value"]["page"] == 1)
+        .expect("a settings control on the second page")
         .clone();
+    let posts_before = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                PlatformCall::ReplyCard { .. } | PlatformCall::SendCard { .. }
+            )
+        })
+        .count();
+    let sibling_updates_before = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                PlatformCall::UpdateMessage { message_id, .. } if message_id == "msg_page_0"
+            )
+        })
+        .count();
     let ack = app
-        .host_action(button["value"].clone())
+        .host_action_on_message(page_two_button["value"].clone(), "msg_page_1")
         .await
         .expect("large settings click acks");
-    if let Some(card) = ack.card {
-        assert!(
-            crate::feishu::card::session::fits_card(&card),
-            "rebuilt settings card must also fit"
-        );
-    }
+    let ack_card = ack.card.expect("clicked page returns its updated card");
+    assert!(
+        crate::feishu::card::session::fits_card(&ack_card),
+        "rebuilt settings card must also fit"
+    );
+    let total_pages = cards.len();
+    assert!(
+        card_text(&ack_card).contains(&format!("（第 2 / {total_pages} 页）")),
+        "clicking page 2 returns updated page 2: {}",
+        card_text(&ack_card)
+    );
+    let posts_after = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                PlatformCall::ReplyCard { .. } | PlatformCall::SendCard { .. }
+            )
+        })
+        .count();
+    assert_eq!(
+        posts_before, posts_after,
+        "a same-layout click must not repost pages"
+    );
+    wait_for("sibling settings page patched after click", || async {
+        let updates = platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .filter(|call| {
+                matches!(
+                    call,
+                    PlatformCall::UpdateMessage { message_id, .. } if message_id == "msg_page_0"
+                )
+            })
+            .count();
+        (updates > sibling_updates_before).then_some(())
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -482,12 +564,12 @@ async fn settings_click_reports_failure_and_refuses_stale_session() {
 }
 
 #[tokio::test]
-async fn slow_settings_and_model_config_picks_timeout_within_callback_budget() {
+async fn slow_settings_and_model_config_picks_ack_early_and_patch_after_completion() {
     let mut backend = MockBackend::new(realistic_parts());
     backend.with_session_config_options("ses_test", sample_options());
     backend
-        .hang_set_config_option
-        .store(2, std::sync::atomic::Ordering::SeqCst);
+        .set_config_option_delay_ms
+        .store(1500, std::sync::atomic::Ordering::SeqCst);
     let surface = crate::backend::types::ModelSurface {
         current: None,
         scopes: vec![crate::backend::types::ModelScope {
@@ -515,24 +597,37 @@ async fn slow_settings_and_model_config_picks_timeout_within_callback_budget() {
     let card = reply_card_after_command(&app, &platform, "/settings", "msg_settings_slow").await;
     let pick = card_buttons(&card)
         .into_iter()
-        .find(|button| button["value"]["option_id"] == "speed")
-        .expect("speed button")
+        .find(|button| button["value"]["option_id"] == "speed" && button["value"]["value"] == "balanced")
+        .expect("speed balanced button")
         .clone();
     let started = std::time::Instant::now();
     let ack = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        app.host_action(pick["value"].clone()),
+        app.host_action_on_message(pick["value"].clone(), "msg_settings_slow_card"),
     )
     .await
     .expect("slow settings click must return within Feishu callback budget")
     .expect("click acks");
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
-    assert!(ack.card.is_none());
     assert!(
-        ack.toast.as_deref().unwrap_or_default().contains("超时"),
-        "{:?}",
-        ack.toast
+        card_text(ack.card.as_ref().expect("progress card")).contains("正在更新会话设置"),
+        "slow click acks with a progress card"
     );
+    wait_for("slow settings update patches clicked card", || async {
+        let calls = platform.calls.lock().await;
+        calls
+            .iter()
+            .any(|call| match call {
+                PlatformCall::UpdateMessage { message_id, card }
+                    if message_id == "msg_settings_slow_card" =>
+                {
+                    card_text(card).contains("当前：Balanced")
+                }
+                _ => false,
+            })
+            .then_some(())
+    })
+    .await;
 
     let card = reply_card_after_command(&app, &platform, "/model", "msg_model_slow").await;
     let pick = card_buttons(&card)
@@ -543,21 +638,32 @@ async fn slow_settings_and_model_config_picks_timeout_within_callback_budget() {
     let started = std::time::Instant::now();
     let ack = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        app.host_action(pick["value"].clone()),
+        app.host_action_on_message(pick["value"].clone(), "msg_model_slow_card"),
     )
     .await
     .expect("slow model click must return within Feishu callback budget")
     .expect("click acks");
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
-    assert!(ack.card.is_none());
     assert!(
-        ack.toast.as_deref().unwrap_or_default().contains("超时"),
-        "{:?}",
-        ack.toast
+        card_text(ack.card.as_ref().expect("progress card")).contains("正在更新模型"),
+        "slow model click acks with a progress card"
     );
+    wait_for("slow model update patches clicked card", || async {
+        let calls = platform.calls.lock().await;
+        calls
+            .iter()
+            .any(|call| match call {
+                PlatformCall::UpdateMessage { message_id, card } if message_id == "msg_model_slow_card" => {
+                    card_text(card).contains("Model")
+                }
+                _ => false,
+            })
+            .then_some(())
+    })
+    .await;
     assert_eq!(
         calls.lock().await.len(),
         2,
-        "both hung attempts reached the backend"
+        "both slow writes completed without being dropped"
     );
 }

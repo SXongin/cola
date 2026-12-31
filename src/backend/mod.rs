@@ -1287,22 +1287,34 @@ pub trait Backend: ServerLifecycle + Send + Sync {
     /// (`/model`). The default follows the attachment capability; ACP ensures
     /// the Session is live and checks its own `model`-category option, so a
     /// persisted Session can restore before the surface is judged absent.
-    async fn session_supports_model(&self, _session_id: Option<&str>, _directory: Option<&str>) -> bool {
-        self.capabilities().models
+    async fn session_supports_model(
+        &self,
+        _session_id: Option<&str>,
+        _directory: Option<&str>,
+    ) -> Result<bool> {
+        Ok(self.capabilities().models)
     }
 
     /// Whether this Session currently exposes agent/mode selection (`/agent`).
     /// The default follows the attachment capability; ACP ensures the Session
     /// is live and checks its mode option or legacy modes.
-    async fn session_supports_agent(&self, _session_id: Option<&str>, _directory: Option<&str>) -> bool {
-        self.capabilities().modes
+    async fn session_supports_agent(
+        &self,
+        _session_id: Option<&str>,
+        _directory: Option<&str>,
+    ) -> Result<bool> {
+        Ok(self.capabilities().modes)
     }
 
     /// Whether this Session currently exposes generic Session Config Options
     /// (`/settings`). The default follows the attachment capability; ACP
     /// ensures the Session is live and checks for a non-model/mode option.
-    async fn session_supports_settings(&self, _session_id: Option<&str>, _directory: Option<&str>) -> bool {
-        self.capabilities().settings
+    async fn session_supports_settings(
+        &self,
+        _session_id: Option<&str>,
+        _directory: Option<&str>,
+    ) -> Result<bool> {
+        Ok(self.capabilities().settings)
     }
 
     /// The registered skills, for the `/skill` picker and the `/skill <id>`

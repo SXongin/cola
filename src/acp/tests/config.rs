@@ -713,6 +713,7 @@ async fn settings_card_renders_agent_order_labels_descriptions_and_writes_select
             "chat_id",
             "op",
             "option_id",
+            "page",
             "session_id",
             "thread_id",
             "value"
@@ -1263,9 +1264,24 @@ async fn mixed_sessions_and_lost_sessions_do_not_leak_capabilities() {
         .await
         .expect("prompt B");
     wait_idle(&client, &b).await;
-    assert!(client.session_supports_model(Some(&a), Some(&directory)).await);
-    assert!(!client.session_supports_model(Some(&b), Some(&directory)).await);
-    assert!(!client.session_supports_settings(Some(&b), Some(&directory)).await);
+    assert!(
+        client
+            .session_supports_model(Some(&a), Some(&directory))
+            .await
+            .expect("support read A")
+    );
+    assert!(
+        !client
+            .session_supports_model(Some(&b), Some(&directory))
+            .await
+            .expect("support read B")
+    );
+    assert!(
+        !client
+            .session_supports_settings(Some(&b), Some(&directory))
+            .await
+            .expect("settings support read B")
+    );
     assert_eq!(
         client.session_config_options(&b, Some(&directory)).await.unwrap(),
         None
@@ -1521,8 +1537,22 @@ async fn acp_model_text_pick_writes_config_option() {
     assert!(texts.contains("Model: GPT-5（已更新）"), "{texts}");
 }
 
+fn updated_mode_result(current: &str) -> Value {
+    Value::Array(vec![json!({
+        "id": "mode",
+        "name": "Mode",
+        "category": "mode",
+        "type": "select",
+        "currentValue": current,
+        "options": [
+            { "value": "code", "name": "Code" },
+            { "value": "architect", "name": "Architect" }
+        ]
+    })])
+}
+
 #[tokio::test]
-async fn agent_pick_times_out_when_backend_hangs() {
+async fn slow_agent_pick_acks_progress_and_patches_after_completion() {
     let options = vec![select_option(
         "mode",
         "Mode",
@@ -1531,10 +1561,32 @@ async fn agent_pick_times_out_when_backend_hangs() {
         choices(&[("code", "Code"), ("architect", "Architect")]),
     )];
     let mut args = config_args(&options);
-    args.push(arg("--hang-on-method"));
-    args.push(arg("session/set_config_option"));
-    let (_fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
-    send_command(&app, "/agent", "msg_agent_hang_card").await;
+    args.extend([
+        arg("--set-config-delay-ms"),
+        arg("1500"),
+        arg("--config-set-result"),
+        updated_mode_result("architect").to_string(),
+    ]);
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project = project.to_string_lossy().into_owned();
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = client
+        .create_session(&CreateSessionInput {
+            id: None,
+            agent: None,
+            model: None,
+            location: Some(Location {
+                directory: project.clone(),
+            }),
+            origin: crate::config::ThreadOrigin::Unknown,
+        })
+        .await
+        .expect("session");
+    let (app, platform) = cold_start_app(&fake, Arc::clone(&client));
+    seed_session(&app, &session.id, &project).await;
+    send_command(&app, "/agent", "msg_agent_slow_card").await;
     let card = platform
         .calls
         .lock()
@@ -1552,18 +1604,283 @@ async fn agent_pick_times_out_when_backend_hangs() {
         .expect("agent mode button")
         .clone();
     let started = std::time::Instant::now();
-    let ack = tokio::time::timeout(Duration::from_secs(3), app.host_action(pick["value"].clone()))
+    let ack = app
+        .host_action_on_message(pick["value"].clone(), "msg_agent_slow_click")
         .await
-        .expect("hung agent pick must return within the callback budget")
-        .expect("hung agent pick still acks");
+        .expect("slow agent pick acks");
+    assert!(started.elapsed() < Duration::from_secs(2));
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "agent pick must be bounded by the callback deadline"
+        card_text(ack.card.as_ref().expect("progress card")).contains("正在切换 Agent"),
+        "slow agent pick returns a progress card"
     );
-    assert!(ack.card.is_none());
+    wait_until("slow agent pick patches the clicked card", || async {
+        platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .any(|call| match call {
+                PlatformCall::UpdateMessage { message_id, card } if message_id == "msg_agent_slow_click" => {
+                    card_text(card).contains("`Architect`")
+                }
+                _ => false,
+            })
+            .then_some(())
+    })
+    .await;
+    assert_eq!(request_count(&fake, "session/set_config_option"), 1);
+}
+
+#[tokio::test]
+async fn slow_settings_set_applies_and_updates_surface_after_callbacks() {
+    let options = vec![
+        select_option(
+            "speed",
+            "Speed",
+            "other",
+            "fast",
+            choices(&[("fast", "Fast"), ("balanced", "Balanced")]),
+        ),
+        boolean_option("auto_approve", "Auto approve", "other", true),
+    ];
+    let updated = Value::Array(vec![
+        json!({
+            "id": "speed",
+            "name": "Speed",
+            "category": "other",
+            "type": "select",
+            "currentValue": "balanced",
+            "options": [
+                { "value": "fast", "name": "Fast" },
+                { "value": "balanced", "name": "Balanced" }
+            ]
+        }),
+        json!({
+            "id": "auto_approve",
+            "name": "Auto approve",
+            "category": "other",
+            "type": "boolean",
+            "currentValue": true
+        }),
+    ]);
+    let mut args = config_args(&options);
+    args.extend([
+        arg("--set-config-delay-ms"),
+        arg("1500"),
+        arg("--config-set-result"),
+        updated.to_string(),
+    ]);
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project = project.to_string_lossy().into_owned();
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = client
+        .create_session(&CreateSessionInput {
+            id: None,
+            agent: None,
+            model: None,
+            location: Some(Location {
+                directory: project.clone(),
+            }),
+            origin: crate::config::ThreadOrigin::Unknown,
+        })
+        .await
+        .expect("session");
+    let (app, platform) = cold_start_app(&fake, Arc::clone(&client));
+    seed_session(&app, &session.id, &project).await;
+    send_command(&app, "/settings", "msg_slow_settings").await;
+    let card = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .rev()
+        .find_map(|call| match call {
+            PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
+            _ => None,
+        })
+        .expect("settings card");
+    let pick = card_buttons(&card)
+        .into_iter()
+        .find(|button| button["value"]["option_id"] == "speed" && button["value"]["value"] == "balanced")
+        .expect("speed balanced button")
+        .clone();
+    let started = std::time::Instant::now();
+    let ack = app
+        .host_action_on_message(pick["value"].clone(), "msg_slow_settings_click")
+        .await
+        .expect("slow settings click acks");
+    assert!(started.elapsed() < Duration::from_secs(2));
     assert!(
-        ack.toast.as_deref().unwrap_or_default().contains("超时"),
-        "{:?}",
-        ack.toast
+        card_text(ack.card.as_ref().expect("progress card")).contains("正在更新会话设置"),
+        "slow settings click returns a progress card"
+    );
+    wait_until("slow settings patch shows the updated current value", || async {
+        platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .any(|call| match call {
+                PlatformCall::UpdateMessage { message_id, card }
+                    if message_id == "msg_slow_settings_click" =>
+                {
+                    card_text(card).contains("当前：Balanced")
+                }
+                _ => false,
+            })
+            .then_some(())
+    })
+    .await;
+    assert_eq!(request_count(&fake, "session/set_config_option"), 1);
+    let state = client
+        .session_config_options(&session.id, Some(&project))
+        .await
+        .expect("read after slow write")
+        .expect("options remain");
+    assert_eq!(
+        state[0].current_value,
+        SessionConfigOptionValue::Select("balanced".to_string())
+    );
+}
+
+#[tokio::test]
+async fn slow_cold_session_load_completes_and_patches_after_callback_deadline() {
+    let fake = FakeAcpAgent::new();
+    let options = vec![
+        select_option(
+            "model",
+            "Model",
+            "model",
+            "model-a",
+            choices(&[("model-a", "Model A")]),
+        ),
+        select_option(
+            "mode",
+            "Mode",
+            "mode",
+            "code",
+            choices(&[("code", "Code"), ("architect", "Architect")]),
+        ),
+        boolean_option("auto_approve", "Auto approve", "other", true),
+    ];
+    let mut args = config_args(&options);
+    args.extend([
+        arg("--load-session"),
+        arg("--load-delay-ms"),
+        arg("1600"),
+        arg("--config-set-result"),
+        updated_mode_result("architect").to_string(),
+    ]);
+    let session_file = fake.dir().join("acp_sessions.json");
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project = project.to_string_lossy().into_owned();
+    let first = persistent_client(&fake, &args, &session_file);
+    let session_id = create_session(&first, &project).await;
+    first.detach(Duration::from_secs(1)).await;
+
+    let restarted = Arc::new(persistent_client(&fake, &args, &session_file));
+    assert!(!restarted.capabilities().models);
+    let (app, platform) = cold_start_app(&fake, Arc::clone(&restarted));
+    seed_session(&app, &session_id, &project).await;
+    let started = std::time::Instant::now();
+    let ack = app
+        .host_action_on_message(
+            serde_json::json!({
+                "action": "agent",
+                "chat_id": "chat_1",
+                "thread_id": "chat_1",
+                "value": "Architect",
+            }),
+            "msg_slow_load_click",
+        )
+        .await
+        .expect("slow restore click acks");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(
+        card_text(ack.card.as_ref().expect("progress card")).contains("正在切换 Agent"),
+        "slow restore returns a progress card"
+    );
+    wait_until("slow session/load completes and patches", || async {
+        platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .any(|call| match call {
+                PlatformCall::UpdateMessage { message_id, card } if message_id == "msg_slow_load_click" => {
+                    card_text(card).contains("`Architect`")
+                }
+                _ => false,
+            })
+            .then_some(())
+    })
+    .await;
+    assert_eq!(request_count(&fake, "session/load"), 1);
+    assert!(
+        restarted
+            .session_config_options(&session_id, Some(&project))
+            .await
+            .expect("restored session is live")
+            .is_some(),
+        "the restored Session's options survive the slow load"
+    );
+}
+
+#[tokio::test]
+async fn successful_set_with_empty_config_options_is_not_unsupported() {
+    let fake = FakeAcpAgent::new();
+    let options = vec![boolean_option("auto_approve", "Auto approve", "other", true)];
+    let mut args = config_args(&options);
+    args.extend([arg("--config-set-result"), arg("[]")]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    let updated = client
+        .set_session_config_option(
+            &session_id,
+            "auto_approve",
+            &SessionConfigOptionValue::Bool(false),
+            Some(&directory),
+        )
+        .await
+        .expect("set succeeds")
+        .expect("valid empty option state is Some(empty), not unsupported");
+    assert!(updated.is_empty());
+    assert_eq!(
+        client
+            .session_config_options(&session_id, Some(&directory))
+            .await
+            .expect("read"),
+        None,
+        "an empty option state reads as not-applicable"
+    );
+}
+
+#[tokio::test]
+async fn restore_failure_reports_typed_lost_session_with_new_remedy() {
+    let fake = FakeAcpAgent::new();
+    let session_file = fake.dir().join("acp_sessions.json");
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project = project.to_string_lossy().into_owned();
+    let first = persistent_client(&fake, &[], &session_file);
+    let session_id = create_session(&first, &project).await;
+    first.detach(Duration::from_secs(1)).await;
+
+    let restarted = Arc::new(persistent_client(&fake, &[], &session_file));
+    let (app, platform) = cold_start_app(&fake, Arc::clone(&restarted));
+    seed_session(&app, &session_id, &project).await;
+    send_command(&app, "/model", "msg_lost_model").await;
+    let texts = platform.texts().await.join("\n");
+    assert!(
+        texts.contains("was lost") && texts.contains("/new"),
+        "restore failure keeps the typed lost-session /new remedy: {texts}"
+    );
+    assert!(
+        !texts.contains("不可用"),
+        "a lost Session is not reported as an absent surface: {texts}"
     );
 }

@@ -1806,17 +1806,27 @@ async fn refuse_unsupported_surface(
                 .session_supports_settings(session_id, directory)
                 .await
         }
-        _ => true,
+        _ => Ok(true),
     };
-    if supported {
-        return Ok(false);
+    match supported {
+        Ok(true) => Ok(false),
+        Ok(false) => {
+            handles
+                .flow
+                .platform
+                .reply_text(message_id, &capability_unavailable(handles, refusal, command))
+                .await?;
+            Ok(true)
+        }
+        Err(error) => {
+            handles
+                .flow
+                .platform
+                .reply_text(message_id, &format!("⚠️ {error}"))
+                .await?;
+            Ok(true)
+        }
     }
-    handles
-        .flow
-        .platform
-        .reply_text(message_id, &capability_unavailable(handles, refusal, command))
-        .await?;
-    Ok(true)
 }
 
 /// Execute a parsed slash command against the shared handles. Unrecognized

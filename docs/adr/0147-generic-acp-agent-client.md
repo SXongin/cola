@@ -55,6 +55,15 @@
 > Request-scoped `requestId` elicitations route to the initiating Chat when the
 > adapter knows its Session, else the Host's main conversation.
 
+> **Amended (2026-12-31, #1597, per-Session gates and paging)**: ACP
+> `AgentCapabilities` for `models`/`modes`/`settings` is the intersection over
+> live, restored Sessions; per-Session `session_supports_*` checks after
+> restore decide each Session's surface, and restore failures keep their typed
+> lost-session error with the `/new` remedy. `/settings` pages under the card
+> byte/component ceilings and carries its page index, updating the clicked page
+> instead of reposting pages; card writes are bounded on the ack path without
+> cancelling the in-flight ACP request.
+
 ## Context
 
 ADR-0090 decision 4 put ACP aside as a later, cola-owned mode for breadth:
@@ -525,3 +534,34 @@ neutral read/write seam:
   gains a read-only config summary entry pointing to `/settings`, gated on the
   `settings` capability. `/help` lists `/settings`. Card-action capability gates
   cover `settings` and `models` (the existing `modes` gate is unchanged).
+
+
+## Update (2026-12-31, #1597 re-review): per-Session gates, paged settings, non-cancelling callbacks
+
+- **Per-Session capability refinement.** `AgentCapabilities.models`,
+  `modes` and `settings` stay attachment-level reads and report the intersection
+  across live, restored Sessions (abandoned Sessions and pre-resume persisted
+  Sessions do not keep an axis alive). `Backend::session_supports_model`,
+  `session_supports_agent` and `session_supports_settings` are the per-Session
+  gates used by `/model`, `/agent`, `/settings` and their card verbs after
+  `ensure_session_live` restores the Session; a missing category answers 不可用
+  instead of an empty picker, and a restore error propagates its typed
+  SessionLost error with the `/new` remedy. Card-action `Gate` is
+  attachment-level only (`Always`, `Diffs`); config-option verbs resolve
+  per-Session support in their async body. This amends ADR-0106 and the
+  GLOSSARY **Agent Capabilities** entry.
+- **Paged `/settings`.** Every `/settings` card page fits the project card
+  byte/component ceilings and picker button budget; button payloads carry the
+  page index (and page message ids when tracked), a click rebuilds and returns
+  the clicked page as its ack card, and sibling pages are patched only when
+  they exist rather than reposting fresh copies on every click.
+- **Non-cancelling callback bounds.** Config-option card writes and ACP
+  restores are spawned as owned tasks; the card callback waits only to its
+  acknowledgement deadline. A slow write/restore returns a progress card and the
+  background task completes and patches the clicked card (and sibling settings
+  pages) without dropping the ACP request, so a slow `session/load` still
+  restores and a slow `session/set_config_option` still applies/updates the
+  surface. `session.configOptions.boolean` is advertised with the protocol's
+  empty capability object (`{}`). Empty `configOptions: []` reads as
+  not-applicable, while a successful set response with `configOptions: []` is a
+  valid empty state rather than an unsupported adapter.

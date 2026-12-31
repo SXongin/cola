@@ -324,15 +324,12 @@ async fn card_config_options(
     session_id: &str,
     directory: &str,
 ) -> Option<Vec<crate::backend::types::SessionConfigOption>> {
-    let supported =
-        crate::bridge::bounded_call("session settings support", CAPABILITY_STATUS_TIMEOUT_MS, async {
-            Ok::<_, crate::error::BridgeError>(
-                backend
-                    .session_supports_settings(Some(session_id), Some(directory))
-                    .await,
-            )
-        })
-        .await;
+    let supported = crate::bridge::bounded_call(
+        "session settings support",
+        CAPABILITY_STATUS_TIMEOUT_MS,
+        backend.session_supports_settings(Some(session_id), Some(directory)),
+    )
+    .await;
     if !matches!(supported, Some(Ok(true))) {
         return None;
     }
