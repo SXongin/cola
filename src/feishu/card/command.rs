@@ -950,11 +950,25 @@ pub(crate) async fn send_model_card(
             .register_pages(thread_key, token, built.cards.len());
     }
     for (index, card) in built.cards.iter().enumerate() {
-        let sent = handles.flow.platform.reply_card(message_id, card).await?;
-        if let Some(token) = page_token.as_deref() {
-            handles
-                .picker_choices
-                .complete_page(thread_key, token, index, sent);
+        match handles.flow.platform.reply_card(message_id, card).await {
+            Ok(sent) => {
+                if let Some(token) = page_token.as_deref() {
+                    handles
+                        .picker_choices
+                        .complete_page(thread_key, token, index, sent);
+                }
+            }
+            Err(error) => {
+                if let Some(token) = page_token.as_deref() {
+                    handles
+                        .picker_choices
+                        .fail_page_send(thread_key, token, index, &error);
+                    handles
+                        .picker_choices
+                        .abort_unsent_pages(thread_key, token, index + 1);
+                }
+                return Err(error);
+            }
         }
     }
     Ok(())

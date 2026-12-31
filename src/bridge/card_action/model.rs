@@ -441,14 +441,24 @@ async fn run_action(
     surface_deadline: Instant,
 ) -> Option<CardActionResult> {
     let thread_key = thread_key_from_value(&value);
-    if let Some(token) = value.get("picker_page_token").and_then(Value::as_str)
-        && core.picker_choices.page_slots(&thread_key, token).is_none()
-    {
-        let text = "此模型卡片已过期，请重新发送 `/model`。";
-        return Some(CardActionResult {
-            card: Some(crate::feishu::card::picker::build_model_error_card(text)),
-            toast: Some(text.to_string()),
-        });
+    if let Some(token) = value.get("picker_page_token").and_then(Value::as_str) {
+        let valid = core
+            .picker_choices
+            .page_slots(&thread_key, token)
+            .is_some_and(|slots| {
+                value
+                    .get("open_message_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .is_none_or(|id| slots.iter().any(|slot| slot.written_id() == Some(id)))
+            });
+        if !valid {
+            let text = "此模型卡片已过期，请重新发送 `/model`。";
+            return Some(CardActionResult {
+                card: Some(crate::feishu::card::picker::build_model_error_card(text)),
+                toast: Some(text.to_string()),
+            });
+        }
     }
     let (level, picked) = match resolve_model_choice(&core, &thread_key, &value) {
         Ok(resolved) => resolved,
@@ -667,20 +677,38 @@ async fn picker_pages_result(
             toast: None,
         };
     };
-    if let (Some(token), Some(message_id)) = (page_token.as_deref(), open_message_id) {
-        core.picker_choices
-            .complete_page(thread_key, token, 0, message_id.to_string());
-    }
-    for (offset, card) in cards.enumerate() {
-        if let Ok(message_id) = core.feishu.send_card("chat_id", &thread_key.chat_id, &card).await
-            && let Some(token) = page_token.as_deref()
-        {
+    if let Some(token) = page_token.as_deref() {
+        if let Some(message_id) = open_message_id {
             core.picker_choices
-                .complete_page(thread_key, token, offset + 1, message_id);
+                .complete_page(thread_key, token, 0, message_id.to_string());
+        } else {
+            core.picker_choices.mark_page_ambiguous(thread_key, token, 0);
+        }
+    }
+    let mut failure = None;
+    for (offset, card) in cards.enumerate() {
+        let index = offset + 1;
+        match core.feishu.send_card("chat_id", &thread_key.chat_id, &card).await {
+            Ok(message_id) => {
+                if let Some(token) = page_token.as_deref() {
+                    core.picker_choices
+                        .complete_page(thread_key, token, index, message_id);
+                }
+            }
+            Err(error) => {
+                if let Some(token) = page_token.as_deref() {
+                    core.picker_choices
+                        .fail_page_send(thread_key, token, index, &error);
+                    core.picker_choices
+                        .abort_unsent_pages(thread_key, token, index + 1);
+                }
+                failure = Some(error);
+                break;
+            }
         }
     }
     CardActionResult {
         card: Some(first),
-        toast: None,
+        toast: failure.map(|error| format!("⚠️ 部分模型页发送失败：{error}")),
     }
 }

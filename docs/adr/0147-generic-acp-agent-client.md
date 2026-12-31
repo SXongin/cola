@@ -655,3 +655,17 @@ lock: only one action can reserve a missing page `InFlight`, overlapping clicks
 never duplicate growth posts, and superseded refresh tasks still finish their
 reserved sends using the newest rebuilt cards while the latest action patches
 every tracked page so tokens and page content stay consistent.
+
+## Update (2026-12-31, #1597 R8): deck identity per clicked token and failed initial page slots
+
+A model refresh now treats the clicked card's own page token as the deck
+identity instead of borrowing a global active token: older decks refresh only
+their own tracked pages, a click without a page token starts a fresh deck, and
+token-bearing clicks fail closed unless their message id already belongs to
+that deck. This prevents an old `/model` deck or old single-page card from
+displacing a newer deck's slots or patching its messages. Initial `/model` and
+provider-drilldown multi-page sends now transition a failed page to `Missing`
+(definite non-delivery, including rate limits) or `Ambiguous`
+(accepted-but-lost) and mark every unsent later slot `Missing`, so no slot is
+left permanently `InFlight`; later refreshes retry `Missing` pages and never
+repost `Ambiguous` ones.

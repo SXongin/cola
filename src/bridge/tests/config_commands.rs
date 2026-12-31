@@ -3727,3 +3727,91 @@ async fn picker_buttons_switch_the_session_on_a_durable_generation() {
         &[("ses_test".to_string(), "build".to_string())]
     );
 }
+
+/// A provider drill-down whose second page create fails definitely leaves the
+/// failed slot retryable (`Missing`), not stuck `InFlight`, and reports the
+/// partial failure on the returned card.
+#[tokio::test]
+async fn failed_provider_drilldown_page_is_marked_missing_not_in_flight() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    let models = (0..60)
+        .map(|index| model_option(&format!("model-{index}"), &[]))
+        .collect();
+    backend.with_models(vec![crate::backend::types::ProviderModels {
+        provider: "opencode".into(),
+        models,
+    }]);
+    let (app, platform) = build_app(cfg, backend).await;
+    let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
+    seed_entry(
+        &app,
+        crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
+            client_id: crate::config::DEFAULT_CLIENT_ID.into(),
+            thread_key: key.clone(),
+            session_id: "ses_test".into(),
+            directory: fixture_dir("aa"),
+            agent: None,
+            model: None,
+            auto_accept: false,
+            topic_anchor: None,
+            topic_root: None,
+            variant: None,
+            origin: crate::config::ThreadOrigin::Unknown,
+        },
+    )
+    .await;
+
+    platform.fail_send_card(1);
+    let provider = serde_json::json!({
+        "action": "model",
+        "level": "provider",
+        "chat_id": "chat_1",
+        "thread_id": "chat_1",
+        "value": "opencode",
+    });
+    let step = app
+        .host_action_on_message(provider, "msg_provider_root")
+        .await
+        .expect("provider drilldown acks");
+    let card = step.card.expect("provider drilldown returns its first page");
+    let token = card_buttons(&card)
+        .into_iter()
+        .find_map(|button| button["value"]["picker_page_token"].as_str().map(str::to_string))
+        .expect("multi-page drilldown card carries a token");
+    assert!(
+        step.toast
+            .as_deref()
+            .is_some_and(|toast| toast.contains("部分模型页发送失败")),
+        "the partial send failure is reported: {:?}",
+        step.toast
+    );
+    let slots = app
+        .picker_choices
+        .page_slots(
+            &crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
+            &token,
+        )
+        .expect("drilldown token tracked");
+    assert_eq!(
+        slots,
+        vec![
+            crate::bridge::picker_choices::PickerPageSlot::Written("msg_provider_root".into()),
+            crate::bridge::picker_choices::PickerPageSlot::Missing,
+        ],
+        "failed drilldown page is Missing, never InFlight"
+    );
+    assert!(
+        platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .all(|call| !matches!(call, PlatformCall::SendCard { .. })),
+        "the definite failure posts no page-2 card"
+    );
+}
