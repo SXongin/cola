@@ -693,7 +693,11 @@ logout or interactive auth-status screen is added:
 - An `auth_required` error (`-32000` with the authentication-required message)
   from `session/new` or `session/prompt`, or an advertised `auth/status`
   reporting `unauthenticated`, registers a connection-scoped pending auth
-  surface and waits for authentication. A successful `authenticate` resolves
+  surface and waits for authentication. Each operation observes the connection
+  auth epoch before its `auth/status` check or request, so an `authenticate`
+  success from another operation that lands before registration resolves it
+  immediately (without a ghost auth request) instead of leaving it waiting. A
+  successful `authenticate` resolves
   the surface and retries/continues the pending operation: `session/new` creates
   the Session and the original bridge flow maps it; `session/prompt` resends
   the prompt and the active Turn continues. `authenticate` failure keeps the

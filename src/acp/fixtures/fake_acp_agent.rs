@@ -86,6 +86,11 @@ fn main() {
     let mut auth_status_states: Vec<String> = Vec::new();
     let mut authenticate_wait_for_client_request = false;
     let mut pending_authenticate: Option<String> = None;
+    let mut hold_unauthenticated_status = false;
+    let mut pending_auth_status: Option<(String, String)> = None;
+    let mut hold_auth_required_at: Option<u64> = None;
+    let mut auth_required_seen = 0u64;
+    let mut held_auth_required: Option<String> = None;
     let mut client_request_times: Option<u32> = None;
     let mut auth_required_method: Option<String> = None;
     let mut auth_required_remaining: Option<u32> = None;
@@ -281,6 +286,10 @@ fn main() {
                 }
             }
             "--authenticate-wait-for-client-request" => authenticate_wait_for_client_request = true,
+            "--hold-unauthenticated-status-until-session-new" => hold_unauthenticated_status = true,
+            "--hold-auth-required-at" => {
+                hold_auth_required_at = arguments.next().and_then(|value| value.parse().ok());
+            }
             "--client-request-times" => {
                 client_request_times = arguments.next().and_then(|value| value.parse().ok());
             }
@@ -733,6 +742,11 @@ fn main() {
             if let Some(remaining) = auth_required_remaining.as_mut() {
                 *remaining -= 1;
             }
+            auth_required_seen += 1;
+            if hold_auth_required_at == Some(auth_required_seen) {
+                held_auth_required = Some(id.to_string());
+                continue;
+            }
             format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"Authentication required\"}}}}"
             )
@@ -755,6 +769,10 @@ fn main() {
                     .cloned()
                     .unwrap_or_else(|| "authenticated".to_string())
             };
+            if hold_unauthenticated_status && state == "unauthenticated" {
+                pending_auth_status = Some((id.to_string(), state));
+                continue;
+            }
             format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"state\":\"{}\"}}}}",
                 escape(&state)
@@ -950,6 +968,24 @@ fn main() {
         } else {
             format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}")
         };
+        let mut response = response;
+        if method == "session/new"
+            && let Some((status_id, state)) = pending_auth_status.take()
+        {
+            response.push('\n');
+            response.push_str(&format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{status_id},\"result\":{{\"state\":\"{}\"}}}}",
+                escape(&state)
+            ));
+        }
+        if matches!(method.as_str(), "session/prompt" | "session/new")
+            && let Some(held_id) = held_auth_required.take()
+        {
+            response.push('\n');
+            response.push_str(&format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{held_id},\"error\":{{\"code\":-32000,\"message\":\"Authentication required\"}}}}"
+            ));
+        }
         if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
             break;
         }

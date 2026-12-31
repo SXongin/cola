@@ -808,6 +808,27 @@ impl AcpClient {
             .unwrap_or_default();
         Ok((process, host, auth, directory))
     }
+
+    /// Check the advertised `auth/status` for a prompt and register its auth
+    /// surface using the epoch observed before the status request. `Ok(None)`
+    /// means no wait is needed: either already authenticated or another
+    /// operation's `authenticate` succeeded after the status check.
+    async fn register_prompt_auth(
+        &self,
+        auth: &Arc<AcpAuth>,
+        process: &AcpProcess,
+        session_id: &str,
+        directory: &str,
+    ) -> BridgeResult<Option<super::auth::PendingAuth>> {
+        if !auth.status_advertised() {
+            return Ok(None);
+        }
+        let observed_epoch = auth.epoch();
+        if !auth::status_unauthenticated(process, self.timeouts.request).await {
+            return Ok(None);
+        }
+        auth.register_at(session_id, directory, None, observed_epoch)
+    }
 }
 
 async fn close_idle_session_owned(
@@ -1229,8 +1250,11 @@ impl Backend for AcpClient {
         let auth = self.auth_for_generation(generation).await?;
         let mut check_status = initialize.auth_status_advertised();
         loop {
+            let mut observed_epoch = auth.epoch();
             if check_status && auth::status_unauthenticated(&process, self.timeouts.request).await {
-                auth::await_authentication(&auth, None, &cwd, input.origin_thread.as_ref()).await?;
+                auth::await_authentication(&auth, None, &cwd, input.origin_thread.as_ref(), observed_epoch)
+                    .await?;
+                observed_epoch = auth.epoch();
             }
             check_status = false;
             let result = process
@@ -1243,7 +1267,14 @@ impl Backend for AcpClient {
             let result = match result {
                 Ok(result) => result,
                 Err(error) if auth::is_auth_required_error(&error) => {
-                    auth::await_authentication(&auth, None, &cwd, input.origin_thread.as_ref()).await?;
+                    auth::await_authentication(
+                        &auth,
+                        None,
+                        &cwd,
+                        input.origin_thread.as_ref(),
+                        observed_epoch,
+                    )
+                    .await?;
                     continue;
                 }
                 Err(error) => return Err(Self::client_error(error)),
@@ -1505,12 +1536,27 @@ impl Backend for AcpClient {
             timeouts: self.timeouts,
             cancel_rx,
         };
-        if auth.status_advertised() && auth::status_unauthenticated(&process, self.timeouts.request).await {
-            let pending = auth.register(session_id, &start.directory, None);
-            drop(_operation);
-            spawn_after_auth(start, pending);
-            return Ok(());
+        match self
+            .register_prompt_auth(&auth, &process, session_id, &start.directory)
+            .await
+        {
+            Ok(Some(pending)) => {
+                drop(_operation);
+                spawn_after_auth(start, pending);
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.sessions.fail_prompt(
+                    session_id,
+                    generation,
+                    turn_id,
+                    MessageError::unclassified(error.to_string()),
+                );
+                return Err(error);
+            }
         }
+        let request_epoch = auth.epoch();
         let pending = match process
             .start_request_with_origin(
                 "session/prompt",
@@ -1534,7 +1580,7 @@ impl Backend for AcpClient {
             }
         };
         drop(_operation);
-        spawn_waiter(start, pending);
+        spawn_waiter(start, pending, request_epoch);
         Ok(())
     }
 
