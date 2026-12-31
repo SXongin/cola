@@ -572,17 +572,17 @@ pub(crate) fn build_model_surface_cards_with_choices(
             }
         }
     };
-    let mut cards = bounded_model_cards(thread_key, back, built.cards);
-    let page_token = if cards.len() > 1 {
+    let page_token = if built.cards.len() > 1 {
         let raw = uuid::Uuid::new_v4().simple().to_string();
         let token = raw[..16].to_string();
-        for (page, card) in cards.iter_mut().enumerate() {
+        for (page, card) in built.cards.iter_mut().enumerate() {
             annotate_model_page(card, &token, page);
         }
         Some(token)
     } else {
         None
     };
+    let cards = bounded_model_cards(thread_key, back, built.cards, page_token.as_deref());
     built.cards = cards;
     built.page_token = page_token;
     built
@@ -614,16 +614,18 @@ fn bounded_model_cards(
     thread_key: &crate::config::ThreadKey,
     back: bool,
     cards: Vec<serde_json::Value>,
+    page_token: Option<&str>,
 ) -> Vec<serde_json::Value> {
     cards
         .into_iter()
-        .map(|card| {
+        .enumerate()
+        .map(|(page, card)| {
             if card.to_string().len() <= MAX_CARD_JSON_CHARS
                 && super::session::card_components(&card) <= crate::feishu::card::MAX_CARD_COMPONENTS
             {
                 card
             } else {
-                picker_card(
+                let mut fallback = picker_card(
                     "🎯 选择模型",
                     "⚠️ 选项超出卡片大小限制，无法显示。",
                     thread_key,
@@ -635,7 +637,11 @@ fn bounded_model_cards(
                     &[],
                     None,
                     None,
-                )
+                );
+                if let Some(token) = page_token {
+                    annotate_model_page(&mut fallback, token, page);
+                }
+                fallback
             }
         })
         .collect()

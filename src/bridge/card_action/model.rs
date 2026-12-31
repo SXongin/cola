@@ -71,6 +71,7 @@ pub(crate) fn run<'a>(
                         &thread_key,
                         &page_context,
                         open_message_id.as_deref(),
+                        deadline,
                         result,
                     )
                     .await
@@ -100,14 +101,18 @@ pub(crate) fn run<'a>(
                                 .as_deref()
                                 .is_some_and(|text| text.starts_with("Model:"));
                             if is_config_option && success {
-                                refresh_model_pages(
+                                let refresh = prepare_model_pages(
                                     &core,
                                     &slow_thread_key,
                                     &slow_page_context,
                                     Some(&message_id),
+                                    None,
                                 )
-                                .await
-                                .or_else(|| result.card.take())
+                                .await;
+                                let clicked = refresh.clicked_card.clone();
+                                apply_model_refresh(Arc::clone(&core), slow_thread_key.clone(), refresh)
+                                    .await;
+                                Some(clicked)
                             } else {
                                 result.card.take().or_else(|| {
                                     result.toast.map(|text| {
@@ -133,11 +138,20 @@ pub(crate) fn run<'a>(
     })
 }
 
+struct ModelPageRefresh {
+    clicked_card: Value,
+    sibling_patches: Vec<(String, Value)>,
+    growth_pages: Vec<(usize, Value)>,
+    open_message_id: Option<String>,
+    new_page_token: Option<String>,
+}
+
 async fn finish_fast_model_pick(
     core: &Arc<SharedCore>,
     thread_key: &ThreadKey,
     page: &ModelPageContext,
     open_message_id: Option<&str>,
+    deadline: Instant,
     result: Option<CardActionResult>,
 ) -> Option<CardActionResult> {
     let mut result = result?;
@@ -148,26 +162,59 @@ async fn finish_fast_model_pick(
     {
         return Some(result);
     }
-    if let Some(card) = refresh_model_pages(core, thread_key, page, open_message_id).await {
-        result.card = Some(card);
+    match tokio::time::timeout_at(
+        deadline,
+        prepare_model_pages(core, thread_key, page, open_message_id, Some(deadline)),
+    )
+    .await
+    {
+        Ok(refresh) => {
+            result.card = Some(refresh.clicked_card.clone());
+            let core_for_patch = Arc::clone(core);
+            let thread_for_patch = thread_key.clone();
+            tokio::spawn(async move {
+                apply_model_refresh(core_for_patch, thread_for_patch, refresh).await;
+            });
+        }
+        Err(_) => {
+            let core_for_patch = Arc::clone(core);
+            let thread_for_patch = thread_key.clone();
+            let page = page.clone();
+            let open = open_message_id.map(str::to_string);
+            tokio::spawn(async move {
+                let refresh =
+                    prepare_model_pages(&core_for_patch, &thread_for_patch, &page, open.as_deref(), None)
+                        .await;
+                let clicked = refresh.clicked_card.clone();
+                apply_model_refresh(Arc::clone(&core_for_patch), thread_for_patch, refresh).await;
+                if let Some(message_id) = open {
+                    let _ = core_for_patch.feishu.update_message(&message_id, &clicked).await;
+                }
+            });
+        }
     }
     Some(result)
 }
 
-async fn refresh_model_pages(
+async fn prepare_model_pages(
     core: &Arc<SharedCore>,
     thread_key: &ThreadKey,
     page: &ModelPageContext,
     open_message_id: Option<&str>,
-) -> Option<Value> {
+    deadline: Option<Instant>,
+) -> ModelPageRefresh {
     let handles = core.command_handles();
     let surface =
-        match crate::feishu::card::command::model_surface(&handles, thread_key, None, None, None).await {
+        match crate::feishu::card::command::model_surface(&handles, thread_key, None, None, deadline).await {
             Ok(surface) => surface,
             Err(error) => {
-                return Some(crate::feishu::card::picker::build_model_error_card(&format!(
-                    "⚠️ {error}"
-                )));
+                return ModelPageRefresh {
+                    clicked_card: crate::feishu::card::picker::build_model_error_card(&format!("⚠️ {error}")),
+                    sibling_patches: Vec::new(),
+                    growth_pages: Vec::new(),
+                    open_message_id: open_message_id.map(str::to_string),
+                    new_page_token: None,
+                };
             }
         };
     let built =
@@ -183,6 +230,10 @@ async fn refresh_model_pages(
         .page_token
         .as_deref()
         .and_then(|token| core.picker_choices.page_slots(thread_key, token));
+    let old_page_count = old_slots
+        .as_ref()
+        .map(Vec::len)
+        .or_else(|| page.page_token.is_none().then_some(1));
     let mut targets = std::collections::HashMap::<String, usize>::new();
     if let Some(slots) = &old_slots {
         for (index, slot) in slots.iter().enumerate() {
@@ -200,6 +251,7 @@ async fn refresh_model_pages(
         targets.insert(id.to_string(), page.clicked_page);
     }
 
+    let mut sibling_patches = Vec::new();
     for (message_id, index) in &targets {
         if open_message_id == Some(message_id.as_str())
             || (open_message_id.is_none() && *index == page.clicked_page)
@@ -209,26 +261,65 @@ async fn refresh_model_pages(
         let card = cards.get(*index).cloned().unwrap_or_else(|| {
             crate::feishu::card::picker::build_model_error_card("⚠️ 此模型页已合并，请重新发送 `/model`。")
         });
-        if let Err(error) = core.feishu.update_message(message_id, &card).await {
-            tracing::warn!("model sibling page update failed: {error}");
-        }
+        sibling_patches.push((message_id.clone(), card));
     }
+
+    let growth_pages = old_page_count
+        .map(|old_count| {
+            cards
+                .iter()
+                .enumerate()
+                .skip(old_count)
+                .map(|(index, card)| (index, card.clone()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
 
     if cards.len() > 1
         && let Some(token) = page_token.as_deref()
     {
         let mut slots = vec![None; cards.len()];
-        for (message_id, index) in targets {
-            if index < cards.len() {
-                slots[index] = Some(message_id);
+        for (message_id, index) in &targets {
+            if *index < cards.len() {
+                slots[*index] = Some(message_id.clone());
             }
         }
         core.picker_choices.register_page_slots(thread_key, token, slots);
     }
 
-    Some(cards.get(page.clicked_page).cloned().unwrap_or_else(|| {
+    let clicked_card = cards.get(page.clicked_page).cloned().unwrap_or_else(|| {
         crate::feishu::card::picker::build_model_error_card("⚠️ 此模型页已合并，请重新发送 `/model`。")
-    }))
+    });
+    ModelPageRefresh {
+        clicked_card,
+        sibling_patches,
+        growth_pages,
+        open_message_id: open_message_id.map(str::to_string),
+        new_page_token: page_token,
+    }
+}
+
+async fn apply_model_refresh(core: Arc<SharedCore>, thread_key: ThreadKey, refresh: ModelPageRefresh) {
+    for (message_id, card) in refresh.sibling_patches {
+        if let Err(error) = core.feishu.update_message(&message_id, &card).await {
+            tracing::warn!("model sibling page update failed: {error}");
+        }
+    }
+    for (index, card) in refresh.growth_pages {
+        let sent = match refresh.open_message_id.as_deref() {
+            Some(reply_to) => core.feishu.reply_card(reply_to, &card).await,
+            None => core.feishu.send_card("chat_id", &thread_key.chat_id, &card).await,
+        };
+        match sent {
+            Ok(message_id) => {
+                if let Some(token) = refresh.new_page_token.as_deref() {
+                    core.picker_choices
+                        .complete_page(&thread_key, token, index, message_id);
+                }
+            }
+            Err(error) => tracing::warn!("model growth page send failed: {error}"),
+        }
+    }
 }
 
 fn resolve_model_choice(

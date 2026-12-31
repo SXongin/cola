@@ -2715,3 +2715,129 @@ async fn fast_model_pick_on_later_page_returns_its_page_and_patches_sibling() {
             && request["params"]["value"] == "m99"
     }));
 }
+
+#[tokio::test]
+async fn fast_model_pick_does_not_wait_for_sibling_patches_and_new_token_works_immediately() {
+    let (options, set_result, _updated) = many_model_options(250, "m0");
+    let mut args = config_args(&options);
+    args.extend([arg("--config-set-result"), set_result]);
+    let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+    for index in 0..40 {
+        platform.given_reply_id(&format!("msg_model_gate_page_{index}"));
+    }
+    send_command(&app, "/model", "msg_multi_model_gate").await;
+    let cards = platform.replied_cards().await;
+    assert!(cards.len() >= 4, "250 choices span several cards");
+    let total = cards.len();
+    let (page_index, clicked) = cards
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, card)| {
+            crate::bridge::test_support::card_button_by_label(card, "Choice 249")
+                .map(|button| (index, button.clone()))
+        })
+        .expect("last choice button on a later page");
+    assert!(page_index > 0);
+    let clicked_message_id = format!("msg_model_gate_page_{page_index}");
+    let sibling_message_id = "msg_model_gate_page_0";
+    let (entered, release) = platform.pause("update", sibling_message_id);
+    let started = std::time::Instant::now();
+    let ack = tokio::time::timeout(
+        Duration::from_secs(1),
+        app.host_action_on_message(clicked["value"].clone(), &clicked_message_id),
+    )
+    .await
+    .expect("fast model callback does not await sibling update_message")
+    .expect("fast model click acks");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let clicked_card = ack.card.expect("fast ack returns clicked page card");
+    assert_picker_card_fits(&clicked_card);
+    let text = card_text(&clicked_card);
+    assert!(
+        text.contains(&format!("（第 {} / {} 页）", page_index + 1, total))
+            && text.contains("当前：Choice 249"),
+        "clicked page ack has rebuilt clicked-page content: {text}"
+    );
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("background sibling patch reaches the gate");
+
+    // A sibling card carrying the NEW page token is valid immediately, even
+    // while the first sibling patch is still blocked.
+    let mut sibling_click = crate::bridge::test_support::card_button_by_label(&clicked_card, "Choice 249")
+        .expect("clicked rebuilt button carries the new page token")["value"]
+        .clone();
+    sibling_click["picker_page"] = json!(0);
+    let writes_before = request_count(&fake, "session/set_config_option");
+    let sibling_ack = tokio::time::timeout(
+        Duration::from_secs(1),
+        app.host_action_on_message(sibling_click, sibling_message_id),
+    )
+    .await
+    .expect("sibling click with new token returns promptly")
+    .expect("sibling click acks");
+    let sibling_card = sibling_ack.card.expect("sibling click returns updated page 1");
+    assert_picker_card_fits(&sibling_card);
+    assert!(
+        card_text(&sibling_card).contains(&format!("（第 1 / {total} 页）")),
+        "sibling click resolves the rebuilt page 1: {}",
+        card_text(&sibling_card)
+    );
+    assert!(
+        request_count(&fake, "session/set_config_option") > writes_before,
+        "sibling click with new token writes instead of failing expired"
+    );
+
+    release.notify_one();
+    wait_until("blocked sibling patch eventually lands", || async {
+        platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .any(|call| match call {
+                PlatformCall::UpdateMessage { message_id, card } if message_id == sibling_message_id => {
+                    card_text(card).contains("当前：Choice 249")
+                }
+                _ => false,
+            })
+            .then_some(())
+    })
+    .await;
+}
+
+#[test]
+fn model_page_tokens_bind_owner_and_fail_closed_after_eviction() {
+    let store = crate::bridge::picker_choices::PickerChoiceStore::new();
+    let owner = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
+    let other = crate::config::ThreadKey::new("chat_2".into(), "chat_2".into());
+    store.register_pages(&owner, "page_token_00001", 2);
+    assert_eq!(
+        store
+            .page_slots(&owner, "page_token_00001")
+            .expect("owner resolves")
+            .len(),
+        2
+    );
+    assert!(
+        store.page_slots(&other, "page_token_00001").is_none(),
+        "wrong owner fails closed"
+    );
+    assert!(
+        !store.complete_page(&other, "page_token_00001", 0, "msg_bad".into()),
+        "wrong owner cannot record a page"
+    );
+    assert!(store.complete_page(&owner, "page_token_00001", 0, "msg_ok".into()));
+    assert_eq!(
+        store.page_slots(&owner, "page_token_00001").unwrap()[0].as_deref(),
+        Some("msg_ok")
+    );
+    for index in 0..128 {
+        store.register_pages(&owner, &format!("page_token_evict_{index:03}"), 1);
+    }
+    assert!(
+        store.page_slots(&owner, "page_token_00001").is_none(),
+        "evicted page token fails closed"
+    );
+}

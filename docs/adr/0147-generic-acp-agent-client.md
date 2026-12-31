@@ -632,3 +632,12 @@ page token/index in their buttons; slow and fast config-option picks rebuild
 all model cards, rely on server-side message-id tracking, patch the clicked
 page with the rebuilt page for that exact index plus tracked sibling pages, and
 never repost pages. Unknown/expired/wrong-owner page tokens fail closed.
+
+## Update (2026-12-31, #1597 R6): non-blocking fast model refresh
+
+Fast config-option model picks rebuild cards and register the new page
+token/slots synchronously before returning the clicked-page ack, then spawn
+sibling `update_message` patches and growth-page sends in the background so no
+sequential Feishu network work sits in the callback window. The new token is
+valid immediately (clicking a sibling card with it works before sibling patches
+land), and model page annotation now runs before the final card-budget check.
