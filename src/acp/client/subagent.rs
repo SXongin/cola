@@ -23,6 +23,9 @@ impl AcpClient {
     /// Cancel one child's foreground work only when the child advertised a
     /// `capabilities.cancel` object; a child without it is never sent
     /// `session/cancel`. The parent's own cancellation never targets a child.
+    /// The child's live state is revalidated at each await boundary and
+    /// immediately before sending, so a child that finished while a cancel was
+    /// being prepared is skipped without failing `interrupt`.
     pub(super) async fn cancel_child_if_advertised(&self, session_id: &str) -> BridgeResult<()> {
         let session_lock = self.session_lock(session_id);
         let _operation = session_lock.lock().await;
@@ -30,6 +33,10 @@ impl AcpClient {
             return Ok(());
         };
         if !cancel || !live {
+            return Ok(());
+        }
+        self.pause_child_cancel_gate().await;
+        if !self.child_cancel_still_matches(session_id, &wire_id, generation) {
             return Ok(());
         }
         let (process, host) = {
@@ -42,10 +49,16 @@ impl AcpClient {
             }
             (Arc::clone(&attached.process), Arc::clone(&attached.host))
         };
+        if !self.child_cancel_still_matches(session_id, &wire_id, generation) {
+            return Ok(());
+        }
         let _window = host.begin_cancellation_window_guard(session_id);
-        let outcome: BridgeResult<()> = async {
+        let outcome: BridgeResult<bool> = async {
             host.cancel_session_permissions(session_id).await?;
             host.cancel_session_elicitations(session_id).await?;
+            if !self.child_cancel_still_matches(session_id, &wire_id, generation) {
+                return Ok(false);
+            }
             process
                 .notify_after_permissions(
                     "session/cancel",
@@ -55,13 +68,36 @@ impl AcpClient {
                 )
                 .await
                 .map_err(AcpClient::client_error)?;
-            Ok(())
+            Ok(true)
         }
         .await;
         finish_cancellation_window_after_control(&host, session_id).await;
-        outcome?;
-        self.sessions.mark_child_cancelled_locally(session_id);
+        if outcome? {
+            self.sessions.mark_child_cancelled_locally(session_id);
+        }
         Ok(())
+    }
+
+    fn child_cancel_still_matches(&self, session_id: &str, wire_id: &str, generation: u64) -> bool {
+        let Some((current_wire, current_generation, cancel, live)) =
+            self.sessions.child_cancel_target(session_id)
+        else {
+            return false;
+        };
+        current_wire == wire_id && current_generation == generation && cancel && live
+    }
+
+    async fn pause_child_cancel_gate(&self) {
+        let gate = self
+            .child_cancel_gate
+            .lock()
+            .expect("acp child cancel gate")
+            .take();
+        let Some((reached, release)) = gate else {
+            return;
+        };
+        let _ = reached.send(());
+        let _ = release.await;
     }
 
     pub(super) async fn child_evidence_for_connection(&self, child_id: &str) -> BridgeResult<ChildEvidence> {
