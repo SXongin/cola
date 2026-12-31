@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+pub(crate) mod auth;
 pub(crate) mod budget;
 pub(crate) mod capability;
 pub(crate) mod client_switch;

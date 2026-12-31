@@ -26,10 +26,10 @@ use crate::backend::lifecycle::{
     ServerLifecycle,
 };
 use crate::backend::types::{
-    AgentCapabilities, AgentInfo, CreateSessionInput, FormAnswer, ModelInfo, ModelSurface, ModelSurfaceQuery,
-    PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session, SessionCapabilities,
-    SessionConfigOption, SessionConfigOptionValue, SessionInfo, SessionList, SessionListInfo,
-    SessionListQuery, SessionStatus, SessionTime, ThreadSettings, ThreadSettingsPatch,
+    AgentCapabilities, AgentInfo, AuthMethod, AuthRequest, CreateSessionInput, FormAnswer, ModelInfo,
+    ModelSurface, ModelSurfaceQuery, PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session,
+    SessionCapabilities, SessionConfigOption, SessionConfigOptionValue, SessionInfo, SessionList,
+    SessionListInfo, SessionListQuery, SessionStatus, SessionTime, ThreadSettings, ThreadSettingsPatch,
 };
 use crate::backend::{
     Backend, BackendDirectory, ChildAgentMode, MessageError, PendingRequestRecovery, PlanMode, PromptSkill,
@@ -39,18 +39,18 @@ use crate::bridge::tasks::TasksHandle;
 use crate::config::AcpConfig;
 use crate::error::{BridgeError, Result as BridgeResult};
 
+use super::auth::{self, AcpAuth};
 use super::config_options::{config_options_field, legacy_modes_field};
 use super::error::{ACP_PROTOCOL_VERSION, AcpError, Result};
 use super::host::{AcpHost, connection_nonce};
 use super::listed::{SESSION_LIST_PAGE_CAP, WireListedSession, WireListedSessions};
+use super::prompt::{PromptStart, spawn_after_auth, spawn_waiter};
 use super::request::{
     RpcFailure, finish_cancellation_window_after_control, request_classified_after_permissions_with_origin,
     request_classified_with_origin,
 };
-use super::session::{
-    AcpSessionStore, CancelState, ListedAcpSession, PromptTimeoutOutcome, abandoned_session_error,
-};
-use super::transport::{AcpProcess, AcpRequest, NotificationHandler, RequestOrigins, WaitStep};
+use super::session::{AcpSessionStore, CancelState, ListedAcpSession, abandoned_session_error};
+use super::transport::{AcpProcess, NotificationHandler, RequestOrigins};
 
 /// How long `initialize` may take before the spawned agent is called wedged.
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -63,12 +63,14 @@ pub(crate) struct AttachedAgent {
     pub(crate) initialize: AcpInitialize,
     pub(crate) generation: u64,
     pub(super) host: Arc<AcpHost>,
+    pub(super) auth: Arc<AcpAuth>,
     cleanup: tokio::task::JoinHandle<()>,
 }
 
 impl AttachedAgent {
     async fn shutdown(self) {
         self.cleanup.abort();
+        self.auth.abort("process stopped");
         self.host.shutdown().await;
         self.process.shutdown().await;
     }
@@ -97,7 +99,7 @@ pub(crate) struct AcpInitialize {
     pub protocol_version: u32,
     pub agent_info: Option<AcpAgentInfo>,
     pub agent_capabilities: Value,
-    pub auth_methods: Vec<Value>,
+    pub auth_methods: Vec<AuthMethod>,
 }
 
 /// The optional Session methods the agent advertised in `initialize`.
@@ -126,6 +128,10 @@ impl AcpInitialize {
             Some(info) => format!("{} {}", info.display_name(), info.version),
             None => "unknown agent".to_string(),
         }
+    }
+
+    fn auth_status_advertised(&self) -> bool {
+        auth::auth_status_advertised(&self.agent_capabilities)
     }
 
     fn session_surfaces(&self) -> AcpSessionSurfaces {
@@ -298,11 +304,13 @@ impl AcpClient {
         let command = self.command_line();
         let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let sessions = Arc::clone(&self.sessions);
-        let host = Arc::new(AcpHost::with_nonce_and_origins(
+        let auth = Arc::new(AcpAuth::new(&self.connection_nonce, generation));
+        let host = Arc::new(AcpHost::with_nonce_and_origins_and_auth(
             Arc::clone(&self.sessions),
             generation,
             &self.connection_nonce,
             Arc::clone(&self.request_origins),
+            Arc::clone(&auth),
         ));
         let notification_host = Arc::clone(&host);
         let notifications: NotificationHandler = Arc::new(move |method, params| match method {
@@ -360,17 +368,22 @@ impl AcpClient {
         };
         match parse_initialize(&command, response) {
             Ok(initialize) => {
-                let cleanup_host = Arc::clone(&host);
-                let watcher = process.close_watcher();
-                let cleanup = tokio::spawn(async move {
-                    watcher.wait_closed().await;
-                    cleanup_host.shutdown().await;
-                });
+                let label = match &initialize.agent_info {
+                    Some(info) => format!("{} {}", info.display_name(), info.version),
+                    None => "unknown agent".to_string(),
+                };
+                auth.configure(
+                    initialize.auth_methods.clone(),
+                    label,
+                    initialize.auth_status_advertised(),
+                );
+                let cleanup = spawn_agent_cleanup(Arc::clone(&host), Arc::clone(&auth), &process);
                 Ok(AttachedAgent {
                     process,
                     initialize,
                     generation,
                     host,
+                    auth,
                     cleanup,
                 })
             }
@@ -736,6 +749,35 @@ impl AcpClient {
             .ok_or_else(|| unsupported("ACP agent is not attached"))?;
         Ok((process, generation, initialize))
     }
+
+    async fn auth_for_generation(&self, generation: u64) -> BridgeResult<Arc<AcpAuth>> {
+        let slot = self.attached.lock().await;
+        slot.as_ref()
+            .filter(|attached| attached.generation == generation)
+            .map(|attached| Arc::clone(&attached.auth))
+            .ok_or_else(|| unsupported("ACP agent is not attached"))
+    }
+
+    async fn host_and_auth(&self, generation: u64) -> BridgeResult<(Arc<AcpHost>, Arc<AcpAuth>)> {
+        let slot = self.attached.lock().await;
+        slot.as_ref()
+            .filter(|attached| attached.generation == generation)
+            .map(|attached| (Arc::clone(&attached.host), Arc::clone(&attached.auth)))
+            .ok_or_else(|| unsupported("ACP agent is not attached"))
+    }
+
+    async fn auth_context(&self) -> Option<(Arc<AcpProcess>, Arc<AcpHost>, Arc<AcpAuth>)> {
+        let slot = self.attached.lock().await;
+        let attached = slot.as_ref()?;
+        if !attached.process.is_alive().await {
+            return None;
+        }
+        Some((
+            Arc::clone(&attached.process),
+            Arc::clone(&attached.host),
+            Arc::clone(&attached.auth),
+        ))
+    }
 }
 
 async fn close_idle_session_owned(
@@ -846,6 +888,7 @@ pub(crate) fn client_capabilities() -> Value {
             "form": {},
             "url": {},
         },
+        "auth": {},
     })
 }
 
@@ -898,11 +941,13 @@ fn parse_initialize(command: &str, value: Value) -> Result<AcpInitialize> {
             .get("agentCapabilities")
             .cloned()
             .unwrap_or_else(|| json!({})),
-        auth_methods: object
-            .get("authMethods")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
+        auth_methods: auth::parse_auth_methods(
+            object
+                .get("authMethods")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        ),
     })
 }
 
@@ -1039,213 +1084,17 @@ impl ServerLifecycle for AcpClient {
     }
 }
 
-struct PromptWaiter {
-    pending: AcpRequest,
-    store: Arc<AcpSessionStore>,
-    session_lock: Arc<tokio::sync::Mutex<()>>,
-    session: String,
-    generation: u64,
-    turn_id: u64,
-    wire_session_id: String,
-    process: Arc<AcpProcess>,
-    host: Option<Arc<AcpHost>>,
-    timeouts: AcpTimeouts,
-    cancel_rx: tokio::sync::watch::Receiver<bool>,
-}
-
-impl PromptWaiter {
-    async fn run(mut self) {
-        let deadline = tokio::time::Instant::now() + self.timeouts.prompt;
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                self.timeout().await;
-                return;
-            }
-            let step = tokio::select! {
-                biased;
-                changed = self.cancel_rx.changed() => match changed {
-                    Ok(()) if *self.cancel_rx.borrow() => {
-                        self.cancelled().await;
-                        return;
-                    }
-                    Ok(()) => continue,
-                    Err(_) => self.pending.wait_step(remaining).await,
-                },
-                step = self.pending.wait_step(remaining) => step,
-            };
-            match step {
-                WaitStep::Finished(result) => {
-                    self.finish(result).await;
-                    return;
-                }
-                WaitStep::TimedOut => {
-                    self.timeout().await;
-                    return;
-                }
-            }
-        }
-    }
-
-    async fn cancelled(self) {
-        let PromptWaiter {
-            mut pending,
-            store,
-            session_lock,
-            session,
-            generation,
-            turn_id,
-            timeouts,
-            ..
-        } = self;
-        match pending.wait_step(timeouts.cancel_grace).await {
-            WaitStep::Finished(result) => {
-                if let Err(error) = &result {
-                    tracing::debug!(
-                        session = %session,
-                        "cancelled ACP prompt settled after process loss: {error}"
-                    );
-                }
-                drop(pending);
-                let _operation = session_lock.lock().await;
-                store.settle_cancelled_prompt(&session, generation, turn_id);
-            }
-            WaitStep::TimedOut => {
-                tracing::warn!(
-                    session = %session,
-                    grace_ms = timeouts.cancel_grace.as_millis(),
-                    "cancelled ACP prompt ignored cancel; abandoning the session"
-                );
-                drop(pending);
-                let _operation = session_lock.lock().await;
-                store.abandon_active_turn(&session, generation, turn_id);
-            }
-        }
-    }
-
-    async fn finish(self, result: Result<Value>) {
-        let _operation = self.session_lock.lock().await;
-        match result {
-            Ok(value) => match super::session::parse_stop_reason(&value) {
-                Ok(stop) => {
-                    self.store
-                        .complete_prompt(&self.session, self.generation, self.turn_id, stop);
-                }
-                Err(detail) => self.store.fail_prompt(
-                    &self.session,
-                    self.generation,
-                    self.turn_id,
-                    MessageError::unclassified(detail),
-                ),
-            },
-            Err(error) => self.store.fail_prompt(
-                &self.session,
-                self.generation,
-                self.turn_id,
-                MessageError::unclassified(error.to_string()),
-            ),
-        }
-    }
-
-    async fn timeout(self) {
-        let PromptWaiter {
-            mut pending,
-            store,
-            session_lock,
-            session,
-            generation,
-            turn_id,
-            wire_session_id,
-            process,
-            host,
-            timeouts,
-            ..
-        } = self;
-        let timeout_error = pending.timeout_error(timeouts.prompt);
-        let _window = host
-            .as_ref()
-            .map(|host| host.begin_cancellation_window_guard(&session));
-        let permissions_cancelled = match &host {
-            Some(host) => match host.cancel_session_permissions(&session).await {
-                Ok(_) => true,
-                Err(error) => {
-                    tracing::warn!(
-                        session = %session,
-                        "ACP timed-out prompt permission cancel failed: {error}"
-                    );
-                    false
-                }
-            },
-            None => true,
-        };
-        if let Some(host) = &host
-            && let Err(error) = host.cancel_session_elicitations(&session).await
-        {
-            tracing::warn!(
-                session = %session,
-                "ACP timed-out prompt elicitation cancel failed: {error}"
-            );
-        }
-        let outcome = {
-            let _operation = session_lock.lock().await;
-            let outcome = store.timeout_prompt(
-                &session,
-                generation,
-                turn_id,
-                MessageError::unclassified(timeout_error.to_string()),
-            );
-            if outcome == PromptTimeoutOutcome::MarkedTimeout
-                && permissions_cancelled
-                && let Err(error) = process
-                    .notify_after_permissions(
-                        "session/cancel",
-                        json!({ "sessionId": &wire_session_id }),
-                        &wire_session_id,
-                        timeouts.request,
-                    )
-                    .await
-            {
-                tracing::warn!(
-                    session = %session,
-                    "ACP timed-out prompt cancel failed: {error}"
-                );
-            }
-            outcome
-        };
-        if let Some(host) = &host {
-            finish_cancellation_window_after_control(host, &session).await;
-        }
-        if outcome == PromptTimeoutOutcome::NotActive {
-            drop(pending);
-            return;
-        }
-        match pending.wait_step(timeouts.cancel_grace).await {
-            WaitStep::Finished(result) => match result {
-                Ok(_) => tracing::debug!(
-                    session = %session,
-                    "timed-out ACP prompt settled with a late response"
-                ),
-                Err(error) => tracing::debug!(
-                    session = %session,
-                    "timed-out ACP prompt settled after process loss: {error}"
-                ),
-            },
-            WaitStep::TimedOut => {
-                tracing::warn!(
-                    session = %session,
-                    grace_ms = timeouts.cancel_grace.as_millis(),
-                    "timed-out ACP prompt ignored cancel; abandoning the session"
-                );
-                drop(pending);
-                let _operation = session_lock.lock().await;
-                store.abandon_active_turn(&session, generation, turn_id);
-                return;
-            }
-        }
-        drop(pending);
-        let _operation = session_lock.lock().await;
-        store.settle_timed_out_prompt(&session, generation, turn_id);
-    }
+fn spawn_agent_cleanup(
+    host: Arc<AcpHost>,
+    auth: Arc<AcpAuth>,
+    process: &AcpProcess,
+) -> tokio::task::JoinHandle<()> {
+    let watcher = process.close_watcher();
+    tokio::spawn(async move {
+        watcher.wait_closed().await;
+        auth.abort("agent process exited");
+        host.shutdown().await;
+    })
 }
 
 fn unsupported(detail: &str) -> BridgeError {
@@ -1346,24 +1195,51 @@ impl Backend for AcpClient {
             .filter(|directory| !directory.is_empty());
         let cwd = absolute_directory(directory)?;
         let (process, generation, initialize) = self.attached_with_initialize().await?;
-        let result = process
-            .request_with_timeout(
-                "session/new",
-                json!({ "cwd": cwd, "mcpServers": [] }),
-                self.timeouts.request,
-            )
-            .await
-            .map_err(Self::client_error)?;
-        let wire_session_id = parse_session_id(&result)?;
-        let initial_options = config_options_field(&result).filter(|options| !options.is_empty());
-        let initial_modes = legacy_modes_field(&result);
-        let now = jiff::Timestamp::now().as_millisecond();
-        let session_id = match self
-            .sessions
-            .insert(wire_session_id.clone(), cwd.clone(), generation, now)
-        {
-            Ok(session_id) => session_id,
-            Err(error) => {
+        let auth = self.auth_for_generation(generation).await?;
+        let mut check_status = initialize.auth_status_advertised();
+        loop {
+            if check_status && auth::status_unauthenticated(&process, self.timeouts.request).await {
+                auth::await_authentication(&auth, None, &cwd).await?;
+            }
+            check_status = false;
+            let result = process
+                .request_with_timeout(
+                    "session/new",
+                    json!({ "cwd": cwd, "mcpServers": [] }),
+                    self.timeouts.request,
+                )
+                .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(error) if auth::is_auth_required_error(&error) => {
+                    auth::await_authentication(&auth, None, &cwd).await?;
+                    continue;
+                }
+                Err(error) => return Err(Self::client_error(error)),
+            };
+            let wire_session_id = parse_session_id(&result)?;
+            let initial_options = config_options_field(&result).filter(|options| !options.is_empty());
+            let initial_modes = legacy_modes_field(&result);
+            let now = jiff::Timestamp::now().as_millisecond();
+            let session_id = match self
+                .sessions
+                .insert(wire_session_id.clone(), cwd.clone(), generation, now)
+            {
+                Ok(session_id) => session_id,
+                Err(error) => {
+                    let note = self
+                        .compensate_orphan_session(&process, &initialize, &wire_session_id)
+                        .await;
+                    return Err(match note {
+                        Some(note) => with_note(error, &note),
+                        None => error,
+                    });
+                }
+            };
+            if let Err(error) =
+                self.sessions
+                    .set_initial_surfaces(&session_id, initial_options, initial_modes)
+            {
                 let note = self
                     .compensate_orphan_session(&process, &initialize, &wire_session_id)
                     .await;
@@ -1372,32 +1248,20 @@ impl Backend for AcpClient {
                     None => error,
                 });
             }
-        };
-        if let Err(error) = self
-            .sessions
-            .set_initial_surfaces(&session_id, initial_options, initial_modes)
-        {
-            let note = self
-                .compensate_orphan_session(&process, &initialize, &wire_session_id)
-                .await;
-            return Err(match note {
-                Some(note) => with_note(error, &note),
-                None => error,
+            return Ok(Session {
+                id: session_id,
+                project_id: None,
+                agent: None,
+                title: None,
+                location: Some(json!({ "directory": cwd })),
+                cost: None,
+                time: Some(SessionTime {
+                    created: now,
+                    updated: now,
+                    archived: None,
+                }),
             });
         }
-        Ok(Session {
-            id: session_id,
-            project_id: None,
-            agent: None,
-            title: None,
-            location: Some(json!({ "directory": cwd })),
-            cost: None,
-            time: Some(SessionTime {
-                created: now,
-                updated: now,
-                archived: None,
-            }),
-        })
     }
 
     async fn list_sessions(&self, query: SessionListQuery) -> BridgeResult<SessionList> {
@@ -1566,12 +1430,12 @@ impl Backend for AcpClient {
         let session_lock = self.session_lock(session_id);
         let _operation = session_lock.lock().await;
         let (process, generation) = self.ensure_session_live(session_id).await?;
-        let host = {
-            let slot = self.attached.lock().await;
-            slot.as_ref()
-                .filter(|attached| attached.generation == generation)
-                .map(|attached| Arc::clone(&attached.host))
-        };
+        let (host, auth) = self.host_and_auth(generation).await?;
+        let directory = self
+            .sessions
+            .session_info(session_id)
+            .map(|info| info.directory)
+            .unwrap_or_default();
         let chosen_id = message_id
             .map(str::to_string)
             .unwrap_or_else(crate::backend::parsing::cola_message_id);
@@ -1594,10 +1458,32 @@ impl Backend for AcpClient {
             "sessionId": wire_session_id,
             "prompt": [{ "type": "text", "text": text }],
         });
+        let start = PromptStart {
+            store: Arc::clone(&self.sessions),
+            session_lock: Arc::clone(&session_lock),
+            session: session_id.to_string(),
+            generation,
+            turn_id,
+            wire_session_id: cancel_wire_session_id,
+            params,
+            origins: Arc::clone(&self.request_origins),
+            process: Arc::clone(&process),
+            host,
+            auth: Arc::clone(&auth),
+            directory,
+            timeouts: self.timeouts,
+            cancel_rx,
+        };
+        if auth.status_advertised() && auth::status_unauthenticated(&process, self.timeouts.request).await {
+            let (_request_id, baseline) = auth.register(session_id, &start.directory);
+            drop(_operation);
+            spawn_after_auth(start, baseline);
+            return Ok(());
+        }
         let pending = match process
             .start_request_with_origin(
                 "session/prompt",
-                params,
+                start.params.clone(),
                 Arc::clone(&self.request_origins),
                 session_id,
                 self.timeouts.request,
@@ -1617,21 +1503,86 @@ impl Backend for AcpClient {
             }
         };
         drop(_operation);
-        let waiter = PromptWaiter {
-            pending,
-            store: Arc::clone(&self.sessions),
-            session_lock,
-            session: session_id.to_string(),
-            generation,
-            turn_id,
-            wire_session_id: cancel_wire_session_id,
-            process,
-            host,
-            timeouts: self.timeouts,
-            cancel_rx,
-        };
-        tokio::spawn(waiter.run());
+        spawn_waiter(start, pending);
         Ok(())
+    }
+
+    async fn list_auth_requests(&self, directory: Option<&str>) -> BridgeResult<Vec<AuthRequest>> {
+        let slot = self.attached.lock().await;
+        let Some(attached) = slot.as_ref() else {
+            return Ok(Vec::new());
+        };
+        if !attached.process.is_alive().await {
+            return Ok(Vec::new());
+        }
+        Ok(attached.auth.list(directory))
+    }
+
+    async fn select_auth_method(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        method_id: &str,
+        directory: Option<&str>,
+    ) -> BridgeResult<Option<AuthRequest>> {
+        let Some((process, host, auth)) = self.auth_context().await else {
+            return Err(BridgeError::NotFound(format!(
+                "ACP auth request `{request_id}` is not pending"
+            )));
+        };
+        let snapshot = auth.snapshot(request_id).ok_or_else(|| {
+            BridgeError::NotFound(format!("ACP auth request `{request_id}` is not pending"))
+        })?;
+        if !snapshot.session_id.is_empty() && snapshot.session_id != session_id {
+            return Err(BridgeError::NotFound(format!(
+                "ACP auth request `{request_id}` does not belong to session `{session_id}`"
+            )));
+        }
+        let directory = directory
+            .map(str::to_string)
+            .or_else(|| auth.directory(request_id))
+            .unwrap_or_default();
+        let context = auth::AuthContext {
+            process: &process,
+            host: &host,
+            auth: &auth,
+            origins: Arc::clone(&self.request_origins),
+            timeout: self.timeouts.auth,
+        };
+        auth::authenticate_method(&context, request_id, method_id, &directory).await
+    }
+
+    async fn retry_auth(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        directory: Option<&str>,
+    ) -> BridgeResult<Option<AuthRequest>> {
+        let Some((process, host, auth)) = self.auth_context().await else {
+            return Err(BridgeError::NotFound(format!(
+                "ACP auth request `{request_id}` is not pending"
+            )));
+        };
+        let snapshot = auth.snapshot(request_id).ok_or_else(|| {
+            BridgeError::NotFound(format!("ACP auth request `{request_id}` is not pending"))
+        })?;
+        if !snapshot.session_id.is_empty() && snapshot.session_id != session_id {
+            return Err(BridgeError::NotFound(format!(
+                "ACP auth request `{request_id}` does not belong to session `{session_id}`"
+            )));
+        }
+        let directory = directory
+            .map(str::to_string)
+            .or_else(|| auth.directory(request_id))
+            .unwrap_or_default();
+        let context = auth::AuthContext {
+            process: &process,
+            host: &host,
+            auth: &auth,
+            origins: Arc::clone(&self.request_origins),
+            timeout: self.timeouts.auth,
+        };
+        auth::retry_authentication(&context, request_id, &directory).await
     }
 
     async fn reply_permission(

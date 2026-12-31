@@ -82,6 +82,14 @@ fn main() {
     let mut client_request_counter = 0u64;
     let mut client_request_terminal_id: Option<String> = None;
     let mut client_request_delay_ms = 0u64;
+    let mut auth_methods: Vec<String> = Vec::new();
+    let mut auth_status_state: Option<String> = None;
+    let mut authenticate_wait_for_client_request = false;
+    let mut authenticate_error: Option<String> = None;
+    let mut authenticate_delay_ms = 0u64;
+    let mut pending_authenticate: Option<String> = None;
+    let mut auth_required_method: Option<String> = None;
+    let mut auth_required_remaining: Option<u32> = None;
     let mut client_requests_parallel = false;
     let mut die_after_client_responses: Option<u64> = None;
     let mut die_after_client_responses_delay_ms = 0u64;
@@ -263,6 +271,21 @@ fn main() {
                 client_request_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
             }
             "--client-requests-parallel" => client_requests_parallel = true,
+            "--auth-method" => {
+                if let Some(method) = arguments.next() {
+                    auth_methods.push(method);
+                }
+            }
+            "--auth-status-state" => auth_status_state = arguments.next(),
+            "--authenticate-wait-for-client-request" => authenticate_wait_for_client_request = true,
+            "--authenticate-error" => authenticate_error = arguments.next(),
+            "--authenticate-delay-ms" => {
+                authenticate_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+            }
+            "--auth-required-method" => auth_required_method = arguments.next(),
+            "--auth-required-times" => {
+                auth_required_remaining = arguments.next().and_then(|value| value.parse().ok());
+            }
             "--die-after-client-responses" => {
                 die_after_client_responses = arguments.next().and_then(|value| value.parse().ok());
             }
@@ -321,6 +344,11 @@ fn main() {
     let config_modes_json = config_modes
         .as_ref()
         .map(|modes| format!(",\"modes\":{modes}"))
+        .unwrap_or_default();
+    let auth_methods_json = auth_methods.join(",");
+    let auth_capability_json = auth_status_state
+        .as_ref()
+        .map(|_| ",\"auth\":{\"status\":{}}".to_string())
         .unwrap_or_default();
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -439,6 +467,25 @@ fn main() {
                             }
                         }
                     }
+                }
+            }
+            if let Some(auth_id) = pending_authenticate.clone()
+                && client_request_pending.is_empty()
+                && client_request_next.is_none()
+            {
+                pending_authenticate = None;
+                if authenticate_delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(authenticate_delay_ms));
+                }
+                let response = match &authenticate_error {
+                    Some(message) => format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{auth_id},\"error\":{{\"code\":-32001,\"message\":\"{}\"}}}}",
+                        escape(message)
+                    ),
+                    None => format!("{{\"jsonrpc\":\"2.0\",\"id\":{auth_id},\"result\":{{}}}}"),
+                };
+                if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
+                    break;
                 }
             }
             continue;
@@ -670,7 +717,7 @@ fn main() {
                 None => {
                     let render = |pad: &str| {
                         format!(
-                            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":{protocol_version},\"agentCapabilities\":{{\"loadSession\":{load_session},\"promptCapabilities\":{{\"image\":false}},\"mcpCapabilities\":{{\"http\":false,\"sse\":false}},\"sessionCapabilities\":{{{session_capabilities_json}}}}},\"agentInfo\":{{\"name\":\"{}\",\"version\":\"{}\"}},\"authMethods\":[],\"pad\":\"{pad}\"}}}}",
+                            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":{protocol_version},\"agentCapabilities\":{{\"loadSession\":{load_session},\"promptCapabilities\":{{\"image\":false}},\"mcpCapabilities\":{{\"http\":false,\"sse\":false}},\"sessionCapabilities\":{{{session_capabilities_json}}}{auth_capability_json}}},\"agentInfo\":{{\"name\":\"{}\",\"version\":\"{}\"}},\"authMethods\":[{auth_methods_json}],\"pad\":\"{pad}\"}}}}",
                             escape(&agent_name),
                             escape(&agent_version)
                         )
@@ -682,6 +729,15 @@ fn main() {
                     }
                 }
             }
+        } else if auth_required_method.as_deref() == Some(method.as_str())
+            && auth_required_remaining.is_none_or(|remaining| remaining > 0)
+        {
+            if let Some(remaining) = auth_required_remaining.as_mut() {
+                *remaining -= 1;
+            }
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"Authentication required\"}}}}"
+            )
         } else if fail_method.as_deref() == Some(method.as_str())
             && fail_method_remaining.is_none_or(|remaining| remaining > 0)
         {
@@ -692,6 +748,33 @@ fn main() {
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"{}\"}}}}",
                 escape(&fail_message)
             )
+        } else if method == "auth/status" {
+            let state = auth_status_state
+                .clone()
+                .unwrap_or_else(|| "authenticated".to_string());
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"state\":\"{}\"}}}}",
+                escape(&state)
+            )
+        } else if method == "authenticate" {
+            if authenticate_wait_for_client_request
+                && client_request_trigger == "authenticate"
+                && !client_requests.is_empty()
+                && !client_request_pending.is_empty()
+            {
+                pending_authenticate = Some(id.to_string());
+                continue;
+            }
+            if authenticate_delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(authenticate_delay_ms));
+            }
+            match &authenticate_error {
+                Some(message) => format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32001,\"message\":\"{}\"}}}}",
+                    escape(message)
+                ),
+                None => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}"),
+            }
         } else if method == "session/new" {
             let session_id = match &fixed_session_id {
                 Some(id) => id.clone(),

@@ -678,3 +678,41 @@ definite non-delivery or rate-limit refusals leave the failed slot `Missing`
 (never reposted), and every later unsent slot becomes `Missing` rather than
 `InFlight`. Later clicks retry only missing pages. `/help` now describes
 `/settings` as spanning paginated cards.
+
+
+## Update (2026-12-31, ticket #1598): agent authentication and loopback fallback landed
+
+The staged client-capability declaration now also advertises `auth: {}`
+(agent-method authentication); `auth.terminal` stays unadvertised, and no
+logout or interactive auth-status screen is added:
+
+- `initialize` parses the agent's `authMethods` into neutral agent-type and
+  terminal-type methods. Only agent-type methods are ever passed to
+  `authenticate(methodId)`; a terminal-type method is rendered as instructions
+  only and is refused before any wire call.
+- An `auth_required` error (`-32000` with the authentication-required message)
+  from `session/new` or `session/prompt`, or an advertised `auth/status`
+  reporting `unauthenticated`, registers a connection-scoped pending auth
+  surface and waits for authentication. A successful `authenticate` resolves
+  the surface and retries/continues the pending operation: `session/new` creates
+  the Session and the original bridge flow maps it; `session/prompt` resends
+  the prompt and the active Turn continues. `authenticate` failure keeps the
+  card with its reason and a retry; retry re-runs the selected agent method (or
+  after a loopback/timeout fallback resolves and retries the pending operation
+  so an external host login can take effect).
+- The auth card is standalone and routes to the originating Chat: a prompt auth
+  surface routes through its Session mapping, while a `session/new` surface has
+  no Session yet and routes through the directory's newest mapped or Pending
+  Chat/Topic (falling back to the Host main conversation only when no mapping
+  exists). Only agent-type methods appear as buttons; terminal-type methods
+  render as instructions only. Existing cards and commands are unchanged.
+- URL elicitations raised while `authenticate` is in flight render on the
+  existing URL consent card (request-scoped to the initiating Session, or
+  directory-scoped for `session/new`); a loopback target (`localhost`,
+  `127.0.0.1`, `::1`) is intercepted before a consent card exists, the agent's
+  elicitation is answered `cancel`, and the auth card shows host/external-login
+  fallback guidance with retry and never reports success. An `authenticate`
+  timeout (the per-client `auth` budget, default five minutes) shows the same
+  fallback guidance with retry. cola introduces no proxy or tunnel for loopback
+  URLs. Process death aborts pending auth waiters instead of leaving the
+  pending operation hanging.

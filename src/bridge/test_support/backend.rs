@@ -40,6 +40,9 @@ pub(crate) struct ThreadSettingsUpdateCall {
     pub directory: Option<String>,
 }
 
+/// One `select_auth_method` / `retry_auth` call recorded by the mock.
+pub(crate) type AuthReplyRecord = (String, String, Option<String>);
+
 /// One `set_session_config_option` call recorded by the mock.
 pub(crate) type SetConfigOptionCall = (
     String,
@@ -232,6 +235,20 @@ pub struct MockBackend {
     /// [`Self::ask_question_in`] so the same form is not listed in every
     /// directory.
     pub questions: Vec<crate::backend::types::QuestionRequest>,
+    /// Pending auth surfaces served by `list_auth_requests` (ADR-0147).
+    pub auth_requests: Arc<tokio::sync::Mutex<Vec<crate::backend::types::AuthRequest>>>,
+    /// Every `select_auth_method` / `retry_auth` call: `(action, request_id,
+    /// method_id)` where action is `"select"` or `"retry"`.
+    pub auth_replies: Arc<tokio::sync::Mutex<Vec<AuthReplyRecord>>>,
+    /// When set, `select_auth_method` records the failure on the request and
+    /// keeps it pending instead of resolving it.
+    pub auth_select_failure: Arc<tokio::sync::Mutex<Option<String>>>,
+    /// When set, `select_auth_method` records a fallback on the request.
+    pub auth_select_fallback: Arc<tokio::sync::Mutex<Option<crate::backend::types::AuthFallback>>>,
+    /// Number of initial auth reply calls to fail with a transport error.
+    pub fail_auth_reply_count: Arc<std::sync::atomic::AtomicUsize>,
+    /// When true, auth reply calls report the request as already gone (404).
+    pub auth_reply_not_found: bool,
     /// Directory → pending questions, served instead of [`Self::questions`]
     /// for that directory. The real V2 list is location-scoped; this is what
     /// lets a pooled/shared-connection test prove two directories see their
@@ -850,6 +867,12 @@ impl MockBackend {
             hang_transcripts: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
             fail_transcript_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             questions: Vec::new(),
+            auth_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            auth_replies: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            auth_select_failure: Arc::new(tokio::sync::Mutex::new(None)),
+            auth_select_fallback: Arc::new(tokio::sync::Mutex::new(None)),
+            fail_auth_reply_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            auth_reply_not_found: false,
             questions_by_directory: std::collections::HashMap::new(),
             mcp_statuses: None,
             fail_mcp_statuses: Arc::new(std::sync::atomic::AtomicBool::new(false)),

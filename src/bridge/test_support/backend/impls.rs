@@ -1010,6 +1010,123 @@ impl crate::backend::Backend for MockBackend {
             || crate::backend::parsing::is_cola_message_id(message_id)
     }
 
+    async fn list_auth_requests(
+        &self,
+        _directory: Option<&str>,
+    ) -> crate::error::Result<Vec<crate::backend::types::AuthRequest>> {
+        Ok(self.auth_requests.lock().await.clone())
+    }
+
+    async fn select_auth_method(
+        &self,
+        _session_id: &str,
+        request_id: &str,
+        method_id: &str,
+        _directory: Option<&str>,
+    ) -> crate::error::Result<Option<crate::backend::types::AuthRequest>> {
+        self.auth_replies.lock().await.push((
+            "select".to_string(),
+            request_id.to_string(),
+            Some(method_id.to_string()),
+        ));
+        if self
+            .fail_auth_reply_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            self.fail_auth_reply_count
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(crate::error::BridgeError::OpenCode(
+                "simulated auth failure".into(),
+            ));
+        }
+        if self.auth_reply_not_found {
+            return Err(crate::error::BridgeError::NotFound(request_id.to_string()));
+        }
+        let mut requests = self.auth_requests.lock().await;
+        let Some(index) = requests.iter().position(|req| req.id == request_id) else {
+            return Err(crate::error::BridgeError::NotFound(request_id.to_string()));
+        };
+        let Some(method) = requests[index]
+            .methods
+            .iter()
+            .find(|method| method.id == method_id)
+        else {
+            return Err(crate::error::BridgeError::Client {
+                client: "acp",
+                detail: format!("unknown auth method `{method_id}`"),
+            });
+        };
+        if method.kind != crate::backend::types::AuthMethodKind::Agent {
+            return Err(crate::error::BridgeError::Client {
+                client: "acp",
+                detail: format!("terminal auth method `{method_id}` cannot be invoked"),
+            });
+        }
+        if let Some(reason) = self.auth_select_failure.lock().await.clone() {
+            let request = &mut requests[index];
+            request.failure = Some(reason);
+            request.fallback = None;
+            request.retryable = true;
+            return Ok(Some(request.clone()));
+        }
+        if let Some(fallback) = *self.auth_select_fallback.lock().await {
+            let request = &mut requests[index];
+            request.fallback = Some(fallback);
+            request.failure = None;
+            request.retryable = true;
+            return Ok(Some(request.clone()));
+        }
+        requests.remove(index);
+        Ok(None)
+    }
+
+    async fn retry_auth(
+        &self,
+        _session_id: &str,
+        request_id: &str,
+        _directory: Option<&str>,
+    ) -> crate::error::Result<Option<crate::backend::types::AuthRequest>> {
+        self.auth_replies
+            .lock()
+            .await
+            .push(("retry".to_string(), request_id.to_string(), None));
+        if self
+            .fail_auth_reply_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            self.fail_auth_reply_count
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(crate::error::BridgeError::OpenCode(
+                "simulated auth failure".into(),
+            ));
+        }
+        if self.auth_reply_not_found {
+            return Err(crate::error::BridgeError::NotFound(request_id.to_string()));
+        }
+        let mut requests = self.auth_requests.lock().await;
+        let Some(index) = requests.iter().position(|req| req.id == request_id) else {
+            return Err(crate::error::BridgeError::NotFound(request_id.to_string()));
+        };
+        if let Some(reason) = self.auth_select_failure.lock().await.clone() {
+            let request = &mut requests[index];
+            request.failure = Some(reason);
+            request.fallback = None;
+            request.retryable = true;
+            return Ok(Some(request.clone()));
+        }
+        if let Some(fallback) = *self.auth_select_fallback.lock().await {
+            let request = &mut requests[index];
+            request.fallback = Some(fallback);
+            request.failure = None;
+            request.retryable = true;
+            return Ok(Some(request.clone()));
+        }
+        requests.remove(index);
+        Ok(None)
+    }
+
     async fn reply_question(
         &self,
         session_id: &str,

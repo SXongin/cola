@@ -39,6 +39,7 @@ use crate::bridge::core::SharedCore;
 use crate::bridge::handler::{App, CardActionResult};
 
 mod agent;
+mod auth;
 mod autoaccept;
 mod cleanup;
 mod client_select;
@@ -186,6 +187,12 @@ pub(crate) const VERBS: &[Entry] = &[
         op: None,
         gate: Gate::Always,
         run: question::run,
+    },
+    Entry {
+        action: crate::feishu::card::auth::AUTH_ACTION,
+        op: None,
+        gate: Gate::Always,
+        run: auth::run,
     },
     // ADR-0120 retired Retry in favour of Continue. The `retry` entry stays
     // as the pre-upgrade callback's answer: a card persisted before the

@@ -21,6 +21,7 @@
 //! Callers name the owning module (`request::flow::…`, `request::kind::…`,
 //! `request::delivery::…`); the submodules are the API, not a re-export shim.
 
+pub(crate) mod auth;
 pub(crate) mod companion;
 pub(crate) mod delivery;
 pub(crate) mod flow;

@@ -49,6 +49,7 @@ pub(super) const DEFER_PIN_RELEASE_TIMEOUT_MS: u64 = 300;
 pub enum InteractionKind {
     Permission,
     Question,
+    Auth,
 }
 
 /// A pending request surfaced by a poll loop before it becomes a card. Carries
@@ -57,6 +58,7 @@ pub enum InteractionKind {
 pub enum PendingRequest {
     Permission(crate::backend::types::PermissionRequest),
     Question(crate::backend::types::QuestionRequest),
+    Auth(crate::backend::types::AuthRequest),
 }
 
 impl PendingRequest {
@@ -64,6 +66,7 @@ impl PendingRequest {
         match self {
             PendingRequest::Permission(p) => &p.request_id,
             PendingRequest::Question(q) => &q.id,
+            PendingRequest::Auth(a) => &a.id,
         }
     }
 
@@ -71,6 +74,7 @@ impl PendingRequest {
         match self {
             PendingRequest::Permission(p) => p.session_id.as_deref().unwrap_or(""),
             PendingRequest::Question(q) => &q.session_id,
+            PendingRequest::Auth(a) => &a.session_id,
         }
     }
 
@@ -79,6 +83,7 @@ impl PendingRequest {
         match self {
             PendingRequest::Permission(_) => InteractionKind::Permission,
             PendingRequest::Question(_) => InteractionKind::Question,
+            PendingRequest::Auth(_) => InteractionKind::Auth,
         }
     }
 
@@ -88,6 +93,7 @@ impl PendingRequest {
         match self {
             PendingRequest::Permission(_) => false,
             PendingRequest::Question(q) => q.is_location(),
+            PendingRequest::Auth(_) => false,
         }
     }
 
@@ -96,6 +102,7 @@ impl PendingRequest {
         match self {
             PendingRequest::Permission(_) => false,
             PendingRequest::Question(q) => q.is_request(),
+            PendingRequest::Auth(_) => false,
         }
     }
 
@@ -104,13 +111,17 @@ impl PendingRequest {
         match self {
             PendingRequest::Permission(_) => false,
             PendingRequest::Question(q) => q.is_url(),
+            PendingRequest::Auth(_) => false,
         }
     }
 
     /// Whether this request has no Session to inline on or track liveness for:
-    /// a Location Form, or a request-scoped elicitation whose initiator is unknown.
+    /// a Location Form, a directory-scoped auth request, or a request-scoped
+    /// elicitation whose initiator is unknown.
     pub fn is_addressless(&self) -> bool {
-        self.is_location() || (self.is_request() && self.session_id().is_empty())
+        self.is_location()
+            || self.is_directory_scoped()
+            || (self.is_request() && self.session_id().is_empty())
     }
 }
 
@@ -443,7 +454,7 @@ impl RequestKind for PermissionKind {
                 let companion = flow.companion_for(req);
                 describe_permission_for(p, companion.as_ref())
             }
-            PendingRequest::Question(_) => String::new(),
+            PendingRequest::Question(_) | PendingRequest::Auth(_) => String::new(),
         }
     }
 
@@ -1414,7 +1425,7 @@ impl RequestKind for QuestionKind {
                 crate::feishu::card::question::url_elicitation_summary(q)
             }
             PendingRequest::Question(q) => crate::feishu::card::question::question_summary(&q.questions),
-            PendingRequest::Permission(_) => String::new(),
+            PendingRequest::Auth(_) | PendingRequest::Permission(_) => String::new(),
         }
     }
 

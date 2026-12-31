@@ -1574,6 +1574,24 @@ impl SessionStore {
             .map(|e| e.directory.clone())
     }
 
+    /// The newest mapped (or Pending) Chat/Topic for `directory`, used to route
+    /// a directory-scoped auth card to its originating Chat before any Session
+    /// is mapped. Mapped entries win over pendings; entries are newest-first.
+    pub fn newest_thread_for_directory(&self, directory: &str) -> Option<ThreadKey> {
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| entry.client_id == self.client_id && same_directory(&entry.directory, directory))
+        {
+            return Some(entry.thread_key.clone());
+        }
+        self.pending
+            .iter()
+            .rev()
+            .find(|pending| same_directory(&pending.directory, directory))
+            .map(|pending| pending.thread_key.clone())
+    }
+
     /// Unique session directories, used by the permission poller to check every
     /// instance the bot has created sessions in.
     pub fn directories(&self) -> Vec<String> {
@@ -1581,6 +1599,18 @@ impl SessionStore {
         for e in self.entries.iter().filter(|e| e.client_id == self.client_id) {
             if !dirs.contains(&e.directory) {
                 dirs.push(e.directory.clone());
+            }
+        }
+        dirs
+    }
+
+    /// Unique directories holding a Pending Session, so an auth poll can find a
+    /// directory-scoped `session/new` auth surface before the Session is mapped.
+    pub fn pending_directories(&self) -> Vec<String> {
+        let mut dirs: Vec<String> = Vec::new();
+        for pending in self.pending.iter() {
+            if !dirs.contains(&pending.directory) {
+                dirs.push(pending.directory.clone());
             }
         }
         dirs

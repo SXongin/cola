@@ -107,6 +107,9 @@ pub struct SharedCore {
     /// Question flow: owns `sent_cards` + the question kind's request/partial
     /// state, polls pending questions, and handles the "question" card action.
     pub question: Arc<crate::bridge::request::flow::RequestFlow>,
+    /// Authentication flow: polls ACP pending auth surfaces and handles the
+    /// "auth" card action (ADR-0147, #1598).
+    pub auth: Arc<crate::bridge::request::flow::RequestFlow>,
     /// External-message flow: owns `last_user_msg_epoch`, notifies Feishu when
     /// another shared-store client posts while cola is idle, and arms the
     /// external-reply renderers — including the follow a busy Session Card read
@@ -385,6 +388,7 @@ fn request_flows(
 ) -> (
     Arc<crate::bridge::request::flow::RequestFlow>,
     Arc<crate::bridge::request::flow::RequestFlow>,
+    Arc<crate::bridge::request::flow::RequestFlow>,
 ) {
     let flow = |kind: Box<dyn crate::bridge::request::kind::RequestKind>| {
         Arc::new(crate::bridge::request::flow::RequestFlow::new(
@@ -395,6 +399,7 @@ fn request_flows(
     (
         flow(Box::new(crate::bridge::request::kind::PermissionKind)),
         flow(Box::new(crate::bridge::request::kind::QuestionKind)),
+        flow(Box::new(crate::bridge::request::auth::AuthKind)),
     )
 }
 
@@ -478,7 +483,7 @@ impl SharedCore {
         tasks.attach_chains(Arc::clone(&chains));
         // The notice rules the external flow's settle path reads.
         let notice_rules = boot_notice_rules(cfg, &long_task_notice_ms, &completion_notice_delay_ms);
-        let (permission, question) = request_flows(&surfaces);
+        let (permission, question, auth) = request_flows(&surfaces);
         Ok(Self {
             sessions: Arc::new(Mutex::new(session_store)),
             cards: crate::bridge::handles::card_map::CardMap::new(),
@@ -487,6 +492,7 @@ impl SharedCore {
             tasks,
             permission,
             question,
+            auth,
             external: Arc::new(crate::bridge::external::ExternalFlow::new(notice_rules)),
             answered_requests: Arc::new(Mutex::new(HashSet::new())),
             settling_requests: Arc::new(Mutex::new(HashMap::new())),
@@ -700,6 +706,7 @@ impl SharedCore {
         crate::bridge::handles::RequestsHandle {
             permission: Arc::clone(&self.permission),
             question: Arc::clone(&self.question),
+            auth: Arc::clone(&self.auth),
             answered_requests: Arc::clone(&self.answered_requests),
             settling_requests: Arc::clone(&self.settling_requests),
         }

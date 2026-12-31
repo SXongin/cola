@@ -151,7 +151,9 @@ pub(super) async fn list_question_pending(
     let questions = questions.await?;
     Ok(questions
         .into_iter()
-        .filter(|question| mode.accepts(question) && (!request_only || question.is_request()))
+        .filter(|question| {
+            mode.accepts(question) && (!request_only || question.is_request() || question.is_directory())
+        })
         .map(PendingRequest::Question)
         .collect())
 }
@@ -179,6 +181,13 @@ pub(super) async fn list_pending_requests(
     if !dir.is_empty() {
         let backend = handles.backend.clone().for_directory(dir);
         return kind.list(&backend).await;
+    }
+    if kind.interaction_kind() == InteractionKind::Auth {
+        return handles
+            .backend
+            .list_auth_requests(None)
+            .await
+            .map(|requests| requests.into_iter().map(PendingRequest::Auth).collect());
     }
     if kind.interaction_kind() != InteractionKind::Question {
         return Ok(Vec::new());

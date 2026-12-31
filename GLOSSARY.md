@@ -540,6 +540,10 @@ _Avoid_: Question (that is the model's prompt), permission (that is a tool's acc
 A structured input request an **ACP Agent** raises over the connection (`elicitation/create`): a form takes the ordinary **Question** path (including secret-format string fields collected via Feishu's masked password input with post-submit redaction, never decline-only), a URL request renders a consent card naming the full host and URL and exposes the link on accept, and a request-scoped one with no **Session** routes to the Chat that initiated the operation, else the Host's main conversation. Distinct from an **Elicitation**, which is an MCP server's request (ADR-0147).
 _Avoid_: Elicitation (bare — that is the MCP server's request)
 
+**ACP Authentication**:
+An agent-method login request an **ACP Agent** raises through an `auth_required` error or an unauthenticated `auth/status`: cola posts an auth card in the originating Chat listing only agent-type `authMethods` as clickable methods, calls `authenticate(methodId)` on a click, and retries the pending operation on success. Terminal-type methods render as instructions only and are never invoked; loopback URLs or an auth timeout show host/external-login fallback guidance with retry and never report success, with no proxy or tunnel. No logout or interactive auth-status screen is part of the surface (ADR-0147).
+_Avoid_: login screen, auth-status screen, logout, auth terminal
+
 **Location Form** (目录级输入请求):
 An **Elicitation** whose MCP connection belongs to a directory rather than to a Session, so no Session — and no **Turn** — owns it. It carries no requester: its answer speaks for every Session using that directory — or, for a caller-less form on a shared connection, for every directory holding it (ADR-0103).
 _Avoid_: Session-less question, global form (the wire sentinel, not the concept)

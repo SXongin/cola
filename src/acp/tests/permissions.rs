@@ -851,6 +851,7 @@ async fn prompt_timeout_cancels_pending_permission_and_sends_session_cancel() {
         request: Duration::from_millis(500),
         prompt: Duration::from_millis(300),
         cancel_grace: Duration::from_millis(500),
+        auth: std::time::Duration::from_secs(5),
     });
     let session = create_session(&client, &project.to_string_lossy()).await;
     let (reached, release) = arm_permission_gate(&client).await;

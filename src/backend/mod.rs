@@ -14,6 +14,7 @@
 //! OpenCode HTTP adapter and the test mock implement them. The DTOs the trait
 //! speaks live in [`types`], beside it (spec #860, #870).
 
+pub mod auth;
 pub mod config_option;
 pub mod diff_html;
 pub mod file_content;
@@ -49,10 +50,10 @@ use async_trait::async_trait;
 use crate::error::Result;
 
 use types::{
-    AgentInfo, CreateSessionInput, FormAnswer, McpServerStatus, ModelInfo, ModelSurface, ModelSurfaceQuery,
-    PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session, SessionCapabilities,
-    SessionInfo, SessionList, SessionListQuery, SessionSelection, SessionStatus, ThreadSettings,
-    ThreadSettingsPatch,
+    AgentInfo, AuthRequest, CreateSessionInput, FormAnswer, McpServerStatus, ModelInfo, ModelSurface,
+    ModelSurfaceQuery, PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session,
+    SessionCapabilities, SessionInfo, SessionList, SessionListQuery, SessionSelection, SessionStatus,
+    ThreadSettings, ThreadSettingsPatch,
 };
 
 /// One skill a caller attaches to a prompt (spec #652): a small generation-neutral
@@ -117,6 +118,36 @@ pub trait DirectoryBackend: Send + Sync {
     /// `cancel` elicitation action). Defaults to the client's reject path.
     async fn cancel_question(&self, session_id: &str, request_id: &str) -> Result<()> {
         self.reject_question(session_id, request_id).await
+    }
+
+    /// List pending authentication surfaces for this directory (ADR-0147).
+    /// Clients without protocol auth return an empty list (not applicable).
+    async fn list_auth_requests(&self) -> Result<Vec<AuthRequest>> {
+        Ok(Vec::new())
+    }
+
+    /// Pick one agent-type auth method on an auth card and run
+    /// `authenticate(methodId)`. `Ok(None)` means authentication succeeded and
+    /// the pending operation continues; `Ok(Some(updated))` keeps the card with
+    /// failure/fallback state.
+    async fn select_auth_method(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        method_id: &str,
+    ) -> Result<Option<AuthRequest>> {
+        let _ = (session_id, request_id, method_id);
+        Err(crate::error::BridgeError::OpenCode(
+            "authentication is not supported by this client".into(),
+        ))
+    }
+
+    /// Retry an auth surface after a failure, loopback fallback or timeout.
+    async fn retry_auth(&self, session_id: &str, request_id: &str) -> Result<Option<AuthRequest>> {
+        let _ = (session_id, request_id);
+        Err(crate::error::BridgeError::OpenCode(
+            "authentication is not supported by this client".into(),
+        ))
     }
 
     /// Answer a directory-owned **Location Form** (ADR-0103): no Session owns
@@ -185,6 +216,27 @@ impl DirectoryBackend for BackendDirectory {
     async fn cancel_question(&self, session_id: &str, request_id: &str) -> Result<()> {
         self.backend
             .cancel_question(session_id, request_id, Some(&self.directory))
+            .await
+    }
+
+    async fn list_auth_requests(&self) -> Result<Vec<AuthRequest>> {
+        self.backend.list_auth_requests(Some(&self.directory)).await
+    }
+
+    async fn select_auth_method(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        method_id: &str,
+    ) -> Result<Option<AuthRequest>> {
+        self.backend
+            .select_auth_method(session_id, request_id, method_id, Some(&self.directory))
+            .await
+    }
+
+    async fn retry_auth(&self, session_id: &str, request_id: &str) -> Result<Option<AuthRequest>> {
+        self.backend
+            .retry_auth(session_id, request_id, Some(&self.directory))
             .await
     }
 
@@ -1047,6 +1099,43 @@ pub trait Backend: ServerLifecycle + Send + Sync {
         directory: Option<&str>,
     ) -> Result<()> {
         self.reject_question(session_id, request_id, directory).await
+    }
+
+    /// List pending authentication surfaces for one directory (ADR-0147). The
+    /// default answers an empty list: a client without protocol authentication
+    /// has no auth surface, never a failed read.
+    async fn list_auth_requests(&self, _directory: Option<&str>) -> Result<Vec<AuthRequest>> {
+        Ok(Vec::new())
+    }
+
+    /// Run `authenticate(methodId)` for one pending auth request. `method_id`
+    /// must be one of that request's agent-type methods; a terminal method is
+    /// refused before any wire call. `Ok(None)` resolves the auth surface and
+    /// continues the pending operation; `Ok(Some(updated))` renders the
+    /// failure/fallback state.
+    async fn select_auth_method(
+        &self,
+        _session_id: &str,
+        _request_id: &str,
+        _method_id: &str,
+        _directory: Option<&str>,
+    ) -> Result<Option<AuthRequest>> {
+        Err(crate::error::BridgeError::OpenCode(
+            "authentication is not supported by this client".into(),
+        ))
+    }
+
+    /// Retry a pending auth surface after failure, loopback fallback or
+    /// timeout. The default is unsupported, matching [`Self::select_auth_method`].
+    async fn retry_auth(
+        &self,
+        _session_id: &str,
+        _request_id: &str,
+        _directory: Option<&str>,
+    ) -> Result<Option<AuthRequest>> {
+        Err(crate::error::BridgeError::OpenCode(
+            "authentication is not supported by this client".into(),
+        ))
     }
 
     /// Answer a directory-owned **Location Form** (ADR-0103) — an MCP

@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde_json::json;
 
 mod agent;
+mod auth;
 mod bridge;
 mod config;
 mod elicitation;
@@ -102,8 +103,8 @@ async fn initialize_sends_protocol_version_client_info_and_staged_capabilities()
         params["clientInfo"]["version"],
         json!(crate::version::release_version())
     );
-    // ADR-0147 Update (2026-12-31, #1597): the staged declaration adds the
-    // boolean Session Config Option capability to plan/compaction.
+    // ADR-0147 Update (2026-12-31, #1598): the staged declaration adds
+    // agent-method authentication; auth.terminal stays unadvertised.
     let caps = &params["clientCapabilities"];
     assert_eq!(
         caps,
@@ -113,14 +114,17 @@ async fn initialize_sends_protocol_version_client_info_and_staged_capabilities()
             "plan": {},
             "session": { "compaction": {}, "configOptions": { "boolean": {} } },
             "elicitation": { "form": {}, "url": {} },
+            "auth": {},
         })
     );
-    for unhandled in ["subagents", "auth"] {
-        assert!(
-            caps.get(unhandled).is_none(),
-            "unimplemented capability `{unhandled}` must not be advertised: {caps}"
-        );
-    }
+    assert!(
+        caps["auth"].get("terminal").is_none(),
+        "auth.terminal must not be advertised: {caps}"
+    );
+    assert!(
+        caps.get("subagents").is_none(),
+        "unimplemented capability `subagents` must not be advertised: {caps}"
+    );
 
     let starts = fake.starts();
     assert_eq!(starts.len(), 1);
