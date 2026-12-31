@@ -13,7 +13,10 @@ use crate::backend::{
 use crate::error::{BridgeError, Result as BridgeResult};
 
 use super::super::plan::PlanBook;
-use super::{AcpSession, AcpSessionStore, PersistedAcpSession, StoreState, allocate_neutral};
+use super::{
+    AcpSession, AcpSessionStore, PersistedAcpSession, RemovedAcpSession, StoreState, allocate_neutral,
+    missing_session_record_error,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum ChildWorkState {
@@ -193,6 +196,77 @@ impl ChildSession {
     }
 }
 
+struct ChildSessionSnapshot {
+    title: Option<String>,
+    cwd: String,
+    generation: u64,
+    updated_ms: i64,
+    last_time_ms: i64,
+    lost: Option<String>,
+    child: Option<ChildSession>,
+}
+
+pub(super) struct ChildUpdate {
+    pub(super) changed: bool,
+    undo: Option<ChildUpdateUndo>,
+}
+
+struct ChildUpdateUndo {
+    child_id: String,
+    created: bool,
+    snapshot: Option<ChildSessionSnapshot>,
+    inserted_route: Option<(u64, String)>,
+    removed_route: Option<((u64, String), String)>,
+    old_persisted: Option<PersistedAcpSession>,
+}
+
+fn no_child_update() -> ChildUpdate {
+    ChildUpdate {
+        changed: false,
+        undo: None,
+    }
+}
+
+impl ChildUpdate {
+    pub(super) fn rollback(self, state: &mut StoreState, client_id: &str) {
+        let Some(undo) = self.undo else {
+            return;
+        };
+        if undo.created {
+            state.sessions.remove(&undo.child_id);
+            if let Some(key) = undo.inserted_route {
+                state.routes.remove(&key);
+            }
+        } else {
+            if let Some(snapshot) = undo.snapshot
+                && let Some(session) = state.sessions.get_mut(&undo.child_id)
+            {
+                session.title = snapshot.title;
+                session.cwd = snapshot.cwd;
+                session.generation = snapshot.generation;
+                session.updated_ms = snapshot.updated_ms;
+                session.last_time_ms = snapshot.last_time_ms;
+                session.lost = snapshot.lost;
+                session.child = snapshot.child;
+            }
+            if let Some(key) = undo.inserted_route {
+                state.routes.remove(&key);
+            }
+            if let Some((key, neutral)) = undo.removed_route {
+                state.routes.insert(key, neutral);
+            }
+        }
+        match undo.old_persisted {
+            Some(record) => {
+                state.persisted.insert(client_id, &undo.child_id, record);
+            }
+            None => {
+                state.persisted.remove(client_id, &undo.child_id);
+            }
+        }
+    }
+}
+
 impl AcpSessionStore {
     pub(crate) fn child_status(
         &self,
@@ -223,11 +297,43 @@ impl AcpSessionStore {
         effective_workspace(&state, session_id)
     }
 
-    pub(crate) fn child_cancel_target(&self, session_id: &str) -> Option<(String, u64, bool)> {
+    pub(crate) fn child_cancel_target(&self, session_id: &str) -> Option<(String, u64, bool, bool)> {
         let state = self.state.lock().expect("acp sessions");
         let session = state.sessions.get(session_id)?;
         let child = session.child.as_ref()?;
-        Some((session.wire_id.clone(), session.generation, child.cancel))
+        let live = matches!(
+            child.state,
+            ChildWorkState::Running | ChildWorkState::RequiresAction
+        );
+        Some((session.wire_id.clone(), session.generation, child.cancel, live))
+    }
+
+    /// Locally record the cancelled outcome after a child `session/cancel` was
+    /// sent, so the run does not remain live if the agent emits no follow-up
+    /// `subagent_update`.
+    pub(crate) fn mark_child_cancelled_locally(&self, session_id: &str) -> bool {
+        let mut state = self.state.lock().expect("acp sessions");
+        let stamp = advance_clock(&mut state);
+        let Some(session) = state.sessions.get_mut(session_id) else {
+            return false;
+        };
+        let Some(child) = session.child.as_mut() else {
+            return false;
+        };
+        if !matches!(
+            child.state,
+            ChildWorkState::Running | ChildWorkState::RequiresAction
+        ) {
+            return false;
+        }
+        child.state = ChildWorkState::Idle {
+            stop_reason: Some("cancelled".to_string()),
+            error: None,
+        };
+        child.state_at = Some(stamp);
+        session.updated_ms = session.updated_ms.max(stamp);
+        session.last_time_ms = session.last_time_ms.max(stamp);
+        true
     }
 
     pub(crate) fn mark_generation_disconnected(&self, generation: u64) {
@@ -351,41 +457,262 @@ impl AcpSessionStore {
         Ok(ChildEvidence::Unfinished)
     }
 
+    pub(crate) fn fail_load(&self, session_id: &str, generation: u64) -> BridgeResult<()> {
+        let mut state = self.state.lock().expect("acp sessions");
+        let generation_matches = state
+            .sessions
+            .get(session_id)
+            .is_some_and(|session| session.generation == generation);
+        if !generation_matches {
+            state.routes.retain(|(route_generation, _), neutral| {
+                !(*route_generation == generation && neutral == session_id)
+            });
+            return Ok(());
+        }
+        let descendants = descendant_ids(&state, session_id);
+        let descendant_set: HashSet<String> = descendants.iter().cloned().collect();
+        let mut persisted = state.persisted.clone();
+        for id in &descendant_set {
+            persisted.remove(&self.client_id, id);
+        }
+        if !descendant_set.is_empty() {
+            self.persist_records(&persisted)?;
+        }
+        if !descendant_set.is_empty() {
+            state.sessions.retain(|id, _| !descendant_set.contains(id));
+            state
+                .routes
+                .retain(|_, neutral| !descendant_set.contains(neutral));
+        }
+        if let Some(session) = state.sessions.get_mut(session_id) {
+            session.loading = false;
+            session.reset_transcript();
+            session.generation = 0;
+            session.status = SessionStatus::Idle;
+            session.active_turn = None;
+            session.cancel_tx = None;
+            session.restored = true;
+        }
+        state.routes.retain(|(route_generation, _), neutral| {
+            !(*route_generation == generation && neutral == session_id)
+        });
+        state.persisted = persisted;
+        Ok(())
+    }
+
+    pub(crate) fn mark_detached(&self, session_id: &str, generation: u64) -> BridgeResult<()> {
+        let mut state = self.state.lock().expect("acp sessions");
+        let route_bound = state.sessions.get(session_id).is_some_and(|session| {
+            session.generation == generation
+                || state
+                    .routes
+                    .get(&(generation, session.wire_id.clone()))
+                    .is_some_and(|neutral| neutral == session_id)
+        });
+        if !route_bound {
+            return Ok(());
+        }
+        let descendants = descendant_ids(&state, session_id);
+        let descendant_set: HashSet<String> = descendants.iter().cloned().collect();
+        let mut persisted = state.persisted.clone();
+        for id in &descendant_set {
+            persisted.remove(&self.client_id, id);
+        }
+        if !descendant_set.is_empty() {
+            self.persist_records(&persisted)?;
+        }
+        if !descendant_set.is_empty() {
+            state.sessions.retain(|id, _| !descendant_set.contains(id));
+            state
+                .routes
+                .retain(|_, neutral| !descendant_set.contains(neutral));
+        }
+        let Some(session) = state.sessions.get_mut(session_id) else {
+            state.persisted = persisted;
+            return Ok(());
+        };
+        session.generation = 0;
+        session.status = SessionStatus::Idle;
+        session.active_turn = None;
+        session.cancel_tx = None;
+        session.active_assistant = None;
+        session.active_external_user = None;
+        state.routes.retain(|(route_generation, _), neutral| {
+            !(*route_generation == generation && neutral == session_id)
+        });
+        state.persisted = persisted;
+        Ok(())
+    }
+
+    pub(crate) fn prepare_remove(&self, session_id: &str) -> BridgeResult<RemovedAcpSession> {
+        let mut state = self.state.lock().expect("acp sessions");
+        if !state.sessions.contains_key(session_id) {
+            return Err(missing_session_record_error(session_id));
+        }
+        let mut ids = vec![session_id.to_string()];
+        ids.extend(descendant_ids(&state, session_id));
+        let id_set: HashSet<String> = ids.iter().cloned().collect();
+        let mut persisted = state.persisted.clone();
+        let mut records = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let record = persisted
+                .get(&self.client_id, id)
+                .cloned()
+                .or_else(|| state.sessions.get(id).map(PersistedAcpSession::from_session));
+            if record.is_some() {
+                persisted.remove(&self.client_id, id);
+            }
+            records.push((id.clone(), record));
+        }
+        self.persist_records(&persisted)?;
+        let routes: Vec<((u64, String), String)> = state
+            .routes
+            .iter()
+            .filter(|(_, neutral)| id_set.contains(neutral.as_str()))
+            .map(|(key, neutral)| (key.clone(), neutral.clone()))
+            .collect();
+        let mut sessions = Vec::with_capacity(ids.len());
+        for id in &ids {
+            if let Some(removed) = state.sessions.remove(id) {
+                sessions.push(removed);
+            }
+        }
+        state
+            .routes
+            .retain(|_, neutral| !id_set.contains(neutral.as_str()));
+        state.persisted = persisted;
+        Ok(RemovedAcpSession {
+            sessions,
+            records,
+            routes,
+        })
+    }
+
+    pub(crate) fn restore_removed(&self, removed: RemovedAcpSession) -> BridgeResult<()> {
+        let mut state = self.state.lock().expect("acp sessions");
+        let mut persisted = state.persisted.clone();
+        for (id, record) in &removed.records {
+            if let Some(record) = record {
+                persisted.insert(&self.client_id, id, record.clone());
+            }
+        }
+        self.persist_records(&persisted)?;
+        for session in removed.sessions {
+            let id = session.id.clone();
+            state.sessions.insert(id, session);
+        }
+        for (key, neutral) in removed.routes {
+            state.routes.insert(key, neutral);
+        }
+        state.persisted = persisted;
+        Ok(())
+    }
+
+    pub(crate) fn mark_lost(&self, session_id: &str, detail: &str) -> BridgeResult<()> {
+        let mut state = self.state.lock().expect("acp sessions");
+        let Some(session) = state.sessions.get(session_id) else {
+            return Ok(());
+        };
+        let mut record = state
+            .persisted
+            .get(&self.client_id, session_id)
+            .cloned()
+            .unwrap_or_else(|| PersistedAcpSession::from_session(session));
+        record.lost = Some(detail.to_string());
+        let descendants = descendant_ids(&state, session_id);
+        let descendant_set: HashSet<String> = descendants.iter().cloned().collect();
+        let mut persisted = state.persisted.clone();
+        for id in &descendant_set {
+            persisted.remove(&self.client_id, id);
+        }
+        persisted.insert(&self.client_id, session_id, record);
+        self.persist_records(&persisted)?;
+        if !descendant_set.is_empty() {
+            state.sessions.retain(|id, _| !descendant_set.contains(id));
+            state
+                .routes
+                .retain(|_, neutral| !descendant_set.contains(neutral));
+        }
+        if let Some(session) = state.sessions.get_mut(session_id) {
+            session.lost = Some(detail.to_string());
+            session.generation = 0;
+            session.status = SessionStatus::Idle;
+            session.active_turn = None;
+            session.cancel_tx = None;
+            session.active_assistant = None;
+            session.active_external_user = None;
+            session.discard_updates = true;
+        }
+        state.routes.retain(|_, neutral| neutral != session_id);
+        state.persisted = persisted;
+        Ok(())
+    }
+
     /// Register or patch one child association announced on its immediate
     /// parent (`subagent_update`, ACP v1 subagents). The first update for an
     /// unknown child creates the child session and routes its wire id; later
-    /// updates patch only the fields present. A child is never reparented and
-    /// cycles are refused.
+    /// updates patch only the fields present. A child is never reparented.
+    /// The caller persists the returned mutation and rolls it back on failure.
     pub(super) fn handle_subagent_update(
         state: &mut StoreState,
         client_id: &str,
         parent_neutral: &str,
         generation: u64,
         update: &Value,
-    ) -> bool {
+    ) -> ChildUpdate {
         let Some(child_wire) = update
             .get("sessionId")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
         else {
-            return false;
+            return no_child_update();
         };
         let Some(parent_wire) = state
             .sessions
             .get(parent_neutral)
             .map(|session| session.wire_id.clone())
         else {
-            return false;
+            return no_child_update();
         };
         if child_wire == parent_wire {
-            return false;
+            return no_child_update();
         }
+        state.known_child_wires.insert(child_wire.to_string());
         let historical = session_loading(state, parent_neutral);
-        let Some(child_id) = resolve_child(state, parent_neutral, generation, child_wire) else {
-            return false;
+        let Some((child_id, created)) = resolve_child(state, parent_neutral, generation, child_wire) else {
+            return no_child_update();
         };
         let stamp = advance_clock(state);
         let old_generation = state.sessions.get(&child_id).map(|session| session.generation);
+        let old_persisted = state.persisted.get(client_id, &child_id).cloned();
+        let snapshot = if created {
+            None
+        } else {
+            let Some(session) = state.sessions.get(&child_id) else {
+                return no_child_update();
+            };
+            Some(ChildSessionSnapshot {
+                title: session.title.clone(),
+                cwd: session.cwd.clone(),
+                generation: session.generation,
+                updated_ms: session.updated_ms,
+                last_time_ms: session.last_time_ms,
+                lost: session.lost.clone(),
+                child: session.child.clone(),
+            })
+        };
+        let removed_route = if !created
+            && let Some(old_generation) = old_generation
+            && old_generation != 0
+            && old_generation != generation
+        {
+            state
+                .routes
+                .get(&(old_generation, child_wire.to_string()))
+                .map(|neutral| ((old_generation, child_wire.to_string()), neutral.clone()))
+        } else {
+            None
+        };
         if let Some(old_generation) = old_generation
             && old_generation != generation
         {
@@ -397,7 +724,7 @@ impl AcpSessionStore {
                 .insert((generation, child_wire.to_string()), child_id.clone());
         }
         let Some(session) = state.sessions.get_mut(&child_id) else {
-            return false;
+            return no_child_update();
         };
         if session.generation != generation {
             session.generation = generation;
@@ -416,26 +743,78 @@ impl AcpSessionStore {
         apply_child_patch(session, update, historical, stamp);
         session.updated_ms = session.updated_ms.max(stamp);
         session.last_time_ms = session.last_time_ms.max(stamp);
-        let Some(effective_cwd) = effective_workspace(state, &child_id).map(|(cwd, _)| cwd) else {
-            return false;
-        };
-        let Some(session) = state.sessions.get_mut(&child_id) else {
-            return false;
-        };
-        session.cwd = effective_cwd;
-        let fresh = PersistedAcpSession::from_session(session);
-        let changed = state.persisted.get(client_id, &child_id).is_none_or(|old| {
-            old.wire_id != fresh.wire_id
-                || old.cwd != fresh.cwd
-                || old.title != fresh.title
-                || old.parent_id != fresh.parent_id
-                || old.created_ms != fresh.created_ms
-        });
-        if changed {
-            state.persisted.insert(client_id, &child_id, fresh);
-        }
-        changed
+        finish_child_update(
+            state,
+            client_id,
+            ChildFinish {
+                child_id,
+                created,
+                old_generation,
+                child_wire,
+                generation,
+                snapshot,
+                removed_route,
+                old_persisted,
+            },
+        )
+        .unwrap_or_else(no_child_update)
     }
+}
+
+struct ChildFinish<'a> {
+    child_id: String,
+    created: bool,
+    old_generation: Option<u64>,
+    child_wire: &'a str,
+    generation: u64,
+    snapshot: Option<ChildSessionSnapshot>,
+    removed_route: Option<((u64, String), String)>,
+    old_persisted: Option<PersistedAcpSession>,
+}
+
+fn finish_child_update(
+    state: &mut StoreState,
+    client_id: &str,
+    finish: ChildFinish<'_>,
+) -> Option<ChildUpdate> {
+    let ChildFinish {
+        child_id,
+        created,
+        old_generation,
+        child_wire,
+        generation,
+        snapshot,
+        removed_route,
+        old_persisted,
+    } = finish;
+    let effective_cwd = effective_workspace(state, &child_id).map(|(cwd, _)| cwd)?;
+    let session = state.sessions.get_mut(&child_id)?;
+    session.cwd = effective_cwd;
+    let fresh = PersistedAcpSession::from_session(session);
+    let changed = state.persisted.get(client_id, &child_id).is_none_or(|old| {
+        old.wire_id != fresh.wire_id
+            || old.cwd != fresh.cwd
+            || old.title != fresh.title
+            || old.parent_id != fresh.parent_id
+            || old.created_ms != fresh.created_ms
+    });
+    if changed {
+        state.persisted.insert(client_id, &child_id, fresh);
+    }
+    let inserted_route = if created || old_generation != Some(generation) {
+        Some((generation, child_wire.to_string()))
+    } else {
+        None
+    };
+    let undo = changed.then_some(ChildUpdateUndo {
+        child_id,
+        created,
+        snapshot,
+        inserted_route,
+        removed_route,
+        old_persisted,
+    });
+    Some(ChildUpdate { changed, undo })
 }
 
 fn resolve_child(
@@ -443,7 +822,7 @@ fn resolve_child(
     parent_neutral: &str,
     generation: u64,
     child_wire: &str,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let existing = state
         .sessions
         .iter()
@@ -455,7 +834,7 @@ fn resolve_child(
         if child.parent_id != parent_neutral {
             return None;
         }
-        return Some(existing);
+        return Some((existing, false));
     }
     if state
         .sessions
@@ -480,7 +859,7 @@ fn resolve_child(
     state
         .routes
         .insert((generation, child_wire.to_string()), neutral.clone());
-    Some(neutral)
+    Some((neutral, true))
 }
 
 fn apply_child_patch(session: &mut AcpSession, update: &Value, historical: bool, stamp: i64) {
@@ -560,19 +939,6 @@ pub(super) fn descendant_ids(state: &StoreState, parent_id: &str) -> Vec<String>
         }
     }
     ids
-}
-
-pub(super) fn discard_descendants(state: &mut StoreState, client_id: &str, parent_id: &str) -> bool {
-    let ids: HashSet<String> = descendant_ids(state, parent_id).into_iter().collect();
-    if ids.is_empty() {
-        return false;
-    }
-    state.sessions.retain(|id, _| !ids.contains(id));
-    state.routes.retain(|_, neutral| !ids.contains(neutral));
-    for id in &ids {
-        state.persisted.remove(client_id, id);
-    }
-    true
 }
 
 pub(super) fn reset_children_for_load(state: &mut StoreState, parent_id: &str) {

@@ -2698,7 +2698,7 @@ async fn cancel_before_elicitation_handler_registration_answers_cancel() {
             .await
             .expect("cancel session elicitations");
         if detach {
-            store.mark_detached(&session_id, 20);
+            store.mark_detached(&session_id, 20).expect("mark detached");
         }
         host.finish_cancellation_window(&session_id)
             .await
