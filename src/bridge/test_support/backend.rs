@@ -644,6 +644,8 @@ pub struct MockBackend {
     pub fail_set_config_option: Arc<tokio::sync::Mutex<Option<String>>>,
     /// The next N `set_session_config_option` calls hang forever.
     pub hang_set_config_option: Arc<std::sync::atomic::AtomicUsize>,
+    /// Delay every answered `set_session_config_option` by this many ms.
+    pub set_config_option_delay_ms: Arc<std::sync::atomic::AtomicU64>,
     /// Optional delayed (still successful) Thread Settings read/update, for a
     /// click-ack bound test.
     pub thread_settings_delay: Arc<std::sync::Mutex<Option<std::time::Duration>>>,
@@ -959,6 +961,7 @@ impl MockBackend {
             set_config_option_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             fail_set_config_option: Arc::new(tokio::sync::Mutex::new(None)),
             hang_set_config_option: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            set_config_option_delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             thread_settings_delay: Arc::new(std::sync::Mutex::new(None)),
             thread_settings_read_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             thread_settings_update_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),

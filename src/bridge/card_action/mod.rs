@@ -70,9 +70,12 @@ pub(crate) type Run = for<'a> fn(&'a Arc<App>, &'a serde_json::Value, Instant, I
 
 /// Whether a verb's surface exists on the current attachment (ADR-0106).
 ///
-/// The dispatch applies it before the body runs: a card persisted under a
-/// client that had the surface may be clicked again after a reattach, so the
-/// verb must not guess the capability from its payload.
+/// The dispatch applies this attachment-level gate before the body runs: a
+/// card persisted under a client that had the surface may be clicked again
+/// after a reattach, so the verb must not guess the capability from its
+/// payload. Per-Session Session Config Option surfaces (`model`, `agent`,
+/// `settings`) are resolved inside the async verb body after the Session is
+/// made live/restored (ADR-0106/#1597), instead of by a static attachment bit.
 #[derive(Clone, Copy)]
 pub(crate) enum Gate {
     /// Every attachment has this surface.
@@ -210,9 +213,9 @@ pub(crate) const VERBS: &[Entry] = &[
         gate: Gate::Always,
         run: cleanup::run,
     },
-    // The mode/configuration group (#1121). `agent`/`agent_clear` need the
-    // Backend's `modes` capability: the dispatch applies `Gate::Modes` before
-    // the body, so neither module re-reads it.
+    // The mode/configuration group (#1121). The per-Session config-option
+    // surfaces resolve support inside each async verb after restore; their
+    // attachment-level capability bits remain advisory (ADR-0106/#1597).
     Entry {
         action: "agent",
         op: None,

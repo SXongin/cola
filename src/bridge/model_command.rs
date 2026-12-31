@@ -18,21 +18,32 @@ pub(crate) async fn handle_model_command(
         .as_ref()
         .map(|settings| settings.directory.as_str())
         .filter(|directory| !directory.is_empty());
-    if !handles
+    match handles
         .flow
         .backend
         .session_supports_model(session_id, directory)
         .await
     {
-        handles
-            .flow
-            .platform
-            .reply_text(
-                message_id,
-                &capability_unavailable(handles, "不提供模型选择", "/model"),
-            )
-            .await?;
-        return Ok(());
+        Ok(true) => {}
+        Ok(false) => {
+            handles
+                .flow
+                .platform
+                .reply_text(
+                    message_id,
+                    &capability_unavailable(handles, "不提供模型选择", "/model"),
+                )
+                .await?;
+            return Ok(());
+        }
+        Err(error) => {
+            handles
+                .flow
+                .platform
+                .reply_text(message_id, &format!("⚠️ {error}"))
+                .await?;
+            return Ok(());
+        }
     }
     if try_config_option_model(handles, &name, &thread_key, message_id).await? {
         return Ok(());

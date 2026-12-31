@@ -1845,15 +1845,27 @@ impl Backend for AcpClient {
         self.write_config_option(session_id, option_id, value).await
     }
 
-    async fn session_supports_model(&self, session_id: Option<&str>, _directory: Option<&str>) -> bool {
+    async fn session_supports_model(
+        &self,
+        session_id: Option<&str>,
+        _directory: Option<&str>,
+    ) -> BridgeResult<bool> {
         self.session_model_supported(session_id).await
     }
 
-    async fn session_supports_agent(&self, session_id: Option<&str>, _directory: Option<&str>) -> bool {
+    async fn session_supports_agent(
+        &self,
+        session_id: Option<&str>,
+        _directory: Option<&str>,
+    ) -> BridgeResult<bool> {
         self.session_agent_supported(session_id).await
     }
 
-    async fn session_supports_settings(&self, session_id: Option<&str>, _directory: Option<&str>) -> bool {
+    async fn session_supports_settings(
+        &self,
+        session_id: Option<&str>,
+        _directory: Option<&str>,
+    ) -> BridgeResult<bool> {
         self.session_settings_supported(session_id).await
     }
 
@@ -1862,7 +1874,13 @@ impl Backend for AcpClient {
     }
 
     async fn model_surface(&self, query: ModelSurfaceQuery<'_>) -> ModelSurface {
-        self.model_surface_for(query).await
+        match self.model_surface_for(query).await {
+            Ok(surface) => surface,
+            Err(error) => {
+                tracing::warn!("ACP model surface read failed: {error}");
+                ModelSurface::default()
+            }
+        }
     }
 
     async fn switch_session_agent(&self, session_id: &str, agent: &str) -> BridgeResult<()> {

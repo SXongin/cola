@@ -46,6 +46,8 @@ fn main() {
     let mut config_set_omit_options = false;
     let mut empty_config_options = false;
     let mut config_update_on_set: Option<String> = None;
+    let mut set_config_delay_ms = 0u64;
+    let mut load_delay_ms = 0u64;
     let mut session_prefix = "fake-session".to_string();
     let mut fixed_session_id: Option<String> = None;
     let mut hang_on_method: Option<String> = None;
@@ -173,6 +175,12 @@ fn main() {
             "--config-set-omit-options" => config_set_omit_options = true,
             "--empty-config-options" => empty_config_options = true,
             "--config-update-on-set" => config_update_on_set = arguments.next(),
+            "--set-config-delay-ms" => {
+                set_config_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+            }
+            "--load-delay-ms" => {
+                load_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+            }
             "--session-id-prefix" => {
                 session_prefix = arguments.next().unwrap_or_else(|| "fake-session".to_string());
             }
@@ -762,6 +770,9 @@ fn main() {
             }
             format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}")
         } else if method == "session/load" {
+            if load_delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(load_delay_ms));
+            }
             let session_id = string_field(line, "sessionId").unwrap_or_default();
             for update in &load_replay {
                 let frame = format!(
@@ -793,6 +804,9 @@ fn main() {
                 load.trim_start_matches(',')
             )
         } else if method == "session/set_config_option" {
+            if set_config_delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(set_config_delay_ms));
+            }
             if let Some(update) = &config_update_on_set {
                 let sid = string_field(line, "sessionId").unwrap_or_default();
                 let frame = format!(
