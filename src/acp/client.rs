@@ -28,8 +28,8 @@ use crate::backend::lifecycle::{
 use crate::backend::types::{
     AgentCapabilities, AgentInfo, CreateSessionInput, FormAnswer, ModelInfo, ModelSurface, ModelSurfaceQuery,
     PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session, SessionCapabilities,
-    SessionInfo, SessionList, SessionListInfo, SessionListQuery, SessionStatus, SessionTime, ThreadSettings,
-    ThreadSettingsPatch,
+    SessionConfigOption, SessionConfigOptionValue, SessionInfo, SessionList, SessionListInfo,
+    SessionListQuery, SessionStatus, SessionTime, ThreadSettings, ThreadSettingsPatch,
 };
 use crate::backend::{
     Backend, BackendDirectory, ChildAgentMode, MessageError, PendingRequestRecovery, PlanMode, PromptSkill,
@@ -39,6 +39,7 @@ use crate::bridge::tasks::TasksHandle;
 use crate::config::AcpConfig;
 use crate::error::{BridgeError, Result as BridgeResult};
 
+use super::config_options::{config_options_field, legacy_modes_field};
 use super::error::{ACP_PROTOCOL_VERSION, AcpError, Result};
 use super::host::{AcpHost, connection_nonce};
 use super::listed::{SESSION_LIST_PAGE_CAP, WireListedSession, WireListedSessions};
@@ -171,8 +172,8 @@ pub(crate) struct AcpClient {
     pub(super) sessions: Arc<AcpSessionStore>,
     session_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     authored: Arc<crate::codex::Authorship>,
-    request_origins: RequestOrigins,
-    timeouts: AcpTimeouts,
+    pub(super) request_origins: RequestOrigins,
+    pub(super) timeouts: AcpTimeouts,
     next_generation: AtomicU64,
     connection_nonce: String,
     pass: tokio::sync::Mutex<()>,
@@ -228,7 +229,7 @@ impl AcpClient {
         self
     }
 
-    pub(crate) fn session_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(super) fn session_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(
             self.session_locks
                 .lock()
@@ -307,7 +308,7 @@ impl AcpClient {
         Ok(Arc::clone(&attached.host))
     }
 
-    fn client_error(error: AcpError) -> BridgeError {
+    pub(super) fn client_error(error: AcpError) -> BridgeError {
         BridgeError::Client {
             client: "acp",
             detail: error.to_string(),
@@ -481,7 +482,7 @@ impl AcpClient {
     /// advertised, else replays via `session/load`; an agent advertising
     /// neither yields the typed lost-session failure carrying the `/new`
     /// remedy. The stored ACP `sessionId` is the durable identity contract.
-    async fn ensure_session_live(&self, session_id: &str) -> BridgeResult<(Arc<AcpProcess>, u64)> {
+    pub(super) async fn ensure_session_live(&self, session_id: &str) -> BridgeResult<(Arc<AcpProcess>, u64)> {
         self.ensure_session_known(session_id)?;
         let session_generation = self.sessions.generation(session_id).unwrap_or(0);
         let known = {
@@ -532,8 +533,8 @@ impl AcpClient {
             return Err(BridgeError::SessionNotFound(session_id.to_string()));
         };
         let restore_params = json!({ "sessionId": wire_id, "cwd": cwd, "mcpServers": [] });
-        if surfaces.resume {
-            process
+        let restored_result = if surfaces.resume {
+            let result = process
                 .request_with_timeout_with_origin(
                     "session/resume",
                     restore_params,
@@ -544,9 +545,10 @@ impl AcpClient {
                 .await
                 .map_err(|error| lost_restore_error(session_id, format!("session/resume failed: {error}")))?;
             self.sessions.bind_resumed(session_id, generation);
+            result
         } else {
             self.sessions.begin_load(session_id, generation);
-            if let Err(error) = process
+            match process
                 .request_with_timeout_with_origin(
                     "session/load",
                     restore_params,
@@ -556,12 +558,22 @@ impl AcpClient {
                 )
                 .await
             {
-                self.sessions.fail_load(session_id, generation);
-                return Err(lost_restore_error(
-                    session_id,
-                    format!("session/load failed: {error}"),
-                ));
+                Ok(result) => result,
+                Err(error) => {
+                    self.sessions.fail_load(session_id, generation);
+                    return Err(lost_restore_error(
+                        session_id,
+                        format!("session/load failed: {error}"),
+                    ));
+                }
             }
+        };
+        if let Some(options) = config_options_field(&restored_result) {
+            self.sessions
+                .replace_config_options_for_generation(session_id, generation, options);
+        }
+        if let Some(modes) = legacy_modes_field(&restored_result) {
+            self.sessions.set_legacy_modes(session_id, Some(modes));
         }
         Ok((process, generation))
     }
@@ -846,6 +858,7 @@ pub(crate) fn client_capabilities() -> Value {
         "plan": {},
         "session": {
             "compaction": {},
+            "configOptions": { "boolean": true },
         },
         "elicitation": {
             "form": {},
@@ -854,7 +867,7 @@ pub(crate) fn client_capabilities() -> Value {
     })
 }
 
-fn acp_capabilities() -> AgentCapabilities {
+fn acp_capabilities(observed: super::session::ObservedConfigCapabilities) -> AgentCapabilities {
     AgentCapabilities {
         background_runs: false,
         child_agents: ChildAgentMode::None,
@@ -863,7 +876,9 @@ fn acp_capabilities() -> AgentCapabilities {
         compaction: true,
         usage: UsageMode::Cumulative,
         questions: QuestionMode::Session,
-        modes: false,
+        modes: observed.modes,
+        models: observed.models,
+        settings: observed.settings,
         diffs: false,
         mcp: false,
     }
@@ -1292,7 +1307,7 @@ fn lost_restore_error(session_id: &str, detail: String) -> BridgeError {
 #[async_trait]
 impl Backend for AcpClient {
     fn capabilities(&self) -> AgentCapabilities {
-        acp_capabilities()
+        acp_capabilities(self.sessions.observed_config_capabilities())
     }
 
     fn client_name(&self) -> &'static str {
@@ -1358,6 +1373,8 @@ impl Backend for AcpClient {
             .await
             .map_err(Self::client_error)?;
         let wire_session_id = parse_session_id(&result)?;
+        let initial_options = config_options_field(&result);
+        let initial_modes = legacy_modes_field(&result);
         let now = jiff::Timestamp::now().as_millisecond();
         let session_id = match self
             .sessions
@@ -1374,6 +1391,9 @@ impl Backend for AcpClient {
                 });
             }
         };
+        self.sessions
+            .set_initial_config_options(&session_id, initial_options);
+        self.sessions.set_legacy_modes(&session_id, initial_modes);
         Ok(Session {
             id: session_id,
             project_id: None,
@@ -1792,12 +1812,46 @@ impl Backend for AcpClient {
         Vec::new()
     }
 
+    async fn list_agents_for_session(&self, session_id: Option<&str>) -> Vec<AgentInfo> {
+        self.agents_for_session(session_id).await
+    }
+
+    async fn session_agent(&self, session_id: &str) -> Option<String> {
+        self.agent_for_session(session_id).await
+    }
+
+    fn switches_agent_on_pick(&self) -> bool {
+        true
+    }
+
+    async fn session_config_options(
+        &self,
+        session_id: &str,
+        _directory: Option<&str>,
+    ) -> BridgeResult<Option<Vec<SessionConfigOption>>> {
+        self.config_options_for_session(session_id).await
+    }
+
+    async fn set_session_config_option(
+        &self,
+        session_id: &str,
+        option_id: &str,
+        value: &SessionConfigOptionValue,
+        _directory: Option<&str>,
+    ) -> BridgeResult<Option<Vec<SessionConfigOption>>> {
+        self.write_config_option(session_id, option_id, value).await
+    }
+
     async fn list_skills(&self, _directory: Option<&str>) -> Vec<SkillInfo> {
         Vec::new()
     }
 
-    async fn model_surface(&self, _query: ModelSurfaceQuery<'_>) -> ModelSurface {
-        ModelSurface::default()
+    async fn model_surface(&self, query: ModelSurfaceQuery<'_>) -> ModelSurface {
+        self.model_surface_for(query).await
+    }
+
+    async fn switch_session_agent(&self, session_id: &str, agent: &str) -> BridgeResult<()> {
+        self.apply_agent_selection(session_id, agent).await
     }
 
     async fn list_models(&self) -> Vec<ProviderModels> {

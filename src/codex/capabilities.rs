@@ -39,6 +39,11 @@ pub(crate) fn codex_capabilities() -> crate::backend::AgentCapabilities {
         usage: crate::backend::UsageMode::PerTurn,
         questions: crate::backend::QuestionMode::Session,
         modes: false,
+
+        models: true,
+
+        settings: false,
+
         diffs: true,
         mcp: false,
     }

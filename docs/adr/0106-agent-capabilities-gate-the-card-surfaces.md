@@ -169,3 +169,15 @@ unchanged. The implementation **widens** #1062's `mcp` axis from its status
 card alone to the full pair — the statuses **plus** the directory-owned
 Location Form (ADR-0103 forbids a status-only `/mcp` card) — so Codex and V1
 publish statuses yet declare `false`. Source: ticket #1062.
+
+## Amendment (2026-12-31, #1597): `models` and `settings` axes
+
+ADR-0147's ACP Session Config Options add two capability axes beside the
+existing `modes` agent picker: `models` gates the **Model Surface** (`/model`)
+and the model card-action click, and `settings` gates the generic Session
+Config Option surface (`/settings`, its click and the Session Card config
+summary entry). OpenCode and Codex declare `models = true` and
+`settings = false`; ACP declares each from the Session options it has observed,
+so a missing `model`/`mode`/remaining category leaves that surface absent rather
+than rendering an empty card. Existing OpenCode/Codex `/model` and `/agent`
+behavior is unchanged.

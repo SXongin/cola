@@ -4453,6 +4453,11 @@ mod tests {
                 usage: crate::backend::UsageMode::PerTurn,
                 questions: crate::backend::QuestionMode::Session,
                 modes: false,
+
+                models: true,
+
+                settings: false,
+
                 diffs: true,
                 mcp: false,
             }

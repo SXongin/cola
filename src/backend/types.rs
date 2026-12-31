@@ -256,6 +256,9 @@ pub enum PickKind {
     /// surface, naming this scope and the tapped option (OpenCode's provider →
     /// model flow).
     DrillDown,
+    /// A Session Config Option value: the pick writes the option through the
+    /// neutral config-option seam (ACP's `model`-category option).
+    ConfigOption,
 }
 
 /// What one axis of a client's model surface can offer, and where it may
@@ -488,6 +491,11 @@ pub struct ModelInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
 }
+
+pub use super::config_option::{
+    SessionConfigOption, SessionConfigOptionChoice, SessionConfigOptionGroup, SessionConfigOptionKind,
+    SessionConfigOptionValue,
+};
 
 /// A provider fact used to validate a `/model` prefix. `generation` identifies
 /// the attached client's fact cache, so a pick can detect a daemon replacement
@@ -1782,6 +1790,14 @@ pub struct AgentCapabilities {
     /// mere agent metadata — a client with a fixed single agent declares false
     /// and the command reports the surface as unsupported.
     pub modes: bool,
+    /// Whether the client exposes a **Model Surface** (`/model`). ACP declares
+    /// it only when a Session advertises a `model`-category Session Config
+    /// Option; OpenCode and Codex always do.
+    pub models: bool,
+    /// Whether the client exposes generic **Session Config Options**
+    /// (`/settings`). ACP declares it only when a Session carries a select or
+    /// boolean option outside the `model`/`mode` categories.
+    pub settings: bool,
     /// Whether the client has a session/turn diff read (the card's change
     /// index and its button).
     pub diffs: bool,
@@ -1824,6 +1840,8 @@ impl AgentCapabilities {
             usage: UsageMode::PerTurn,
             questions: QuestionMode::SessionAndLocation,
             modes: true,
+            models: true,
+            settings: true,
             diffs: true,
             mcp: true,
         }
@@ -1840,6 +1858,8 @@ impl AgentCapabilities {
             usage: UsageMode::None,
             questions: QuestionMode::None,
             modes: false,
+            models: false,
+            settings: false,
             diffs: false,
             mcp: false,
         }
@@ -1870,6 +1890,12 @@ impl AgentCapabilities {
         }
         if !self.modes {
             absent.push("agent picker");
+        }
+        if !self.models {
+            absent.push("model picker");
+        }
+        if !self.settings {
+            absent.push("settings");
         }
         if !self.diffs {
             absent.push("turn diff");

@@ -72,6 +72,10 @@ pub struct SnapshotData {
     /// The session's server-owned Thread Settings when the Backend publishes
     /// them (ADR-0142). `None` on OpenCode or a failed read omits the mode line.
     pub thread_settings: Option<crate::backend::types::ThreadSettings>,
+    /// The Session's generic Session Config Options for the Session Card's
+    /// summary entry (ADR-0147, ticket #1597). `None` when the client declares
+    /// no `/settings` surface or the read fails.
+    pub config_options: Option<Vec<crate::backend::types::SessionConfigOption>>,
 }
 
 impl SnapshotData {
@@ -89,6 +93,7 @@ impl SnapshotData {
             newest_user_is_cola_authored: false,
             capabilities: None,
             thread_settings: None,
+            config_options: None,
         }
     }
 }
@@ -243,6 +248,7 @@ pub(crate) async fn gather_snapshot(
         newest_user_is_cola_authored,
         capabilities: None,
         thread_settings: None,
+        config_options: None,
     }
 }
 
@@ -275,12 +281,14 @@ pub(crate) async fn attach_card_capabilities(
     directory: &str,
 ) {
     if gathered_ok {
-        let (capabilities, thread_settings) = tokio::join!(
+        let (capabilities, thread_settings, config_options) = tokio::join!(
             card_capabilities(backend, session_id, directory),
-            card_thread_settings(backend, session_id, directory)
+            card_thread_settings(backend, session_id, directory),
+            card_config_options(backend, session_id, directory)
         );
         data.capabilities = capabilities;
         data.thread_settings = thread_settings;
+        data.config_options = config_options;
     }
 }
 
@@ -302,6 +310,37 @@ async fn card_thread_settings(
         Some(Ok(settings)) => settings,
         Some(Err(e)) => {
             tracing::warn!("snapshot: thread settings for {} failed: {}", session_id, e);
+            None
+        }
+        None => None,
+    }
+}
+
+/// The Session's generic Session Config Options, gated on the declared
+/// `/settings` surface (ADR-0106, ADR-0147). Bounded like the other optional
+/// reads so a stalled agent drops only this line.
+async fn card_config_options(
+    backend: &Arc<dyn crate::backend::Backend>,
+    session_id: &str,
+    directory: &str,
+) -> Option<Vec<crate::backend::types::SessionConfigOption>> {
+    if !backend.capabilities().settings {
+        return None;
+    }
+    match crate::bridge::bounded_call(
+        "session config options",
+        CAPABILITY_STATUS_TIMEOUT_MS,
+        backend.session_config_options(session_id, Some(directory)),
+    )
+    .await
+    {
+        Some(Ok(options)) => options,
+        Some(Err(e)) => {
+            tracing::warn!(
+                "snapshot: session config options for {} failed: {}",
+                session_id,
+                e
+            );
             None
         }
         None => None,
@@ -908,6 +947,7 @@ mod tests {
             newest_user_is_cola_authored: false,
             capabilities: None,
             thread_settings: None,
+            config_options: None,
         };
         let line = adoption_line_from_data("接管", " 标题\n第二行\t尾巴 ", &data);
         assert_eq!(line, "已接管「标题 第二行 尾巴」 · ✅ 空闲");

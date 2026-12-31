@@ -487,3 +487,41 @@ handlers:
   carries plaintext to cola and the agent. Legacy MCP/Location Form and Codex
   secret forms remain `SecretInput` decline-only (ADR-0103's 2026-12-31
   update).
+
+
+## Update (2026-12-31, ticket #1597): Session Config Options landed
+
+The staged client-capability declaration now also advertises
+`session.configOptions.boolean`, and ACP Session Config Options have their
+neutral read/write seam:
+
+- `Backend::session_config_options` exposes each Session Config Option's `id`,
+  `name`, `description`, `category`, type (`Select`, `GroupedSelect`,
+  `Boolean`), current value and ordered choices/groups;
+  `Backend::set_session_config_option` writes through
+  `session/set_config_option` (the boolean form carries `type: "boolean"` and a
+  boolean value, the select form carries the choice value). Adapters with no
+  config-option surface, and an ACP Session that advertised none, answer `None`
+  (not applicable). `session/new`, `session/load` and `session/resume`
+  `configOptions` seed the state; `config_option_update` replaces the complete
+  option list; a set response's `configOptions` replaces it too. A dependent
+  option (for example a reasoning option whose choices change with the model)
+  updates through that same complete replacement. Malformed entries are ignored
+  without hiding the other options.
+- `model`-category options feed the existing **Model Surface** behind `/model`
+  as one flat scope whose pick kind is `ConfigOption`; the card's pick writes the
+  option through `session/set_config_option`, never a vendor provider tree.
+  `mode`-category options and legacy `modes` feed `/agent`: a pick writes
+  `session/set_config_option` for the config option or `session/set_mode` for
+  legacy modes, and `current_mode_update` updates the legacy current mode.
+  `AgentCapabilities` gains `models` and `settings` axes beside the existing
+  `modes`; a missing category leaves its surface absent (`/model`, `/agent`,
+  `/settings` report 不可用) rather than rendering an empty card.
+- The new `/settings` card renders every remaining select/grouped-select/boolean
+  option in agent order with the agent's option/group/choice labels and
+  descriptions, names the active Session, and sends a selection through
+  `session/set_config_option`; its replacement card reflects the returned state
+  and a later `/settings` reflects `config_option_update`. The Session Card
+  gains a read-only config summary entry pointing to `/settings`, gated on the
+  `settings` capability. `/help` lists `/settings`. Card-action capability gates
+  cover `settings` and `models` (the existing `modes` gate is unchanged).

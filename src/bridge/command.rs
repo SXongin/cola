@@ -98,6 +98,8 @@ pub enum Command {
     Model(String),
     /// `/model` (no args) — interactive model-picker card.
     ModelCard,
+    /// `/settings` — generic Session Config Option card (ADR-0147, #1597).
+    SettingsCard,
     /// `/mode` (no args) — interactive Codex thread-mode control card
     /// (ADR-0142, #1476).
     ModeCard,
@@ -518,6 +520,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
             Some(p) => Some(Command::Model(p.to_string())),
             None => Some(Command::ModelCard),
         },
+        "/settings" => Some(parse_settings_command(arg)),
         "/mode" => Some(crate::bridge::mode::parse_mode_command(arg)),
         // `/think` sets/clears the thinking level (a model-declared variant);
         // `/think` (no args) pops the variant-picker card. `default`/`off`/
@@ -527,17 +530,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
             Some(p) => Some(Command::Think(p.to_string())),
         },
         // `/autoaccept` reports the current state; `/autoaccept on|off` switches.
-        "/autoaccept" => match arg {
-            Some("on") | Some("true") | Some("1") => Some(Command::AutoAccept(AutoAcceptAction::Set(true))),
-            Some("off") | Some("false") | Some("0") => {
-                Some(Command::AutoAccept(AutoAcceptAction::Set(false)))
-            }
-            Some(other) => match other.parse::<bool>() {
-                Ok(b) => Some(Command::AutoAccept(AutoAcceptAction::Set(b))),
-                Err(_) => Some(Command::Help(Some("autoaccept".into()))),
-            },
-            None => Some(Command::AutoAccept(AutoAcceptAction::Status)),
-        },
+        "/autoaccept" => Some(parse_autoaccept_command(arg)),
         "/restart" => Some(Command::Restart),
         // `/restart-runtime` is the neutral name (ADR-0128); the old
         // provider-specific one parses too, but `/help` lists only the new one.
@@ -561,6 +554,25 @@ pub fn parse_command(text: &str) -> Option<Command> {
         })),
         // `/init`, `/review`, or any unknown /command — forward to OpenCode
         _ => Some(Command::Forward(trimmed.to_string())),
+    }
+}
+
+fn parse_settings_command(arg: Option<&str>) -> Command {
+    match arg {
+        None => Command::SettingsCard,
+        Some(_) => Command::Help(Some("settings".into())),
+    }
+}
+
+fn parse_autoaccept_command(arg: Option<&str>) -> Command {
+    match arg {
+        Some("on") | Some("true") | Some("1") => Command::AutoAccept(AutoAcceptAction::Set(true)),
+        Some("off") | Some("false") | Some("0") => Command::AutoAccept(AutoAcceptAction::Set(false)),
+        Some(other) => match other.parse::<bool>() {
+            Ok(on) => Command::AutoAccept(AutoAcceptAction::Set(on)),
+            Err(_) => Command::Help(Some("autoaccept".into())),
+        },
+        None => Command::AutoAccept(AutoAcceptAction::Status),
     }
 }
 
@@ -895,6 +907,7 @@ pub fn help_text() -> String {
 `/card` · Pull the live card back to the newest position, read the Session when no Turn is rendering, or follow a run cola did not start
 `/agent <name>` · Switch agent (takes effect next message)
 `/model <p/m>` · Switch model (takes effect next message)
+`/settings` · Edit remaining agent Session Config Options (select/boolean)
 `/mode` · Show/change Codex thread mode (approval policy + sandbox; active session only; widening asks first)
 `/think [等级]` · Set/clear thinking level (per model; takes effect next message)
 `#<id> [#<id> …] [text]` · Load OpenCode skills into this message's prompt (e.g. `#implement-spec 644`); the whole message is submitted verbatim, and an id that matches no skill stays as plain text
@@ -969,6 +982,9 @@ pub fn command_help(name: &str) -> Option<String> {
         }
         "model" => {
             "/model <provider/model>\nSwitch the model for the current session. OpenCode applies it to the session — V2 switches the stored model server-side (durable), V1 sends the recorded override with every prompt (visible from the next message). Codex has no stable switch (only the experimental `thread/settings/update`, which cola does not use), so it records a one-shot pick for the next NEW message: `turn/start` carries `model` + `effort`, nothing is re-sent afterwards, a steer, a folded turn and a command do not consume it, and a restart drops a live thread's pick — re-issue `/model` for the model and `/think` if only a level was pending, because `/model` alone does not restore a `/think` level. Unset = the configured default / server default. On a Pending Session (`/new`/`/dir`/`/topic` before its first message) the override is recorded on the pending and applies to the session the first message creates; it is stored until then, so a restart keeps it.\nExample: `/model opencode-go/deepseek-v4-flash`"
+        }
+        "settings" => {
+            "/settings\nEdit the active Session's remaining ACP Session Config Options (select, grouped select and boolean) on one card. Options owned by `/model` and `/agent` are not repeated here. Each option renders in the agent's order with the agent's own labels and descriptions; a click sends `session/set_config_option` and immediately reflects the updated value, including agent-initiated `config_option_update` changes. Requires an Agent Client that advertises the Session Config Options surface; otherwise `/settings` answers 不可用.\nExample: `/settings`"
         }
         "mode" => {
             "/mode [<approval> [sandbox]]\nShow or change the current Codex Active Session's Thread Settings: approval policy (`untrusted`/`on-request`/`never`) and sandbox (`read-only`/`workspace-write`/`danger-full-access`).\n- `/mode` (no args) — the dedicated control card: current approval policy and sandbox plus one button per available value (no form or overflow control).\n- `/mode <approval> [sandbox]` — apply the same validated changes through the same path. Only changed fields are sent to `thread/settings/update`, never `config`; a loaded per-thread config override is left intact, and `thread/resume` overrides are never used as a fallback. Invalid values are refused by name.\nBoth forms apply to the Active Session only: a Pending Session (`/new`/`/dir`/`/topic` before its first message) gets an Active-session-only refusal without a server call and keeps using the `[clients.codex]` new-thread defaults. Widening to `danger-full-access` or `never` posts an explicit confirmation card naming the change and consequence; closing, cancelling or declining it sends no mutation. Tightening or restoring a safer value applies directly.\nA server without `thread/settings/update` stays read-only where the values are readable and refuses mutation with a named unsupported message. `apply_on_adopt` is retired: `sandbox`, `approval_policy` and `reasoning_summary` are new-thread defaults sent only on `thread/start`, never as per-thread overrides on adopt or re-attach.\nExample: `/mode on-request workspace-write`"
@@ -1787,6 +1803,28 @@ pub(crate) async fn handle_command(
             .await?;
         return Ok(());
     }
+    if matches!(&cmd, Command::ModelCard | Command::Model(_)) && !handles.flow.backend.capabilities().models {
+        handles
+            .flow
+            .platform
+            .reply_text(
+                message_id,
+                &capability_unavailable(handles, "不提供模型选择", "/model"),
+            )
+            .await?;
+        return Ok(());
+    }
+    if matches!(&cmd, Command::SettingsCard) && !handles.flow.backend.capabilities().settings {
+        handles
+            .flow
+            .platform
+            .reply_text(
+                message_id,
+                &capability_unavailable(handles, "不提供会话设置", "/settings"),
+            )
+            .await?;
+        return Ok(());
+    }
     if crate::bridge::pending_gate::refuse_frozen_command(handles, message_id, &cmd).await? {
         return Ok(());
     }
@@ -2445,133 +2483,11 @@ pub(crate) async fn handle_command(
         Command::ModelCard => {
             crate::feishu::card::command::send_model_card(handles, &thread_key, message_id).await?;
         }
+        Command::SettingsCard => {
+            crate::feishu::card::command::send_settings_card(handles, &thread_key, message_id).await?;
+        }
         Command::Model(name) => {
-            // `/model` records the per-session override and — on a generation
-            // whose selection is durable (V2) — switches the session's model, so
-            // the next turn uses it with nothing re-sent; V1 sends it as a
-            // per-prompt model. Validate the shape up front so a typo gets
-            // immediate feedback instead of a silent no-op.
-            //
-            // The text form obeys the same rule as the card (spec #930): a
-            // provider other than the current channel is refused **before any
-            // request** when the channel is determinable — a provider is a
-            // config fact. An unknown channel does not block: the model is
-            // recorded model-only and the server's own error is the fallback.
-            let Some(parsed) = crate::backend::parsing::parse_model(&name) else {
-                handles
-                    .flow
-                    .platform
-                    .reply_text(
-                        message_id,
-                        &format!(
-                            "⚠️ 模型格式应为 `<provider>/<model>`，例如 `/model opencode-go/deepseek-v4-flash`。\n收到：`{}`",
-                            name
-                        ),
-                    )
-                    .await?;
-                return Ok(());
-            };
-            if handles
-                .flow
-                .sessions
-                .session_settings(&thread_key)
-                .await
-                .is_none()
-            {
-                handles
-                    .flow
-                    .platform
-                    .reply_text(
-                        message_id,
-                        &format!(
-                            "⚠️ {}还没有会话，先用 `/new` 或 `/dir` 创建。",
-                            crate::bridge::display::feishu_side_label(&thread_key)
-                        ),
-                    )
-                    .await?;
-                return Ok(());
-            }
-            match handles
-                .flow
-                .sessions
-                .model_pick_decision(&handles.flow.backend, &thread_key, &parsed.provider_id)
-                .await
-            {
-                crate::bridge::handles::ModelPickDecision::Refuse(text) => {
-                    handles.flow.platform.reply_text(message_id, &text).await?;
-                }
-                crate::bridge::handles::ModelPickDecision::Record {
-                    target,
-                    provider_fact,
-                } => {
-                    use crate::bridge::handles::PickTarget;
-                    let pending = matches!(target, PickTarget::Pending(_));
-                    let outcome = match target {
-                        // Bound to the session the decision classified: a
-                        // `/switch` since then is a no-op, never a record on
-                        // the new session.
-                        PickTarget::Live(session_id) => {
-                            handles
-                                .flow
-                                .sessions
-                                .pick_model_expecting(
-                                    &handles.flow.backend,
-                                    &thread_key,
-                                    Some(&session_id),
-                                    provider_fact,
-                                    &name,
-                                    None,
-                                )
-                                .await
-                        }
-                        // The thread became a Pending Session while the pick
-                        // was classified: record the model only; its provider
-                        // is the daemon's config fact, not a creation field.
-                        PickTarget::Pending(epoch) => {
-                            handles
-                                .flow
-                                .sessions
-                                .pick_pending_model(
-                                    &handles.flow.backend,
-                                    &thread_key,
-                                    epoch,
-                                    provider_fact,
-                                    &name,
-                                    None,
-                                )
-                                .await
-                        }
-                    };
-                    match classify_pick(
-                        outcome,
-                        "模型",
-                        crate::bridge::display::feishu_side_label(&thread_key),
-                    ) {
-                        PickReply::Applied { cleared_variant } => {
-                            let text = if pending {
-                                let extra = cleared_variant
-                                    .map(|v| format!("（已清除思考等级 `{v}`）"))
-                                    .unwrap_or_default();
-                                format!("Model: {name}（将在会话创建时生效）{extra}")
-                            } else if handles.flow.backend.owns_next_turn_pending() {
-                                let extra = cleared_variant
-                                    .map(|v| format!("（已清除思考等级 `{v}`：新模型不支持）"))
-                                    .unwrap_or_default();
-                                format!("Model: {name}（已记录：将在下一条新消息生效）{extra}")
-                            } else {
-                                let extra = cleared_variant
-                                    .map(|v| format!("（已清除思考等级 `{v}`：新模型不支持）"))
-                                    .unwrap_or_default();
-                                format!("Model: {}（下一条消息开始生效）{}", name, extra)
-                            };
-                            handles.flow.platform.reply_text(message_id, &text).await?;
-                        }
-                        PickReply::Failed(text) => {
-                            handles.flow.platform.reply_text(message_id, &text).await?;
-                        }
-                    }
-                }
-            }
+            crate::bridge::model_command::handle_model_command(handles, name, thread_key, message_id).await?;
         }
         Command::ThinkCard => {
             crate::feishu::card::command::send_think_card(handles, &thread_key, message_id).await?;

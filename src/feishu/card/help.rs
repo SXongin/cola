@@ -60,6 +60,7 @@ fn command_groups() -> &'static [(&'static str, &'static [(&'static str, &'stati
                 ),
                 ("/agent <名字>", "切换 agent（下条消息生效）"),
                 ("/model <提供方/模型>", "切换模型（下条消息生效）"),
+                ("/settings", "修改当前会话的其余配置项（选择/开关）"),
                 (
                     "/mode [<审批策略> [沙盒]]",
                     "查看/修改当前活动会话的线程模式（放宽到完全放行或从不询问需确认）",
@@ -151,6 +152,7 @@ mod tests {
             "/name",
             "/agent",
             "/model",
+            "/settings",
             "/mode",
             "/skill",
             "/autoaccept",

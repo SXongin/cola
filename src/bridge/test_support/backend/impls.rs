@@ -783,6 +783,43 @@ impl crate::backend::Backend for MockBackend {
         self.agents.clone()
     }
 
+    async fn session_config_options(
+        &self,
+        session_id: &str,
+        _directory: Option<&str>,
+    ) -> crate::error::Result<Option<Vec<crate::backend::types::SessionConfigOption>>> {
+        Ok(self.session_config_options.lock().await.get(session_id).cloned())
+    }
+
+    async fn set_session_config_option(
+        &self,
+        session_id: &str,
+        option_id: &str,
+        value: &crate::backend::types::SessionConfigOptionValue,
+        directory: Option<&str>,
+    ) -> crate::error::Result<Option<Vec<crate::backend::types::SessionConfigOption>>> {
+        self.set_config_option_calls.lock().await.push((
+            session_id.to_string(),
+            option_id.to_string(),
+            value.clone(),
+            directory.map(str::to_string),
+        ));
+        if let Some(error) = self.fail_set_config_option.lock().await.clone() {
+            return Err(crate::error::BridgeError::Client {
+                client: "mock",
+                detail: error,
+            });
+        }
+        let mut guard = self.session_config_options.lock().await;
+        let Some(options) = guard.get_mut(session_id) else {
+            return Ok(None);
+        };
+        if let Some(option) = options.iter_mut().find(|option| option.id == option_id) {
+            option.current_value = value.clone();
+        }
+        Ok(Some(options.clone()))
+    }
+
     async fn list_skills(&self, directory: Option<&str>) -> Vec<crate::backend::SkillInfo> {
         self.list_skills_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

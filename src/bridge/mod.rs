@@ -17,6 +17,7 @@ pub(crate) mod idle_release;
 pub(crate) mod mcp;
 pub mod message_pins;
 pub(crate) mod mode;
+mod model_command;
 pub(crate) mod pending_gate;
 pub(crate) mod platform_context;
 pub mod poll;

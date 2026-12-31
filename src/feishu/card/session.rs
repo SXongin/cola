@@ -1691,6 +1691,9 @@ pub(crate) fn session_card_body<'a>(
         }),
         capability_lines: super::thread_settings::mode_line(data.thread_settings.as_ref())
             .into_iter()
+            .chain(super::settings::config_summary_line(
+                data.config_options.as_deref(),
+            ))
             .chain(super::capability::optional_lines(data.capabilities.as_ref()))
             .collect(),
         tail,
@@ -3583,6 +3586,7 @@ mod tests {
             newest_user_is_cola_authored: false,
             capabilities: None,
             thread_settings: None,
+            config_options: None,
         }
     }
 

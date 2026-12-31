@@ -1,0 +1,227 @@
+//! The `/model <name>` text command: the legacy provider/model override and
+//! the ACP Session Config Option model pick (ADR-0147, ticket #1597).
+
+use crate::bridge::command::capability_unavailable;
+use crate::bridge::handles::{CommandHandles, PickReply, classify_pick};
+
+pub(crate) async fn handle_model_command(
+    handles: &CommandHandles,
+    name: String,
+    thread_key: crate::config::ThreadKey,
+    message_id: &str,
+) -> crate::error::Result<()> {
+    if try_config_option_model(handles, &name, &thread_key, message_id).await? {
+        return Ok(());
+    }
+    let Some(parsed) = crate::backend::parsing::parse_model(&name) else {
+        handles
+            .flow
+            .platform
+            .reply_text(
+                message_id,
+                &format!(
+                    "⚠️ 模型格式应为 `<provider>/<model>`，例如 `/model opencode-go/deepseek-v4-flash`。\n收到：`{name}`"
+                ),
+            )
+            .await?;
+        return Ok(());
+    };
+    if handles
+        .flow
+        .sessions
+        .session_settings(&thread_key)
+        .await
+        .is_none()
+    {
+        handles
+            .flow
+            .platform
+            .reply_text(
+                message_id,
+                &format!(
+                    "⚠️ {}还没有会话，先用 `/new` 或 `/dir` 创建。",
+                    crate::bridge::display::feishu_side_label(&thread_key)
+                ),
+            )
+            .await?;
+        return Ok(());
+    }
+    apply_legacy_model_pick(handles, name, thread_key, message_id, &parsed).await
+}
+
+async fn apply_legacy_model_pick(
+    handles: &CommandHandles,
+    name: String,
+    thread_key: crate::config::ThreadKey,
+    message_id: &str,
+    parsed: &crate::backend::types::ModelInfo,
+) -> crate::error::Result<()> {
+    match handles
+        .flow
+        .sessions
+        .model_pick_decision(&handles.flow.backend, &thread_key, &parsed.provider_id)
+        .await
+    {
+        crate::bridge::handles::ModelPickDecision::Refuse(text) => {
+            handles.flow.platform.reply_text(message_id, &text).await?;
+        }
+        crate::bridge::handles::ModelPickDecision::Record {
+            target,
+            provider_fact,
+        } => {
+            let pending = matches!(target, crate::bridge::handles::PickTarget::Pending(_));
+            let outcome = match target {
+                crate::bridge::handles::PickTarget::Live(session_id) => {
+                    handles
+                        .flow
+                        .sessions
+                        .pick_model_expecting(
+                            &handles.flow.backend,
+                            &thread_key,
+                            Some(&session_id),
+                            provider_fact,
+                            &name,
+                            None,
+                        )
+                        .await
+                }
+                crate::bridge::handles::PickTarget::Pending(epoch) => {
+                    handles
+                        .flow
+                        .sessions
+                        .pick_pending_model(
+                            &handles.flow.backend,
+                            &thread_key,
+                            epoch,
+                            provider_fact,
+                            &name,
+                            None,
+                        )
+                        .await
+                }
+            };
+            let reply = classify_pick(
+                outcome,
+                "模型",
+                crate::bridge::display::feishu_side_label(&thread_key),
+            );
+            match reply {
+                PickReply::Applied { cleared_variant } => {
+                    let text = model_pick_text(
+                        &name,
+                        pending,
+                        cleared_variant.as_deref(),
+                        handles.flow.backend.owns_next_turn_pending(),
+                    );
+                    handles.flow.platform.reply_text(message_id, &text).await?;
+                }
+                PickReply::Failed(text) => {
+                    handles.flow.platform.reply_text(message_id, &text).await?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn model_pick_text(
+    name: &str,
+    pending: bool,
+    cleared_variant: Option<&str>,
+    owns_next_turn_pending: bool,
+) -> String {
+    if pending {
+        let extra = cleared_variant
+            .map(|v| format!("（已清除思考等级 `{v}`）"))
+            .unwrap_or_default();
+        return format!("Model: {name}（将在会话创建时生效）{extra}");
+    }
+    let extra = cleared_variant
+        .map(|v| format!("（已清除思考等级 `{v}`：新模型不支持）"))
+        .unwrap_or_default();
+    if owns_next_turn_pending {
+        format!("Model: {name}（已记录：将在下一条新消息生效）{extra}")
+    } else {
+        format!("Model: {name}（下一条消息开始生效）{extra}")
+    }
+}
+
+async fn try_config_option_model(
+    handles: &CommandHandles,
+    name: &str,
+    thread_key: &crate::config::ThreadKey,
+    message_id: &str,
+) -> crate::error::Result<bool> {
+    let Some(settings) = handles.flow.sessions.session_settings(thread_key).await else {
+        return Ok(false);
+    };
+    let Some(session_id) = settings.session_id.as_deref() else {
+        return Ok(false);
+    };
+    let Ok(Some(options)) = handles
+        .flow
+        .backend
+        .session_config_options(session_id, Some(&settings.directory))
+        .await
+    else {
+        return Ok(false);
+    };
+    let Some(option) = options.into_iter().find(|option| option.is_model()) else {
+        return Ok(false);
+    };
+    let choice = option
+        .choices()
+        .into_iter()
+        .find(|choice| choice.value == name || choice.name == name)
+        .cloned();
+    if let Some(choice) = choice {
+        let value = crate::backend::types::SessionConfigOptionValue::Select(choice.value);
+        match handles
+            .flow
+            .backend
+            .set_session_config_option(session_id, &option.id, &value, Some(&settings.directory))
+            .await
+        {
+            Ok(Some(_)) => {
+                handles
+                    .flow
+                    .platform
+                    .reply_text(message_id, &format!("Model: {}（已更新）。", choice.name))
+                    .await?;
+            }
+            Ok(None) => {
+                handles
+                    .flow
+                    .platform
+                    .reply_text(
+                        message_id,
+                        &capability_unavailable(handles, "不提供模型选择", "/model"),
+                    )
+                    .await?;
+            }
+            Err(error) => {
+                handles
+                    .flow
+                    .platform
+                    .reply_text(message_id, &format!("⚠️ 切换模型失败：{error}"))
+                    .await?;
+            }
+        }
+    } else {
+        let available = option
+            .choices()
+            .into_iter()
+            .map(|choice| format!("`{}`", choice.value))
+            .collect::<Vec<_>>()
+            .join("、");
+        handles
+            .flow
+            .platform
+            .reply_text(
+                message_id,
+                &format!("⚠️ 无效的模型 `{name}`；可用值：{available}。"),
+            )
+            .await?;
+    }
+    Ok(true)
+}

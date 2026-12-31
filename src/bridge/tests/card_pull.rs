@@ -3487,6 +3487,7 @@ fn parity_read(
         newest_user_is_cola_authored: false,
         capabilities: None,
         thread_settings: None,
+        config_options: None,
     }
 }
 

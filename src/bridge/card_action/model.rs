@@ -42,6 +42,11 @@ pub(crate) fn run<'a>(
         // Codex's provider scopes are both named `provider` but do opposite
         // things — #910).
         let level = value.get("level").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(option_id) =
+            level.strip_prefix(crate::feishu::card::picker::PICKER_LEVEL_CONFIG_OPTION_PREFIX)
+        {
+            return Some(pick_config_option(core, &thread_key, option_id, &picked).await);
+        }
         if level == crate::feishu::card::picker::PICKER_LEVEL_PROVIDER {
             // A Codex callback from a pre-#931 provider card is stale: its
             // one-page surface has no provider navigation and must not render a
@@ -69,6 +74,56 @@ pub(crate) fn run<'a>(
 
         Some(pick_model_ref(core, &thread_key, &picked, deadline).await)
     })
+}
+
+/// A Session Config Option model pick (ACP's `model`-category option): write
+/// the selected option value through the neutral config-option seam. The
+/// option applies immediately, so no mirror write or pending selection is
+/// involved.
+async fn pick_config_option(
+    core: &Arc<SharedCore>,
+    thread_key: &ThreadKey,
+    option_id: &str,
+    picked: &str,
+) -> CardActionResult {
+    let Some(settings) = core.session_settings(thread_key).await else {
+        return CardActionResult {
+            card: None,
+            toast: Some(format!(
+                "⚠️ {}还没有会话，先用 `/new` 或 `/dir` 创建。",
+                crate::bridge::display::feishu_side_label(thread_key)
+            )),
+        };
+    };
+    let Some(session_id) = settings.session_id.as_deref() else {
+        return CardActionResult {
+            card: None,
+            toast: Some("⚠️ 模型选择仅适用于当前活动的会话。".to_string()),
+        };
+    };
+    let value = crate::backend::types::SessionConfigOptionValue::Select(picked.to_string());
+    match core
+        .client
+        .set_session_config_option(session_id, option_id, &value, Some(&settings.directory))
+        .await
+    {
+        Ok(Some(_)) => CardActionResult {
+            card: None,
+            toast: Some(format!("Model: {picked}（已更新）")),
+        },
+        Ok(None) => CardActionResult {
+            card: None,
+            toast: Some(crate::bridge::command::capability_unavailable(
+                &core.command_handles(),
+                "不提供模型选择",
+                "/model",
+            )),
+        },
+        Err(error) => CardActionResult {
+            card: None,
+            toast: Some(format!("⚠️ 切换模型失败：{error}")),
+        },
+    }
 }
 
 /// A concrete **model-only** pick: record the override (and on a durable

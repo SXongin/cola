@@ -137,6 +137,11 @@ impl GenerationStrategy for V1Strategy {
             usage: crate::backend::UsageMode::PerTurn,
             questions: crate::backend::QuestionMode::Session,
             modes: true,
+
+            models: true,
+
+            settings: false,
+
             diffs: false,
             mcp: false,
         }

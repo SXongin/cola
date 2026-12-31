@@ -14,6 +14,7 @@
 //! OpenCode HTTP adapter and the test mock implement them. The DTOs the trait
 //! speaks live in [`types`], beside it (spec #860, #870).
 
+pub mod config_option;
 pub mod diff_html;
 pub mod file_content;
 pub mod lifecycle;
@@ -1236,6 +1237,51 @@ pub trait Backend: ServerLifecycle + Send + Sync {
     /// Available agents (`GET /agent`), for the `/agent` card picker. Empty on
     /// failure (the card degrades to a text prompt).
     async fn list_agents(&self) -> Vec<AgentInfo>;
+
+    /// Session-scoped agent choices for the `/agent` picker. The default
+    /// delegates to [`Self::list_agents`] (OpenCode/Codex keep one catalog);
+    /// a client whose choices live on the Session (ACP's mode config option
+    /// or legacy modes) overrides it.
+    async fn list_agents_for_session(&self, _session_id: Option<&str>) -> Vec<AgentInfo> {
+        self.list_agents().await
+    }
+
+    /// The Session's current agent/mode display name, when the client keeps
+    /// it as Session state rather than cola's mirror. The default answers
+    /// `None` (not applicable), keeping the caller's mirror value.
+    async fn session_agent(&self, _session_id: &str) -> Option<String> {
+        None
+    }
+
+    /// Whether a `/agent` pick switches the Session's agent immediately. The
+    /// default matches [`Self::keeps_session_selection`] (V2 OpenCode); a
+    /// client whose Session config options carry the selection overrides it.
+    fn switches_agent_on_pick(&self) -> bool {
+        self.keeps_session_selection()
+    }
+
+    /// Read one Session's **Session Config Options** (ADR-0147). `Ok(None)`
+    /// is not-applicable: a client with no config-option surface (OpenCode,
+    /// Codex, or an ACP agent that advertised none).
+    async fn session_config_options(
+        &self,
+        _session_id: &str,
+        _directory: Option<&str>,
+    ) -> Result<Option<Vec<crate::backend::types::SessionConfigOption>>> {
+        Ok(None)
+    }
+
+    /// Write one Session Config Option and return the complete updated option
+    /// set. `Ok(None)` is not-applicable (no config-option surface).
+    async fn set_session_config_option(
+        &self,
+        _session_id: &str,
+        _option_id: &str,
+        _value: &crate::backend::types::SessionConfigOptionValue,
+        _directory: Option<&str>,
+    ) -> Result<Option<Vec<crate::backend::types::SessionConfigOption>>> {
+        Ok(None)
+    }
 
     /// The registered skills, for the `/skill` picker and the `/skill <id>`
     /// resolution (spec #652, ticket #656). V2 reads `GET /api/skill`
