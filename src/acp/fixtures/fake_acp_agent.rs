@@ -51,6 +51,7 @@ fn main() {
     let mut session_prefix = "fake-session".to_string();
     let mut fixed_session_id: Option<String> = None;
     let mut hang_on_method: Option<String> = None;
+    let mut hang_method_remaining: Option<u32> = None;
     let mut next_session = 0u64;
     let mut prompt_updates: Vec<String> = Vec::new();
     let mut defer_prompt_updates = false;
@@ -78,6 +79,7 @@ fn main() {
     let mut client_request_next: Option<usize> = None;
     let mut client_request_session = String::new();
     let mut client_request_request_id: Option<String> = None;
+    let mut last_authenticate_id: Option<String> = None;
     let mut client_request_pending: HashMap<String, usize> = HashMap::new();
     let mut client_request_counter = 0u64;
     let mut client_request_terminal_id: Option<String> = None;
@@ -198,6 +200,9 @@ fn main() {
             }
             "--fixed-session-id" => fixed_session_id = arguments.next(),
             "--hang-on-method" => hang_on_method = arguments.next(),
+            "--hang-method-times" => {
+                hang_method_remaining = arguments.next().and_then(|value| value.parse().ok());
+            }
             "--prompt-update" => {
                 if let Some(update) = arguments.next() {
                     prompt_updates.push(update);
@@ -445,6 +450,7 @@ fn main() {
                                 Some(line),
                                 client_request_terminal_id.as_deref(),
                                 client_request_request_id.as_deref(),
+                                last_authenticate_id.as_deref(),
                                 &mut client_request_counter,
                                 &mut client_request_pending,
                             ) {
@@ -508,6 +514,7 @@ fn main() {
                 None,
                 client_request_terminal_id.as_deref(),
                 None,
+                last_authenticate_id.as_deref(),
                 &mut client_request_counter,
                 &mut client_request_pending,
             ) {
@@ -555,6 +562,9 @@ fn main() {
         let Some(id) = id_token(line) else {
             continue;
         };
+        if method == "authenticate" {
+            last_authenticate_id = Some(id.trim_matches('"').to_string());
+        }
         let line_session = string_field(line, "sessionId").unwrap_or_default();
         if method == client_request_trigger
             && !client_requests.is_empty()
@@ -598,6 +608,7 @@ fn main() {
                     None,
                     client_request_terminal_id.as_deref(),
                     client_request_request_id.as_deref(),
+                    last_authenticate_id.as_deref(),
                     &mut client_request_counter,
                     &mut client_request_pending,
                 ) {
@@ -710,7 +721,17 @@ fn main() {
             }
         }
         if hang_on_method.as_deref() == Some(method.as_str()) {
-            continue;
+            let should_hang = match hang_method_remaining.as_mut() {
+                Some(remaining) if *remaining == 0 => false,
+                Some(remaining) => {
+                    *remaining -= 1;
+                    true
+                }
+                None => true,
+            };
+            if should_hang {
+                continue;
+            }
         }
         let response = if method == "initialize" {
             if initialize_delay_ms > 0 {
@@ -1080,6 +1101,7 @@ fn expand_request_placeholders(
     request_id_token: Option<&str>,
     last_response: Option<&str>,
     remembered_terminal_id: Option<&str>,
+    last_authenticate_id: Option<&str>,
 ) -> String {
     let mut body = template.replace("{{sessionId}}", &escape(session_id));
     let request_value = match request_id_token.map(str::trim) {
@@ -1087,6 +1109,10 @@ fn expand_request_placeholders(
         _ => String::new(),
     };
     body = body.replace("{{requestId}}", &request_value);
+    body = body.replace(
+        "{{authenticateId}}",
+        &escape(last_authenticate_id.unwrap_or_default()),
+    );
     while let Some(start) = body.find("{{last.") {
         let rest = &body[start + 7..];
         let Some(end) = rest.find("}}") else {
@@ -1107,6 +1133,7 @@ fn expand_request_placeholders(
     body
 }
 
+#[allow(clippy::too_many_arguments)] // the scripted client-request context rides the fixture dispatcher (#1598)
 fn send_client_request(
     stdout: &mut io::Stdout,
     trace: Option<&str>,
@@ -1116,6 +1143,7 @@ fn send_client_request(
     last_response: Option<&str>,
     remembered_terminal_id: Option<&str>,
     request_id_token: Option<&str>,
+    last_authenticate_id: Option<&str>,
     counter: &mut u64,
     pending: &mut HashMap<String, usize>,
 ) -> bool {
@@ -1128,6 +1156,7 @@ fn send_client_request(
         request_id_token,
         last_response,
         remembered_terminal_id,
+        last_authenticate_id,
     );
     let trimmed = body.trim();
     if !trimmed.starts_with('{') {
@@ -1152,7 +1181,7 @@ fn send_client_notification(
     request_id_token: Option<&str>,
     last_response: Option<&str>,
 ) -> bool {
-    let body = expand_request_placeholders(template, session_id, request_id_token, last_response, None);
+    let body = expand_request_placeholders(template, session_id, request_id_token, last_response, None, None);
     let trimmed = body.trim();
     if !trimmed.starts_with('{') {
         return false;

@@ -73,6 +73,15 @@ fn request_count(fake: &FakeAcpAgent, method: &str) -> usize {
         .count()
 }
 
+fn authenticate_request_id(fake: &FakeAcpAgent) -> String {
+    let (_, request) = fake
+        .requests()
+        .into_iter()
+        .find(|(method, _)| method == "authenticate")
+        .expect("authenticate request in trace");
+    request["id"].to_string()
+}
+
 #[tokio::test]
 async fn auth_required_on_session_new_lists_methods_and_retries_after_authenticate() {
     let fake = FakeAcpAgent::new();
@@ -1609,6 +1618,369 @@ async fn prompt_auth_required_race_with_concurrent_authenticate_continues_prompt
     );
     assert_eq!(request_count(&fake, "authenticate"), 1);
     assert_eq!(request_count(&fake, "session/prompt"), 4);
+}
+
+#[test]
+fn retained_auth_origins_are_bounded_and_cleaned_on_lifecycle_end() {
+    use crate::acp::transport::{OriginInfo, RequestOrigins};
+    let origins: RequestOrigins = Default::default();
+    let auth = Arc::new(crate::acp::auth::AcpAuth::new("nonce", 1));
+    let epoch = auth.epoch();
+    let pending = auth
+        .register_at("", "/work", None, epoch)
+        .expect("not aborted")
+        .expect("pending auth request");
+    let auth_id = auth.list(None)[0].id.clone();
+    for request_id in 100..109u64 {
+        let origin = origins.register_origin(
+            request_id,
+            OriginInfo {
+                session_id: None,
+                directory: Some("/work".into()),
+                auth_request_id: Some(auth_id.clone()),
+            },
+        );
+        auth.retain_request_origin(&auth_id, origin);
+    }
+    assert!(
+        origins.lookup_origin("100").is_none(),
+        "the per-request cap evicts the oldest retained origin"
+    );
+    assert!(origins.lookup_origin("108").is_some());
+    auth.resolve_all();
+    assert!(
+        origins.lookup_origin("108").is_none(),
+        "resolve_all drops the auth request's retained origins"
+    );
+    drop(pending);
+
+    let epoch = auth.epoch();
+    let _pending = auth
+        .register_at("", "/work", None, epoch)
+        .expect("not aborted")
+        .expect("second pending auth request");
+    let second_id = auth.list(None)[0].id.clone();
+    let origin = origins.register_origin(
+        201,
+        OriginInfo {
+            session_id: None,
+            directory: Some("/work".into()),
+            auth_request_id: Some(second_id.clone()),
+        },
+    );
+    auth.retain_request_origin(&second_id, origin);
+    assert!(origins.lookup_origin("201").is_some());
+    auth.remove(&second_id);
+    assert!(
+        origins.lookup_origin("201").is_none(),
+        "removing an auth request drops its retained origins"
+    );
+
+    let epoch = auth.epoch();
+    let _pending = auth
+        .register_at("", "/work", None, epoch)
+        .expect("not aborted")
+        .expect("third pending auth request");
+    let third_id = auth.list(None)[0].id.clone();
+    let origin = origins.register_origin(
+        301,
+        OriginInfo {
+            session_id: None,
+            directory: Some("/work".into()),
+            auth_request_id: Some(third_id.clone()),
+        },
+    );
+    auth.retain_request_origin(&third_id, origin);
+    assert!(origins.lookup_origin("301").is_some());
+    auth.abort("agent exited");
+    assert!(
+        origins.lookup_origin("301").is_none(),
+        "abort/process death drops retained origins"
+    );
+}
+
+#[tokio::test]
+async fn late_loopback_url_after_authenticate_timeout_stays_auth_scoped() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let late_request = json!({
+        "method": "elicitation/create",
+        "params": {
+            "requestId": "{{authenticateId}}",
+            "mode": "url",
+            "elicitationId": "late-loop-1",
+            "url": "http://localhost.:1455/callback",
+            "message": "请在主机完成登录"
+        }
+    });
+    let args = vec![
+        "--auth-method".to_string(),
+        auth_method("login", "浏览器登录"),
+        "--auth-required-method".to_string(),
+        "session/new".to_string(),
+        "--auth-required-times".to_string(),
+        "1".to_string(),
+        "--hang-on-method".to_string(),
+        "authenticate".to_string(),
+        "--hang-method-times".to_string(),
+        "1".to_string(),
+        "--session-capability".to_string(),
+        "list".to_string(),
+        "--client-request-force-on".to_string(),
+        "session/list".to_string(),
+        "--client-request".to_string(),
+        late_request.to_string(),
+    ];
+    let client = Arc::new(
+        AcpClient::new(config_with_args(&fake, &args)).with_timeouts(AcpTimeouts {
+            auth: Duration::from_millis(120),
+            ..AcpTimeouts::default()
+        }),
+    );
+    let task_client = Arc::clone(&client);
+    let directory = project_text.clone();
+    let create = tokio::spawn(async move { task_client.create_session(&session_input(&directory)).await });
+    let pending = wait_auth(&client, &project_text, 1).await;
+    let timed_out = client
+        .select_auth_method("", &pending[0].id, "login", Some(&project_text))
+        .await
+        .expect("authenticate attempt")
+        .expect("timeout keeps the auth surface");
+    assert_eq!(timed_out.fallback, Some(AuthFallback::Timeout));
+    let authenticate_id = authenticate_request_id(&fake);
+    let retained = client
+        .request_origins
+        .lookup_origin(&authenticate_id)
+        .expect("timed-out authenticate origin is retained");
+    assert_eq!(retained.auth_request_id.as_deref(), Some(pending[0].id.as_str()));
+
+    client
+        .list_sessions(crate::backend::types::SessionListQuery::default())
+        .await
+        .expect("late elicitation trigger request");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({"action": "cancel"}),
+        "late loopback URL is answered cancel: {responses:?}"
+    );
+    assert!(
+        client
+            .list_questions(Some(&project_text))
+            .await
+            .expect("list questions")
+            .is_empty(),
+        "late loopback URL never creates an ordinary consent question"
+    );
+    let requests = client
+        .list_auth_requests(Some(&project_text))
+        .await
+        .expect("list auth requests");
+    assert_eq!(requests.len(), 1, "pending auth request is preserved");
+    assert_eq!(requests[0].fallback, Some(AuthFallback::Loopback));
+    assert!(requests[0].retryable);
+    assert!(
+        requests[0]
+            .url
+            .as_deref()
+            .is_some_and(|url| url.contains("localhost."))
+    );
+    let card = crate::feishu::card::auth::build_auth_card(&requests[0], &project_text);
+    let card = card_text(&card);
+    assert!(card.contains("本机回环地址"), "{card}");
+    assert!(card.contains("🔄 重试"), "{card}");
+    assert!(!card.contains("认证已完成"), "{card}");
+    assert!(
+        !create.is_finished(),
+        "pending session/new is not reported success"
+    );
+    assert_eq!(
+        client
+            .retry_auth("", &pending[0].id, Some(&project_text))
+            .await
+            .expect("retry after host login"),
+        AuthRetryOutcome::Resolved
+    );
+    let session = create
+        .await
+        .expect("create task")
+        .expect("session created after retry");
+    assert!(!session.id.is_empty());
+    assert_eq!(request_count(&fake, "authenticate"), 2);
+    assert!(
+        client.request_origins.lookup_origin(&authenticate_id).is_none(),
+        "resolution drops the retained origin"
+    );
+    assert!(
+        client
+            .list_auth_requests(Some(&project_text))
+            .await
+            .expect("list")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn late_auth_scoped_url_and_form_after_timeout_stay_routed_and_cleanup() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let late_url = json!({
+        "method": "elicitation/create",
+        "params": {
+            "requestId": "{{authenticateId}}",
+            "mode": "url",
+            "elicitationId": "late-url-1",
+            "url": "https://auth.example.test/connect",
+            "message": "请授权仓库访问"
+        }
+    });
+    let late_form = json!({
+        "method": "elicitation/create",
+        "params": {
+            "requestId": "{{authenticateId}}",
+            "mode": "form",
+            "message": "请填写仓库",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "title": "仓库"}
+                },
+                "required": ["repo"]
+            }
+        }
+    });
+    let args = vec![
+        "--auth-method".to_string(),
+        auth_method("login", "浏览器登录"),
+        "--auth-required-method".to_string(),
+        "session/new".to_string(),
+        "--auth-required-times".to_string(),
+        "1".to_string(),
+        "--hang-on-method".to_string(),
+        "authenticate".to_string(),
+        "--hang-method-times".to_string(),
+        "1".to_string(),
+        "--session-capability".to_string(),
+        "list".to_string(),
+        "--client-request-force-on".to_string(),
+        "session/list".to_string(),
+        "--client-request".to_string(),
+        late_url.to_string(),
+        "--client-request".to_string(),
+        late_form.to_string(),
+    ];
+    let client = Arc::new(
+        AcpClient::new(config_with_args(&fake, &args)).with_timeouts(AcpTimeouts {
+            auth: Duration::from_millis(120),
+            ..AcpTimeouts::default()
+        }),
+    );
+    let task_client = Arc::clone(&client);
+    let directory = project_text.clone();
+    let create = tokio::spawn(async move { task_client.create_session(&session_input(&directory)).await });
+    let pending = wait_auth(&client, &project_text, 1).await;
+    client
+        .select_auth_method("", &pending[0].id, "login", Some(&project_text))
+        .await
+        .expect("authenticate attempt")
+        .expect("timeout keeps the auth surface");
+    let authenticate_id = authenticate_request_id(&fake);
+    assert!(client.request_origins.lookup_origin(&authenticate_id).is_some());
+
+    client
+        .list_sessions(crate::backend::types::SessionListQuery::default())
+        .await
+        .expect("first late elicitation trigger");
+    let url_questions = wait_until("late auth-scoped URL question", || async {
+        let questions = client.list_questions(Some(&project_text)).await.ok()?;
+        (questions.len() == 1).then_some(questions)
+    })
+    .await;
+    assert!(url_questions[0].is_directory());
+    assert_eq!(
+        url_questions[0].url.as_deref(),
+        Some("https://auth.example.test/connect")
+    );
+    assert!(
+        client
+            .list_questions(Some("/definitely/foreign/dir"))
+            .await
+            .expect("foreign list")
+            .is_empty(),
+        "the late elicitation stays on its originating directory, not foreign routing"
+    );
+    let requests = client
+        .list_auth_requests(Some(&project_text))
+        .await
+        .expect("list auth requests");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].fallback, Some(AuthFallback::Timeout));
+    assert_eq!(requests[0].instructions.as_deref(), Some("请授权仓库访问"));
+    assert_eq!(
+        requests[0].url.as_deref(),
+        Some("https://auth.example.test/connect")
+    );
+    client
+        .reject_question("", &url_questions[0].id, Some(&project_text))
+        .await
+        .expect("reject late URL question");
+    wait_until("late URL question removed", || async {
+        client
+            .list_questions(Some(&project_text))
+            .await
+            .expect("list")
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+
+    client
+        .list_sessions(crate::backend::types::SessionListQuery::default())
+        .await
+        .expect("second late elicitation trigger");
+    let form_questions = wait_until("late auth-scoped form question", || async {
+        let questions = client.list_questions(Some(&project_text)).await.ok()?;
+        (questions.len() == 1).then_some(questions)
+    })
+    .await;
+    assert!(form_questions[0].is_directory());
+    assert_eq!(form_questions[0].title, "请填写仓库");
+    assert!(!form_questions[0].questions.is_empty());
+    client
+        .reject_question("", &form_questions[0].id, Some(&project_text))
+        .await
+        .expect("reject late form question");
+    wait_until("late form question removed", || async {
+        client
+            .list_questions(Some(&project_text))
+            .await
+            .expect("list")
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+
+    client.detach(Duration::from_secs(2)).await;
+    let create_result = create.await.expect("create task");
+    assert!(
+        create_result.is_err(),
+        "process detach aborts the pending auth wait"
+    );
+    assert!(
+        client.request_origins.lookup_origin(&authenticate_id).is_none(),
+        "process death/abort drops the retained auth origin"
+    );
+    assert!(
+        client
+            .list_auth_requests(Some(&project_text))
+            .await
+            .expect("list")
+            .is_empty()
+    );
 }
 
 #[test]

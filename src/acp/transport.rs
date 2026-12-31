@@ -767,19 +767,6 @@ impl AcpProcess {
         .await
     }
 
-    /// [`Self::request_with_timeout_with_origin`] with full initiating context.
-    pub(crate) async fn request_with_timeout_origin_info(
-        &self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-        origins: RequestOrigins,
-        info: OriginInfo,
-    ) -> Result<Value> {
-        self.request_with_timeout_origin(method, params, timeout, Some((origins, info)))
-            .await
-    }
-
     async fn request_with_timeout_origin(
         &self,
         method: &str,
@@ -999,6 +986,12 @@ impl AcpRequest {
             method: self.method.clone(),
             millis: timeout.as_millis(),
         }
+    }
+
+    /// Detach this request's origin attribution so a timed-out auth request can
+    /// keep its request-id origin alive beyond the request handle's lifetime.
+    pub(crate) fn take_origin(&mut self) -> Option<RequestOrigin> {
+        self._origin.take()
     }
 }
 
