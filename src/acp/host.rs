@@ -401,9 +401,8 @@ impl AcpHost {
             };
         let (questions, form, url, elicitation_id, uncollectable) = match parsed.mode {
             ElicitationKind::Form(schema) => {
-                let uncollectable = elicitation::secret_uncollectable(&schema);
                 let questions = schema.fields.iter().map(|field| field.info.clone()).collect();
-                (questions, Some(schema), None, None, uncollectable)
+                (questions, Some(schema), None, None, None)
             }
             ElicitationKind::Url { elicitation_id, url } => {
                 (Vec::new(), None, Some(url), Some(elicitation_id), None)
