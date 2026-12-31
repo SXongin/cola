@@ -255,14 +255,13 @@ pub(super) async fn submit_answered_question(
         return Some(r);
     }
     tracing::info!(
-        "Question answered: {} session={} -> {:?}",
+        "Question answered: {} session={}",
         click.req_id,
         click
             .value
             .get("session_id")
             .and_then(|v| v.as_str())
-            .unwrap_or(""),
-        answers
+            .unwrap_or("")
     );
     let cached = resolve_blocks(
         flow,
@@ -747,7 +746,7 @@ pub(super) async fn submit_question_click(
     {
         return Some(r);
     }
-    Some(finish_question_submission(flow, handles, click, &snapshot, &answers).await)
+    Some(finish_question_submission(flow, handles, click, &snapshot).await)
 }
 
 /// A bottom-submit click can carry typed text for the open question's input.
@@ -947,17 +946,15 @@ pub(super) async fn finish_question_submission(
     handles: &FlowHandles,
     click: &QuestionClick<'_>,
     snapshot: &super::flow::QuestionSnapshot,
-    answers: &[crate::backend::types::FormAnswer],
 ) -> CardActionResult {
     tracing::info!(
-        "Question submitted: {} session={} -> {:?}",
+        "Question submitted: {} session={}",
         click.req_id,
         click
             .value
             .get("session_id")
             .and_then(|v| v.as_str())
-            .unwrap_or(""),
-        answers
+            .unwrap_or("")
     );
     let cached = resolve_blocks(
         flow,

@@ -3259,9 +3259,19 @@ async fn secret_format_required_card_is_answerable_and_accepts_typed_value() {
         !text.contains("私密输入"),
         "a password-format ACP field is not decline-only: {text}"
     );
+    let inputs = crate::bridge::test_support::card_inputs(card);
+    assert_eq!(inputs.len(), 1, "the masked field renders one input: {card}");
+    let input = inputs[0];
+    assert_eq!(input["input_type"], "password", "the input is masked: {input}");
     assert!(
-        card.to_string().contains("\"tag\":\"input\""),
-        "the password field renders an answerable input: {card}"
+        input.get("rows").is_none(),
+        "password input is single-line: {input}"
+    );
+    assert!(input.get("auto_resize").is_none(), "{input}");
+    assert!(input.get("max_rows").is_none(), "{input}");
+    assert!(
+        input.get("default_value").is_none(),
+        "no secret default is echoed: {input}"
     );
     let submit = custom_answer_submit_callback(card, json!({ "custom_0": "s3cr3t" }));
     let message_id = app
@@ -3273,7 +3283,8 @@ async fn secret_format_required_card_is_answerable_and_accepts_typed_value() {
         .expect("standalone password form record")
         .message_id
         .clone();
-    app.host_action_on_message(submit, &message_id)
+    let result = app
+        .host_action_on_message(submit, &message_id)
         .await
         .expect("password card submit");
     let responses = fake.wait_for_client_responses(1).await;
@@ -3281,6 +3292,39 @@ async fn secret_format_required_card_is_answerable_and_accepts_typed_value() {
         responses[0]["result"],
         json!({ "action": "accept", "content": { "password": "s3cr3t" } }),
         "the card sends the exact typed password on accept: {responses:?}"
+    );
+    assert!(
+        !result
+            .card
+            .as_ref()
+            .map(card_text)
+            .unwrap_or_default()
+            .contains("s3cr3t"),
+        "the completion card must not echo the secret"
+    );
+    let completion = result.card.as_ref().expect("completion card");
+    assert!(card_text(completion).contains("已隐藏"), "{completion}");
+    let cached = app
+        .question
+        .answered_result(&pending[0].id)
+        .await
+        .expect("answered result is cached");
+    assert!(
+        !cached
+            .card
+            .as_ref()
+            .map(card_text)
+            .unwrap_or_default()
+            .contains("s3cr3t"),
+        "the answered-result cache must not retain the secret"
+    );
+    assert!(
+        !app.question.has_question(&pending[0].id).await,
+        "the in-flight question state is dropped after settle"
+    );
+    assert!(
+        !format!("{:?}", platform.calls.lock().await).contains("s3cr3t"),
+        "no recorded card call may carry the raw secret"
     );
     assert!(client.list_questions(None).await.expect("list").is_empty());
 }

@@ -614,6 +614,7 @@ fn elicitation_field(name: &str, field: &Value, required: bool) -> Option<Questi
         default_value: None,
         accept_blank_submit: false,
         secret,
+        masked: false,
     })
 }
 

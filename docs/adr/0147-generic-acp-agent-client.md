@@ -35,6 +35,12 @@
 > `context_window`, ACP `usage_update` maps `used`/`size`/`cost` into the
 > Session's own usage snapshot (never a foreign Session's or the model-keyed
 > window read), and the Turn Footer renders the reported cost unit.
+> **Amended (2026-12-31, #1596, secret formats)**: ACP string fields with
+> `format: "password"` or `"secret"` are collected through Feishu's masked
+> password input with post-submit redaction (`QuestionInfo.masked`), not made
+> decline-only; legacy MCP/Location Form/Codex secret forms keep the
+> `SecretInput` refusal.
+>
 > **Amended (2026-12-31, #1596)**: ACP elicitation lands — initialize advertises
 > `elicitation` with `form` and `url`; form requests map flat primitive/enum/
 > required/default schemas onto the neutral Question/Form surface with answer
@@ -460,3 +466,11 @@ handlers:
   never broadcasts to unrelated Chats. Adapter `AgentCapabilities.questions`
   now declares the session/questions surface (`QuestionMode::Session`), while
   existing MCP elicitation and Location Form behavior stays unchanged.
+- Secret-format ACP string fields (`format: "password"` or `"secret"`) remain
+  answerable rather than decline-only: they render Feishu's masked password
+  input, reply `accept` with the exact typed value, and are redacted from every
+  post-submit display, card, receipt, cache and log view as `••••••（已隐藏）`.
+  This is display masking, not end-to-end encryption — the callback still
+  carries plaintext to cola and the agent. Legacy MCP/Location Form and Codex
+  secret forms remain `SecretInput` decline-only (ADR-0103's 2026-12-31
+  update).

@@ -595,7 +595,16 @@ pub struct QuestionInfo {
     /// value must never be collected on a shared card, so the whole request
     /// is uncollectable with [`UncollectableReason::SecretInput`].
     pub secret: bool,
+    /// ACP secret-format string field collected through a masked password
+    /// input and redacted from every rendered/stored answer view after entry.
+    /// Distinct from [`Self::secret`], which keeps legacy MCP/Location/Codex
+    /// forms decline-only.
+    pub masked: bool,
 }
+
+/// The user-facing placeholder shown in place of a masked field's answer in
+/// completion bodies, receipts, headings, cards and cached state.
+pub const MASKED_ANSWER_DISPLAY: &str = "••••••（已隐藏）";
 
 impl QuestionInfo {
     /// Whether this field's answer is a list of values (V2 `multiselect`).
@@ -622,6 +631,9 @@ impl QuestionInfo {
     /// line (a custom answer, kept verbatim on the wire but never allowed to
     /// break the card's markdown).
     pub fn display_values(&self, values: &[String]) -> Vec<String> {
+        if self.masked && !values.is_empty() {
+            return vec![MASKED_ANSWER_DISPLAY.to_string()];
+        }
         values
             .iter()
             .map(|value| {

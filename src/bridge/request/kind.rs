@@ -2095,6 +2095,21 @@ mod tests {
     }
 
     #[test]
+    fn a_masked_question_receipt_never_contains_the_raw_answer() {
+        let masked = crate::backend::types::QuestionInfo {
+            key: "password".into(),
+            question: "密码".into(),
+            header: "密码".into(),
+            kind: crate::backend::types::FormFieldKind::String,
+            masked: true,
+            ..Default::default()
+        };
+        let receipt = question_receipt(&[masked], &[Some(vec!["hunter2".into()])]);
+        assert!(!receipt.contains("hunter2"), "{receipt}");
+        assert!(receipt.contains("已隐藏"), "{receipt}");
+    }
+
+    #[test]
     fn describe_edit_permission_shows_diff_not_raw_metadata() {
         let diff = "\
 Index: /proj/src/main.rs
