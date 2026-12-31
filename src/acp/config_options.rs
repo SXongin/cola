@@ -235,6 +235,7 @@ impl AcpClient {
                 .choices()
                 .into_iter()
                 .map(|choice| AgentInfo {
+                    value: Some(choice.value.clone()),
                     name: if choice.name.is_empty() {
                         choice.value.clone()
                     } else {
@@ -253,6 +254,7 @@ impl AcpClient {
                     .available_modes
                     .into_iter()
                     .map(|mode| AgentInfo {
+                        value: Some(mode.id),
                         name: mode.name,
                         description: mode.description,
                         mode: Some("primary".to_string()),
@@ -430,7 +432,8 @@ impl AcpClient {
             let choice = option
                 .choices()
                 .into_iter()
-                .find(|choice| choice.value == agent || choice.name == agent)
+                .find(|choice| choice.value == agent)
+                .or_else(|| option.choices().into_iter().find(|choice| choice.name == agent))
                 .ok_or_else(|| BridgeError::Client {
                     client: "acp",
                     detail: format!("unknown ACP session mode `{agent}`"),
@@ -449,7 +452,8 @@ impl AcpClient {
         let mode = modes
             .available_modes
             .iter()
-            .find(|mode| mode.id == agent || mode.name == agent)
+            .find(|mode| mode.id == agent)
+            .or_else(|| modes.available_modes.iter().find(|mode| mode.name == agent))
             .ok_or_else(|| BridgeError::Client {
                 client: "acp",
                 detail: format!("unknown ACP legacy session mode `{agent}`"),

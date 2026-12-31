@@ -1242,3 +1242,142 @@ async fn after_send_growth_page_is_marked_ambiguous_and_not_reposted() {
         "page 4 is tracked after its send: {slots:?}"
     );
 }
+
+#[tokio::test]
+async fn overlapping_settings_clicks_serialize_writes_and_latest_wins() {
+    use std::sync::atomic::Ordering;
+    let options = vec![SessionConfigOption {
+        id: "speed".into(),
+        name: "Speed".into(),
+        description: Some("Response speed".into()),
+        category: Some("other".into()),
+        kind: SessionConfigOptionKind::Select,
+        current_value: SessionConfigOptionValue::Select("fast".into()),
+        options: vec![
+            choice("fast", "Fast", None),
+            choice("balanced", "Balanced", None),
+            choice("slow", "Slow", None),
+        ],
+        groups: Vec::new(),
+    }];
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.with_session_config_options("ses_test", options);
+    let gate_slot = backend.session_supports_settings_gate.clone();
+    let entered = backend.session_supports_settings_gate_entered.clone();
+    let calls = backend.set_config_option_calls.clone();
+    let stored = backend.session_config_options.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+
+    let card = reply_card_after_command(&app, &platform, "/settings", "msg_overlap").await;
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    *gate_slot.lock().unwrap() = Some(std::sync::Arc::clone(&gate));
+    let older_button = card_buttons(&card)
+        .into_iter()
+        .find(|button| button["value"]["option_id"] == "speed" && button["value"]["value"] == "balanced")
+        .expect("older speed button")
+        .clone();
+    let newer_button = card_buttons(&card)
+        .into_iter()
+        .find(|button| button["value"]["option_id"] == "speed" && button["value"]["value"] == "slow")
+        .expect("newer speed button")
+        .clone();
+
+    let older = tokio::spawn({
+        let app = std::sync::Arc::clone(&app);
+        let value = older_button["value"].clone();
+        async move { app.host_action_on_message(value, "msg_overlap").await }
+    });
+    wait_for("older settings click parked before write", || async {
+        (entered.load(Ordering::SeqCst) == 1).then_some(())
+    })
+    .await;
+    let newer = app
+        .host_action_on_message(newer_button["value"].clone(), "msg_overlap")
+        .await
+        .expect("newer click acks");
+    let newer_card = newer.card.expect("newer click returns its updated card");
+    assert!(
+        card_text(&newer_card).contains("当前：Slow"),
+        "newer click's card reflects the newest value: {}",
+        card_text(&newer_card)
+    );
+    gate.add_permits(1);
+    let older = older
+        .await
+        .expect("older click joins")
+        .expect("older click returns");
+    assert!(older.card.is_none(), "superseded older click does not repaint");
+    assert!(
+        older.toast.as_deref().unwrap_or_default().contains("最新操作"),
+        "older click reports it was superseded: {:?}",
+        older.toast
+    );
+
+    let recorded = calls.lock().await.clone();
+    assert_eq!(recorded.len(), 1, "only the newer click writes: {recorded:?}");
+    assert_eq!(
+        recorded[0].2,
+        SessionConfigOptionValue::Select("slow".into()),
+        "the last write equals the newer click"
+    );
+    let state = stored
+        .lock()
+        .await
+        .get("ses_test")
+        .cloned()
+        .expect("options remain");
+    let speed = state.iter().find(|option| option.id == "speed").expect("speed");
+    assert_eq!(
+        speed.current_value,
+        SessionConfigOptionValue::Select("slow".into()),
+        "agent state reflects the newer click, not the stale older value"
+    );
+}
+
+#[tokio::test]
+async fn model_text_config_read_error_refuses_without_legacy_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.with_session_config_options("ses_test", sample_options());
+    *backend.fail_session_config_options.lock().await = Some("config read failed".to_string());
+    let calls = backend.set_config_option_calls.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+
+    send_command(
+        &app,
+        "/model opencode-go/deepseek-v4-flash",
+        "msg_model_read_fail",
+    )
+    .await;
+    let text = platform.texts().await.join("\n");
+    assert!(
+        text.contains("读取模型配置失败") && text.contains("config read failed"),
+        "the read failure is surfaced clearly: {text}"
+    );
+    assert!(
+        !text.contains("下一条消息开始生效") && !text.contains("Model:"),
+        "read failure must not fall through to legacy success: {text}"
+    );
+    let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
+    let entry = app
+        .sessions
+        .lock()
+        .await
+        .get_active(&key)
+        .cloned()
+        .expect("session mapping remains");
+    assert!(
+        entry.model.is_none(),
+        "no legacy mirror override is recorded: {:?}",
+        entry.model
+    );
+    assert!(
+        calls.lock().await.is_empty(),
+        "no config-option write happens when the read failed"
+    );
+}

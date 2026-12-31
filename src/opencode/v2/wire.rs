@@ -231,6 +231,7 @@ pub(super) struct RawAgentInfo {
 impl RawAgentInfo {
     pub(super) fn into_neutral(self) -> AgentInfo {
         AgentInfo {
+            value: None,
             name: self.id,
             description: self.description,
             mode: self.mode,

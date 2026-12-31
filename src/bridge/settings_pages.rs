@@ -5,7 +5,7 @@
 //! is bound to the owning Chat/Topic and Session.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 const MAX_TRACKED_PAGE_SETS: usize = 128;
 
@@ -67,6 +67,11 @@ fn prune(state: &mut State) {
 #[derive(Default)]
 pub(crate) struct SettingsPageStore {
     state: Mutex<State>,
+    /// Per-session write serialization for `/settings` config-option changes.
+    /// Weak references keep only live gates; a writer holds an `Arc` while it
+    /// waits and writes, so concurrent clicks for one Session cannot land out
+    /// of click order or overwrite a newer value with an older one.
+    write_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl SettingsPageStore {
@@ -153,6 +158,20 @@ impl SettingsPageStore {
             .locks
             .get(token)
             .cloned()
+    }
+
+    /// The per-session serialization point for settings writes. Two clicks on
+    /// the same Session order their writes through this lock; the loser then
+    /// re-checks its action sequence and skips a superseded write.
+    pub(crate) fn session_write_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.write_locks.lock().expect("settings write locks");
+        if let Some(lock) = locks.get(session_id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(session_id.to_string(), Arc::downgrade(&lock));
+        lock
     }
 
     /// Reserve one growth page slot before its create starts, so no second

@@ -890,7 +890,7 @@ async fn model_and_agent_picks_write_their_acp_config_options() {
     assert!(card_text(&agent_card).contains("Architect"));
     let agent_pick = card_buttons(&agent_card)
         .into_iter()
-        .find(|button| button["value"]["action"] == "agent" && button["value"]["value"] == "Architect")
+        .find(|button| button["value"]["action"] == "agent" && button["value"]["value"] == "architect")
         .expect("agent option button");
     app.host_action(agent_pick["value"].clone())
         .await
@@ -906,6 +906,98 @@ async fn model_and_agent_picks_write_their_acp_config_options() {
             .then_some(())
     })
     .await;
+}
+
+#[tokio::test]
+async fn duplicate_mode_display_names_select_each_distinct_value() {
+    let options = vec![select_option(
+        "mode",
+        "Mode",
+        "mode",
+        "plan-a",
+        choices(&[("plan-a", "Plan"), ("plan-b", "Plan")]),
+    )];
+    let args = config_args(&options);
+    let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+    send_command(&app, "/agent", "msg_agent_duplicate").await;
+    let card = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .rev()
+        .find_map(|call| match call {
+            PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
+            _ => None,
+        })
+        .expect("agent card");
+    let text = card_text(&card);
+    assert!(
+        text.contains("Plan — plan-a") && text.contains("Plan — plan-b"),
+        "duplicate display names are disambiguated: {text}"
+    );
+    let buttons = card_buttons(&card)
+        .into_iter()
+        .filter(|button| button["value"]["action"] == "agent")
+        .collect::<Vec<_>>();
+    assert_eq!(buttons.len(), 2, "both mode choices render: {buttons:?}");
+    let second = buttons
+        .into_iter()
+        .find(|button| button["value"]["value"] == "plan-b")
+        .expect("second duplicate-name choice carries its exact value");
+    let ack = app
+        .host_action_on_message(second["value"].clone(), "msg_agent_duplicate_click")
+        .await
+        .expect("duplicate-name pick acks");
+    let refreshed = ack.card.expect("agent card refreshes");
+    wait_until("plan-b mode write", || async {
+        fake.requests()
+            .into_iter()
+            .any(|(method, request)| {
+                method == "session/set_config_option"
+                    && request["params"]["configId"] == "mode"
+                    && request["params"]["value"] == "plan-b"
+            })
+            .then_some(())
+    })
+    .await;
+    let first = card_buttons(&refreshed)
+        .into_iter()
+        .find(|button| button["value"]["action"] == "agent" && button["value"]["value"] == "plan-a")
+        .expect("first duplicate-name choice carries its exact value")
+        .clone();
+    app.host_action_on_message(first["value"].clone(), "msg_agent_duplicate_click")
+        .await
+        .expect("first duplicate-name pick acks");
+    wait_until("plan-a mode write", || async {
+        fake.requests()
+            .into_iter()
+            .any(|(method, request)| {
+                method == "session/set_config_option"
+                    && request["params"]["configId"] == "mode"
+                    && request["params"]["value"] == "plan-a"
+            })
+            .then_some(())
+    })
+    .await;
+    let writes = fake
+        .requests()
+        .into_iter()
+        .filter(|(method, request)| {
+            method == "session/set_config_option" && request["params"]["configId"] == "mode"
+        })
+        .map(|(_, request)| {
+            request["params"]["value"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        writes,
+        vec!["plan-b".to_string(), "plan-a".to_string()],
+        "each duplicate-name choice selects its exact distinct value"
+    );
 }
 
 #[tokio::test]
@@ -1601,7 +1693,7 @@ async fn slow_agent_pick_acks_progress_and_patches_after_completion() {
         .expect("agent card");
     let pick = card_buttons(&card)
         .into_iter()
-        .find(|button| button["value"]["action"] == "agent" && button["value"]["value"] == "Architect")
+        .find(|button| button["value"]["action"] == "agent" && button["value"]["value"] == "architect")
         .expect("agent mode button")
         .clone();
     let started = std::time::Instant::now();

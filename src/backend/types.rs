@@ -157,6 +157,11 @@ impl SessionListInfo {
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentInfo {
     pub name: String,
+    /// The callback/wire value selecting this agent when it differs from the
+    /// display name (ACP mode choices carry an exact option value beside a
+    /// possibly duplicated display name). `None` falls back to `name`.
+    #[serde(default)]
+    pub value: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
@@ -166,17 +171,30 @@ pub struct AgentInfo {
 }
 
 impl AgentInfo {
-    /// The server's default agent: the first primary, visible agent in
+    /// The exact value a picker button sends and a selection applies.
+    pub fn callback_value(&self) -> &str {
+        self.value
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&self.name)
+    }
+
+    /// The server's default agent entry: the first primary, visible agent in
     /// `GET /agent` order. The server's own agent service sorts the configured
     /// default (or `build`) first, so this is its `defaultInfo` fallback
     /// without a `/config` round trip — an ordering the live V2 selection
     /// chain validates against a real server whose `default_agent` is a custom
     /// agent. `None` when the server listed nothing usable.
-    pub fn default_agent(agents: &[AgentInfo]) -> Option<String> {
+    pub fn default_agent_info(agents: &[AgentInfo]) -> Option<&AgentInfo> {
         agents
             .iter()
             .find(|a| a.mode.as_deref() != Some("subagent") && a.hidden != Some(true))
-            .map(|a| a.name.clone())
+    }
+
+    /// The default agent's callback value (exact option value when the client
+    /// supplies one, else its name).
+    pub fn default_agent(agents: &[AgentInfo]) -> Option<String> {
+        Self::default_agent_info(agents).map(|agent| agent.callback_value().to_string())
     }
 }
 
