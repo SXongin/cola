@@ -1416,6 +1416,128 @@ async fn url_elicitation_long_url_is_shown_in_full_and_clickable_after_accept() 
     );
 }
 
+/// Find the largest URL path length that fits the actual consent card for one
+/// ACP request shape (representative host request-id length is the same as the
+/// generated `acp-elicitation-<12>-1-1`).
+fn max_displayable_acp_url_path_chars(project: &str, session: &str, title: &str) -> usize {
+    let request = |len: usize| crate::backend::types::QuestionRequest {
+        id: "acp-elicitation-000000000000-1-1".into(),
+        session_id: session.into(),
+        title: title.into(),
+        url: Some(format!("https://auth.example.test/connect/{}", "a".repeat(len))),
+        supports_cancel: true,
+        ..Default::default()
+    };
+    let mut low = 0usize;
+    let mut high = crate::feishu::card::MAX_CARD_JSON_CHARS;
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if crate::feishu::card::question::url_elicitation_fits_card(&request(mid), project, None) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
+}
+
+#[tokio::test]
+async fn url_elicitation_near_actual_card_budget_fits_and_displays_full_url() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let fixed_session = "boundary-session";
+    let max_chars = max_displayable_acp_url_path_chars(&project_text, fixed_session, "边界链接");
+    assert!(
+        max_chars > 9_500,
+        "the new actual-card budget must exceed the old fixed cap: {max_chars}"
+    );
+    let url = format!("https://auth.example.test/connect/{}", "a".repeat(max_chars));
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "url",
+        "elicitationId": "near-budget-url-1",
+        "url": url,
+        "message": "边界链接"
+    });
+    let mut args = vec!["--fixed-session-id".to_string(), fixed_session.to_string()];
+    args.extend(script_args(&[("elicitation/create", request)]));
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    assert_eq!(session, fixed_session);
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[("chat_own", &session, &project_text)],
+    )
+    .await;
+    trigger(&client, &session, "msg_near_budget").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    assert_eq!(pending[0].url.as_deref(), Some(url.as_str()));
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_own").await;
+    let card = &cards[0];
+    let card_json = serde_json::to_string(card).expect("card JSON");
+    assert!(
+        card_json.len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+        "near-budget consent card stays under the cap: {}",
+        card_json.len()
+    );
+    let accept = card_buttons(card)
+        .into_iter()
+        .find(|button| button["value"]["reply"] == json!("accept"))
+        .expect("accept control at the achievable maximum");
+    assert_eq!(
+        accept["behaviors"][0],
+        json!({ "type": "open_url", "default_url": url }),
+        "accept opens the exact full near-budget URL"
+    );
+    assert!(
+        card_text(card).chars().filter(|c| *c == 'a').count() >= max_chars,
+        "the consent card displays every character of the near-budget URL"
+    );
+}
+
+#[tokio::test]
+async fn url_elicitation_just_over_actual_card_budget_is_invalid_params() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let fixed_session = "boundary-session";
+    let max_chars = max_displayable_acp_url_path_chars(&project_text, fixed_session, "边界链接");
+    let url = format!("https://auth.example.test/connect/{}", "a".repeat(max_chars + 1));
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "url",
+        "elicitationId": "over-budget-url-1",
+        "url": url,
+        "message": "边界链接"
+    });
+    let mut args = vec!["--fixed-session-id".to_string(), fixed_session.to_string()];
+    args.extend(script_args(&[("elicitation/create", request)]));
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project_text).await;
+    trigger(&client, &session, "msg_over_budget").await;
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["error"]["code"],
+        json!(-32602),
+        "a URL one character past the actual card fit is Invalid params: {responses:?}"
+    );
+    assert!(
+        responses[0]["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("too long to display in full")),
+        "{responses:?}"
+    );
+    assert!(
+        client.list_questions(None).await.expect("list").is_empty(),
+        "no pending consent surface is created past the actual budget"
+    );
+}
+
 #[tokio::test]
 async fn url_elicitation_refuses_url_too_long_to_display_before_consent() {
     let fake = FakeAcpAgent::new();

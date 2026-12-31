@@ -388,6 +388,32 @@ impl AcpHost {
         Ok((parsed, scope, session_id, wire_session_id))
     }
 
+    fn validate_url_card(
+        &self,
+        request: &QuestionRequest,
+        session_id: Option<&str>,
+        arrival: &RequestArrival,
+    ) -> Result<(), StartedElicitation> {
+        if request.url.is_none() {
+            return Ok(());
+        }
+        let (directory, session_title) = session_id
+            .and_then(|id| self.sessions.session_info(id))
+            .map(|info| (info.directory, info.title))
+            .unwrap_or_default();
+        if crate::feishu::card::question::url_elicitation_fits_card(
+            request,
+            &directory,
+            session_title.as_deref(),
+        ) {
+            return Ok(());
+        }
+        self.release_url_arrival(arrival);
+        Err(StartedElicitation::Immediate(Err(RpcError::invalid_params(
+            "URL elicitation `url` is too long to display in full on the consent card",
+        ))))
+    }
+
     fn start_elicitation(
         &self,
         params: &Value,
@@ -422,6 +448,9 @@ impl AcpHost {
             url,
             supports_cancel: true,
         };
+        if let Err(started) = self.validate_url_card(&request, session_id.as_deref(), arrival) {
+            return started;
+        }
         let (reply, answer) = oneshot::channel();
         let mut cancel_without_registering = false;
         let mut delivery = Some(delivery);
