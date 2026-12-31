@@ -706,14 +706,16 @@ logout or interactive auth-status screen is added:
 - The auth card is standalone and routes to the originating Chat: a prompt auth
   surface routes through its Session mapping, while a `session/new` surface
   carries its originating Chat/Topic when the bridge knows it and otherwise
-  routes through the directory's newest Pending, in-flight fresh-creation or
-  mapped Chat/Topic (a Pending Session or fresh creation wins over an unrelated
-  mapped Session in the same directory; the Host main conversation is the
-  fallback only when no mapping exists). A fresh-chat creation waiting on auth
-  is claimed only in memory — never persisted as a Pending Session — so a
-  second message is refused while it runs and a crash leaves no durable pending;
-  its transient origin still routes directory-scoped auth/consent cards to that
-  Chat. The card's button payload carries the actual directory (never empty for
+  routes through the directory's newest in-flight fresh-creation, Pending or
+  mapped Chat/Topic (a fresh creation wins over an unrelated Pending Session,
+  and either wins over an unrelated mapped Session in the same directory; the
+  Host main conversation is the fallback only when no mapping exists). A
+  fresh-chat creation waiting on auth is claimed only in memory — never
+  persisted as a Pending Session — so a second message is refused while it
+  runs and a crash leaves no durable pending; its transient origin still routes
+  directory-scoped auth/consent cards to that Chat. Its activation collects a
+  displaced Session's waiting card and releases its mirror like any other
+  switch. The card's button payload carries the actual directory (never empty for
   a directory-scoped request) and originating thread/chat when known. Only
   agent-type methods appear as buttons; terminal-type methods render as
   instructions only. Existing cards and commands are unchanged.

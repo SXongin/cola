@@ -423,11 +423,12 @@ pub(crate) enum PendingClaim {
 pub(crate) struct GoneRecords {
     pub(crate) entries: Vec<SessionEntry>,
     pub(crate) pendings: Vec<(PendingEntry, u64)>,
+    pub(crate) fresh: Vec<(ThreadKey, u64)>,
 }
 
 impl GoneRecords {
     pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.pendings.is_empty()
+        self.entries.is_empty() && self.pendings.is_empty() && self.fresh.is_empty()
     }
 }
 
@@ -786,9 +787,22 @@ impl SessionStore {
     /// pending stays for its own creation.
     pub(crate) fn activate_created(
         &mut self,
-        mut entry: SessionEntry,
+        entry: SessionEntry,
         generation: u64,
     ) -> crate::error::Result<bool> {
+        Ok(self
+            .activate_created_with_displacements(entry, generation)?
+            .is_some())
+    }
+
+    /// [`Self::activate_created`] carrying the displaced/stolen Session ids
+    /// captured before the atomic write, so a caller that owns the card and
+    /// mirror handles can collect them after the persisted activation.
+    pub(crate) fn activate_created_with_displacements(
+        &mut self,
+        mut entry: SessionEntry,
+        generation: u64,
+    ) -> crate::error::Result<Option<(Option<String>, bool)>> {
         let key = entry.thread_key.clone();
         let Some(claim) = self.creating.get(&key).copied() else {
             tracing::warn!(
@@ -796,7 +810,7 @@ impl SessionStore {
                 "a session creation finished after its thread moved on (forgotten or re-declared); \
                  not promoting it"
             );
-            return Ok(false);
+            return Ok(None);
         };
         if claim.generation != generation {
             tracing::warn!(
@@ -804,8 +818,16 @@ impl SessionStore {
                 "a session creation finished after a newer creation claimed the thread; \
                  not promoting the stale one"
             );
-            return Ok(false);
+            return Ok(None);
         }
+        let session_id = entry.session_id.clone();
+        let displaced = self
+            .get_active(&key)
+            .filter(|previous| previous.session_id != session_id)
+            .map(|previous| previous.session_id.clone());
+        let stolen = self
+            .thread_for_session(&session_id)
+            .is_some_and(|owner| owner != key);
         entry.origin = ThreadOrigin::ColaCreated;
         let replaced = self.pending_epoch.get(&key).copied().unwrap_or_default() != claim.epoch;
         let mut entries = (*self.entries).clone();
@@ -823,7 +845,7 @@ impl SessionStore {
         self.fresh_origins
             .retain(|origin| !(origin.key == key && origin.generation == generation));
         self.prune_pending_epoch(&key);
-        Ok(true)
+        Ok(Some((displaced, stolen)))
     }
 
     /// Whether this generation still owns its thread's materialisation claim
@@ -1524,6 +1546,12 @@ impl SessionStore {
                 .filter(|pending| gone.contains(&pending.directory))
                 .map(|pending| (pending.clone(), self.pending_epoch_for(&pending.thread_key)))
                 .collect(),
+            fresh: self
+                .fresh_origins
+                .iter()
+                .filter(|origin| gone.contains(&origin.directory))
+                .map(|origin| (origin.key.clone(), origin.generation))
+                .collect(),
         }
     }
 
@@ -1566,10 +1594,24 @@ impl SessionStore {
                 kept_pendings.push(pending.clone());
             }
         }
-        if removed_entries.is_empty() && removed_pendings.is_empty() {
+        let removed_fresh: Vec<(ThreadKey, u64)> = self
+            .fresh_origins
+            .iter()
+            .filter(|origin| {
+                gone.contains(&origin.directory)
+                    && records
+                        .fresh
+                        .iter()
+                        .any(|(key, generation)| *key == origin.key && *generation == origin.generation)
+            })
+            .map(|origin| (origin.key.clone(), origin.generation))
+            .collect();
+        if removed_entries.is_empty() && removed_pendings.is_empty() && removed_fresh.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
-        self.commit_state(kept_entries, kept_pendings)?;
+        if !removed_entries.is_empty() || !removed_pendings.is_empty() {
+            self.commit_state(kept_entries, kept_pendings)?;
+        }
         // A removed thread keeps no epoch entry and no creation claim: the bump
         // invalidates a creation or pick that started on the removed pending,
         // and dropping the claim stops `activate_created` from promoting the
@@ -1581,6 +1623,19 @@ impl SessionStore {
             self.bump_pending_epoch(key);
             self.prune_pending_epoch(key);
         }
+        for (key, generation) in removed_fresh {
+            if self
+                .creating
+                .get(&key)
+                .is_some_and(|claim| claim.generation == generation)
+            {
+                self.creating.remove(&key);
+            }
+            self.fresh_origins
+                .retain(|origin| !(origin.key == key && origin.generation == generation));
+            self.bump_pending_epoch(&key);
+            self.prune_pending_epoch(&key);
+        }
         Ok((removed_entries, removed_pendings))
     }
 
@@ -1590,16 +1645,26 @@ impl SessionStore {
     /// bumped so a stale pick or creation cannot land on the cleared pending.
     /// Pending Entries keep their schema (no `client_id` is added).
     pub(crate) fn clear_pendings(&mut self) -> crate::error::Result<usize> {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.fresh_origins.is_empty() && self.creating.is_empty() {
             return Ok(0);
         }
         let removed = (*self.pending).clone();
-        let entries = (*self.entries).clone();
-        self.commit_state(entries, Vec::new())?;
+        if !removed.is_empty() {
+            let entries = (*self.entries).clone();
+            self.commit_state(entries, Vec::new())?;
+        }
+        let fresh_keys: Vec<ThreadKey> = self
+            .fresh_origins
+            .iter()
+            .map(|origin| origin.key.clone())
+            .collect();
         self.fresh_origins.clear();
-        for pending in &removed {
-            let key = &pending.thread_key;
-            self.creating.remove(key);
+        self.creating.clear();
+        for key in removed
+            .iter()
+            .map(|pending| &pending.thread_key)
+            .chain(fresh_keys.iter())
+        {
             self.bump_pending_epoch(key);
             self.prune_pending_epoch(key);
         }
@@ -1631,20 +1696,14 @@ impl SessionStore {
             .map(|e| e.directory.clone())
     }
 
-    /// The newest Pending, fresh-creating or mapped Chat/Topic for
-    /// `directory`. A Pending Session or in-flight fresh creation wins over
-    /// mapped entries because it is the originating operation for a
-    /// directory-scoped auth/consent card (for example `/new` or a fresh chat
-    /// in chat B while chat A already maps the same directory).
+    /// The newest fresh-creating, Pending or mapped Chat/Topic for
+    /// `directory`. An in-flight fresh creation wins over an unrelated Pending
+    /// Session and mapped entries because its auth/consent card belongs to the
+    /// operation currently waiting; a Pending Session still wins over mapped
+    /// entries. Both are the originating operation for a directory-scoped
+    /// auth/consent card (for example `/new` or a fresh chat in chat B while
+    /// chat A already maps the same directory).
     pub fn newest_thread_for_directory(&self, directory: &str) -> Option<ThreadKey> {
-        if let Some(pending) = self
-            .pending
-            .iter()
-            .rev()
-            .find(|pending| same_directory(&pending.directory, directory))
-        {
-            return Some(pending.thread_key.clone());
-        }
         if let Some(origin) = self
             .fresh_origins
             .iter()
@@ -1652,6 +1711,14 @@ impl SessionStore {
             .find(|origin| same_directory(&origin.directory, directory))
         {
             return Some(origin.key.clone());
+        }
+        if let Some(pending) = self
+            .pending
+            .iter()
+            .rev()
+            .find(|pending| same_directory(&pending.directory, directory))
+        {
+            return Some(pending.thread_key.clone());
         }
         self.entries
             .iter()

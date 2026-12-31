@@ -260,8 +260,7 @@ pub fn build_auth_card(req: &AuthRequest, directory: &str) -> Value {
 }
 
 /// A short progress card returned while `authenticate` is still running.
-pub fn build_auth_progress_card(req: &AuthRequest, directory: &str, method_name: Option<&str>) -> Value {
-    let _ = directory;
+pub fn build_auth_progress_card(req: &AuthRequest, method_name: Option<&str>) -> Value {
     let mut body = format!("正在为 {} 完成认证…", clipped(&req.agent, AUTH_AGENT_CHARS));
     if let Some(name) = method_name.filter(|name| !name.trim().is_empty()) {
         body.push_str(&format!(

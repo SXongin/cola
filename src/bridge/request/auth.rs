@@ -410,12 +410,7 @@ async fn handle_auth_click(
             let patchable = clicked.is_some();
             spawn_late_auth_completion(handles, &click, &directory, snapshot.clone(), clicked, work);
             if patchable {
-                Some(progress_card(
-                    &snapshot,
-                    &directory,
-                    method_name.as_deref(),
-                    "正在认证…",
-                ))
+                Some(progress_card(&snapshot, method_name.as_deref(), "正在认证…"))
             } else {
                 Some(CardActionResult {
                     card: None,
@@ -469,16 +464,10 @@ fn spawn_late_auth_completion(
     });
 }
 
-fn progress_card(
-    snapshot: &AuthRequest,
-    directory: &str,
-    method_name: Option<&str>,
-    toast: &str,
-) -> CardActionResult {
+fn progress_card(snapshot: &AuthRequest, method_name: Option<&str>, toast: &str) -> CardActionResult {
     CardActionResult {
         card: Some(crate::feishu::card::auth::build_auth_progress_card(
             snapshot,
-            directory,
             method_name,
         )),
         toast: Some(toast.to_string()),
@@ -528,8 +517,6 @@ async fn finish_auth_work(
             flow.sent_cards.lock().await.remove(click.req_id);
             flow.surfaces.remove_standalone(click.req_id);
             flow.unmark_answered(&handles.requests, click.req_id).await;
-            let _ = click.clicked;
-            let _ = directory;
             CardActionResult {
                 card: Some(crate::feishu::card::auth::build_auth_success_card()),
                 toast: Some("认证已完成".to_string()),

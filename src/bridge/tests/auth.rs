@@ -681,10 +681,13 @@ async fn hung_auth_snapshot_read_is_bounded_and_does_not_mark_answered() {
         result.toast.unwrap_or_default().contains("正在读取认证信息"),
         "the toast explains the bounded read"
     );
-    assert!(
-        card_buttons(&card).len() == 1,
+    let original_buttons = card_buttons(&card);
+    assert_eq!(
+        original_buttons.len(),
+        1,
         "the original card still carries its control"
     );
+    assert_eq!(original_buttons[0]["value"]["reply"], json!("select"));
     assert!(
         app.auth.sent_cards.lock().await.contains_key("acp-auth-1"),
         "the standalone surface remains tracked"
@@ -846,6 +849,15 @@ async fn fresh_chat_creation_is_ephemeral_and_second_message_is_busy() {
     let (app, platform) = build_app(cfg, backend).await;
     let key = ThreadKey::new("chat_fresh".into(), "chat_fresh".into());
     let directory = app.default_session_directory();
+    seed_entry(
+        &app,
+        SessionEntry::new(
+            ThreadKey::new("chat_old".into(), "chat_old".into()),
+            "ses_old",
+            directory.clone(),
+        ),
+    )
+    .await;
     let first = {
         let app = Arc::clone(&app);
         tokio::spawn(async move {
@@ -882,14 +894,23 @@ async fn fresh_chat_creation_is_ephemeral_and_second_message_is_busy() {
     }
     let mut seen = std::collections::HashSet::new();
     app.question.sweep(&app.flow_handles(), &mut seen).await;
-    let consent_target = platform.calls.lock().await.iter().find_map(|call| match call {
-        PlatformCall::SendCard { receive_id, .. } => Some(receive_id.clone()),
-        _ => None,
-    });
-    assert_eq!(
-        consent_target.as_deref(),
-        Some("chat_fresh"),
-        "the transient fresh origin routes a directory-scoped consent card to the originating Chat"
+    let consent_targets: Vec<String> = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter_map(|call| match call {
+            PlatformCall::SendCard { receive_id, .. } => Some(receive_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        consent_targets.iter().any(|target| target == "chat_fresh"),
+        "the transient fresh origin routes a directory-scoped consent card to the originating Chat: {consent_targets:?}"
+    );
+    assert!(
+        !consent_targets.iter().any(|target| target == "chat_old"),
+        "a mapped Chat in the same directory must not steal the fresh creation's consent card: {consent_targets:?}"
     );
     let reloaded =
         crate::bridge::session::SessionStore::for_client(sessions_path, crate::config::DEFAULT_CLIENT_ID)
@@ -1057,5 +1078,166 @@ async fn replacement_pending_survives_fresh_creation_and_cleans_transient_origin
     assert!(
         !store.pending_directories().contains(&directory),
         "the transient origin of the completed fresh creation is removed"
+    );
+}
+
+#[tokio::test]
+async fn fresh_creation_collects_displaced_waiting_card_and_releases_mirror() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions_path = dir.path().join("sessions.json");
+    let cfg = test_config(&sessions_path);
+    let backend = MockBackend::new(realistic_parts());
+    let release_calls = Arc::clone(&backend.release_calls);
+    let fresh_id = backend.session_id.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    let key = ThreadKey::new("chat_1".into(), "chat_1".into());
+    let directory = fixture_dir("work/fresh-collect");
+    seed_entry(
+        &app,
+        SessionEntry::new(key.clone(), "ses_older", directory.clone()),
+    )
+    .await;
+    seed_entry(
+        &app,
+        SessionEntry::new(key.clone(), "ses_displaced", directory.clone()),
+    )
+    .await;
+    let cards = app.cards_handle();
+    Turn::seed_card(&cards, "ses_displaced", Some("om_displaced")).await;
+    Turn::set_card_state(&cards, "ses_displaced", crate::feishu::card::CardState::Waiting).await;
+
+    let created = app
+        .flow_handles()
+        .create_fresh_session(&key, directory, None, None)
+        .await
+        .expect("fresh session created");
+    assert_eq!(created, fresh_id);
+    assert_eq!(
+        Turn::card_state(&cards, "ses_displaced").await,
+        Some(crate::feishu::card::CardState::SwitchedAway),
+        "the displaced Session's waiting card is collected"
+    );
+    let patched = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .find_map(|call| match call {
+            PlatformCall::UpdateMessage { message_id, card } if message_id == "om_displaced" => {
+                Some(card.clone())
+            }
+            _ => None,
+        })
+        .expect("the displaced card is patched");
+    assert!(
+        card_header(&patched).contains("已切换会话"),
+        "{}",
+        card_header(&patched)
+    );
+    assert!(
+        release_calls.lock().await.iter().any(|id| id == "ses_displaced"),
+        "the displaced Session's mirror is released: {:?}",
+        release_calls.lock().await
+    );
+    let store = app.sessions.lock().await;
+    assert_eq!(
+        store.get_active(&key).map(|entry| entry.session_id.as_str()),
+        Some(fresh_id.as_str())
+    );
+    assert!(store.pending_for(&key).is_none());
+}
+
+#[tokio::test]
+async fn cancelled_fresh_creation_releases_claim_and_origin() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = MockBackend::new(realistic_parts());
+    let gate = backend.hold_create_session();
+    let entered = backend.create_session_gate_entered.clone();
+    let (app, _platform) = build_app(cfg, backend).await;
+    let key = ThreadKey::new("chat_fresh".into(), "chat_fresh".into());
+    let directory = app.default_session_directory();
+    let task = {
+        let app = Arc::clone(&app);
+        tokio::spawn(async move {
+            app.handle_message(incoming(
+                "msg_fresh_cancel".into(),
+                "chat_fresh".into(),
+                "p2p".into(),
+                None,
+                "第一条".into(),
+                None,
+            ))
+            .await;
+        })
+    };
+    wait_for("fresh creation enters create_session", || async {
+        (entered.load(Ordering::SeqCst) >= 1).then_some(())
+    })
+    .await;
+    task.abort();
+    let _ = task.await;
+    wait_for(
+        "fresh creation claim and origin released on cancellation",
+        || async {
+            let store = app.sessions.lock().await;
+            (!store.pending_directories().contains(&directory)
+                && store.newest_thread_for_directory(&directory).is_none())
+            .then_some(())
+        },
+    )
+    .await;
+    gate.add_permits(1);
+    app.handle_message(incoming(
+        "msg_fresh_after_cancel".into(),
+        "chat_fresh".into(),
+        "p2p".into(),
+        None,
+        "重试".into(),
+        None,
+    ))
+    .await;
+    wait_for("fresh creation succeeds after cancellation", || async {
+        app.sessions.lock().await.get_active(&key).is_some().then_some(())
+    })
+    .await;
+}
+
+#[test]
+fn clear_pendings_and_gone_records_clear_fresh_creation_claim_and_origin() {
+    use crate::bridge::session::{PendingEntry, SessionStore};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.json");
+    let mut store = SessionStore::for_client(path, crate::config::DEFAULT_CLIENT_ID).unwrap();
+    let key = ThreadKey::new("chat_fresh".into(), "chat_fresh".into());
+    let directory = "/work/fresh-switch";
+    assert!(store.begin_fresh_creation(&key, directory).is_some());
+    assert!(store.pending_directories().contains(&directory.to_string()));
+    assert_eq!(store.clear_pendings().unwrap(), 0);
+    assert!(!store.pending_directories().contains(&directory.to_string()));
+    assert_eq!(store.newest_thread_for_directory(directory), None);
+    assert!(
+        store.begin_fresh_creation(&key, directory).is_some(),
+        "clear_pendings releases the in-flight fresh creation claim"
+    );
+
+    let gone_dir = "/gone/fresh";
+    let gone_key = ThreadKey::new("chat_gone".into(), "chat_gone".into());
+    let pending_key = ThreadKey::new("chat_pending".into(), "chat_pending".into());
+    assert!(store.begin_fresh_creation(&gone_key, gone_dir).is_some());
+    store
+        .set_pending(PendingEntry::new(pending_key.clone(), gone_dir.to_string()))
+        .unwrap();
+    let gone: std::collections::BTreeSet<String> = std::iter::once(gone_dir.to_string()).collect();
+    let records = store.gone_records(&gone);
+    assert!(!records.is_empty());
+    store.remove_gone_records(&gone, &records).unwrap();
+    assert!(!store.pending_directories().contains(&gone_dir.to_string()));
+    assert_eq!(store.newest_thread_for_directory(gone_dir), None);
+    assert!(
+        store.begin_fresh_creation(&gone_key, gone_dir).is_some(),
+        "gone-directory cleanup releases the fresh creation claim"
     );
 }

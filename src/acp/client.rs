@@ -778,6 +778,36 @@ impl AcpClient {
             Arc::clone(&attached.auth),
         ))
     }
+
+    /// Resolve the connection pieces and directory for one pending auth
+    /// request reply, refusing a request that is gone or belongs to another
+    /// Session.
+    async fn auth_reply_context(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        directory: Option<&str>,
+    ) -> BridgeResult<(Arc<AcpProcess>, Arc<AcpHost>, Arc<AcpAuth>, String)> {
+        let Some((process, host, auth)) = self.auth_context().await else {
+            return Err(BridgeError::NotFound(format!(
+                "ACP auth request `{request_id}` is not pending"
+            )));
+        };
+        let snapshot = auth.snapshot(request_id).ok_or_else(|| {
+            BridgeError::NotFound(format!("ACP auth request `{request_id}` is not pending"))
+        })?;
+        if !snapshot.session_id.is_empty() && snapshot.session_id != session_id {
+            return Err(BridgeError::NotFound(format!(
+                "ACP auth request `{request_id}` does not belong to session `{session_id}`"
+            )));
+        }
+        let directory = directory
+            .filter(|directory| !directory.is_empty())
+            .map(str::to_string)
+            .or_else(|| auth.directory(request_id))
+            .unwrap_or_default();
+        Ok((process, host, auth, directory))
+    }
 }
 
 async fn close_idle_session_owned(
@@ -1526,24 +1556,8 @@ impl Backend for AcpClient {
         method_id: &str,
         directory: Option<&str>,
     ) -> BridgeResult<Option<AuthRequest>> {
-        let Some((process, host, auth)) = self.auth_context().await else {
-            return Err(BridgeError::NotFound(format!(
-                "ACP auth request `{request_id}` is not pending"
-            )));
-        };
-        let snapshot = auth.snapshot(request_id).ok_or_else(|| {
-            BridgeError::NotFound(format!("ACP auth request `{request_id}` is not pending"))
-        })?;
-        if !snapshot.session_id.is_empty() && snapshot.session_id != session_id {
-            return Err(BridgeError::NotFound(format!(
-                "ACP auth request `{request_id}` does not belong to session `{session_id}`"
-            )));
-        }
-        let directory = directory
-            .filter(|directory| !directory.is_empty())
-            .map(str::to_string)
-            .or_else(|| auth.directory(request_id))
-            .unwrap_or_default();
+        let (process, host, auth, directory) =
+            self.auth_reply_context(session_id, request_id, directory).await?;
         let context = auth::AuthContext {
             process: &process,
             host: &host,
@@ -1560,24 +1574,8 @@ impl Backend for AcpClient {
         request_id: &str,
         directory: Option<&str>,
     ) -> BridgeResult<Option<AuthRequest>> {
-        let Some((process, host, auth)) = self.auth_context().await else {
-            return Err(BridgeError::NotFound(format!(
-                "ACP auth request `{request_id}` is not pending"
-            )));
-        };
-        let snapshot = auth.snapshot(request_id).ok_or_else(|| {
-            BridgeError::NotFound(format!("ACP auth request `{request_id}` is not pending"))
-        })?;
-        if !snapshot.session_id.is_empty() && snapshot.session_id != session_id {
-            return Err(BridgeError::NotFound(format!(
-                "ACP auth request `{request_id}` does not belong to session `{session_id}`"
-            )));
-        }
-        let directory = directory
-            .filter(|directory| !directory.is_empty())
-            .map(str::to_string)
-            .or_else(|| auth.directory(request_id))
-            .unwrap_or_default();
+        let (process, host, auth, directory) =
+            self.auth_reply_context(session_id, request_id, directory).await?;
         let context = auth::AuthContext {
             process: &process,
             host: &host,
