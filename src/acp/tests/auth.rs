@@ -27,6 +27,7 @@ fn session_input(directory: &str) -> CreateSessionInput {
             directory: directory.to_string(),
         }),
         origin: crate::config::ThreadOrigin::Unknown,
+        origin_thread: None,
     }
 }
 
@@ -308,6 +309,8 @@ async fn loopback_auth_url_shows_fallback_and_never_reports_success() {
         "1".to_string(),
         "--client-request-trigger".to_string(),
         "authenticate".to_string(),
+        "--client-request-times".to_string(),
+        "1".to_string(),
         "--authenticate-wait-for-client-request".to_string(),
     ];
     args.extend(script_args(&[("elicitation/create", request)]));
@@ -423,6 +426,8 @@ async fn url_elicitation_during_authenticate_renders_consent_and_completes() {
         "1".to_string(),
         "--client-request-trigger".to_string(),
         "authenticate".to_string(),
+        "--client-request-times".to_string(),
+        "1".to_string(),
         "--authenticate-wait-for-client-request".to_string(),
     ];
     args.extend(script_args(&[("elicitation/create", request)]));
@@ -457,6 +462,16 @@ async fn url_elicitation_during_authenticate_renders_consent_and_completes() {
         question.url.as_deref(),
         Some("https://auth.example.test:8443/connect?elicitationId=oauth-1")
     );
+    let pending_auth = client
+        .list_auth_requests(Some(&project_text))
+        .await
+        .expect("list auth requests");
+    assert_eq!(
+        pending_auth[0].url.as_deref(),
+        Some("https://auth.example.test:8443/connect?elicitationId=oauth-1"),
+        "non-loopback URL is recorded on the auth surface as instructions"
+    );
+    assert_eq!(pending_auth[0].instructions.as_deref(), Some("请授权仓库访问"));
     client
         .reply_question("", &question.id, &[], Some(&project_text))
         .await
@@ -473,6 +488,238 @@ async fn url_elicitation_during_authenticate_renders_consent_and_completes() {
         json!({"action": "accept"}),
         "{responses:?}"
     );
+}
+
+#[tokio::test]
+async fn unauthenticated_auth_status_on_prompt_waits_before_sending_and_continues() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let args = vec![
+        "--auth-method".to_string(),
+        auth_method("login", "浏览器登录"),
+        "--auth-status-state".to_string(),
+        "authenticated".to_string(),
+        "--auth-status-state".to_string(),
+        "unauthenticated".to_string(),
+        "--prompt-update".to_string(),
+        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "认证后回答"}})
+            .to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = client
+        .create_session(&session_input(&project_text))
+        .await
+        .expect("create session")
+        .id;
+    client
+        .prompt(
+            &session,
+            "问题",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_spawn_after_auth"),
+        )
+        .await
+        .expect("prompt accepted");
+    let pending = wait_auth(&client, &project_text, 1).await;
+    assert_eq!(pending[0].session_id, session);
+    assert_eq!(request_count(&fake, "auth/status"), 2);
+    assert_eq!(
+        request_count(&fake, "session/prompt"),
+        0,
+        "the prompt waits for authentication before reaching the agent"
+    );
+    client
+        .select_auth_method(&session, &pending[0].id, "login", Some(&project_text))
+        .await
+        .expect("authenticate")
+        .expect_none("success resolves");
+    wait_until("prompt sent after auth and completed", || async {
+        let transcript = client.transcript(&session).await.ok()?;
+        transcript
+            .messages
+            .iter()
+            .any(|message| message.text().contains("认证后回答"))
+            .then_some(())
+    })
+    .await;
+    assert_eq!(request_count(&fake, "session/prompt"), 1);
+    assert_eq!(request_count(&fake, "authenticate"), 1);
+}
+
+#[tokio::test]
+async fn cancel_during_auth_wait_removes_request_and_stale_click_cannot_authenticate() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let args = vec![
+        "--auth-method".to_string(),
+        auth_method("login", "浏览器登录"),
+        "--auth-required-method".to_string(),
+        "session/prompt".to_string(),
+        "--auth-required-times".to_string(),
+        "1".to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = client
+        .create_session(&session_input(&project_text))
+        .await
+        .expect("create session")
+        .id;
+    client
+        .prompt(
+            &session,
+            "问题",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_cancel_auth_wait"),
+        )
+        .await
+        .expect("prompt accepted");
+    let pending = wait_auth(&client, &project_text, 1).await;
+    let snapshot = client
+        .cancel_snapshot(&session)
+        .expect("turn is active while waiting for auth");
+    client
+        .cancel_if_current(&session, snapshot)
+        .await
+        .expect("cancel while waiting for auth");
+    wait_until("cancelled auth request is removed", || async {
+        client
+            .list_auth_requests(Some(&project_text))
+            .await
+            .expect("list auth requests")
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+    let stale = client
+        .select_auth_method(&session, &pending[0].id, "login", Some(&project_text))
+        .await;
+    assert!(
+        stale.is_err(),
+        "a stale click after cancellation must not authenticate: {stale:?}"
+    );
+    assert_eq!(
+        request_count(&fake, "authenticate"),
+        0,
+        "no authenticate call is made for the cancelled request"
+    );
+    client.detach(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn authenticate_timeout_cancels_pending_url_elicitation() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "requestId": "{{requestId}}",
+        "mode": "url",
+        "elicitationId": "oauth-timeout",
+        "url": "https://auth.example.test:8443/connect",
+        "message": "请授权仓库访问"
+    });
+    let mut args = vec![
+        "--auth-method".to_string(),
+        auth_method("login", "浏览器登录"),
+        "--auth-required-method".to_string(),
+        "session/new".to_string(),
+        "--auth-required-times".to_string(),
+        "1".to_string(),
+        "--client-request-trigger".to_string(),
+        "authenticate".to_string(),
+        "--client-request-times".to_string(),
+        "1".to_string(),
+        "--authenticate-wait-for-client-request".to_string(),
+    ];
+    args.extend(script_args(&[("elicitation/create", request)]));
+    let client = Arc::new(
+        AcpClient::new(config_with_args(&fake, &args)).with_timeouts(AcpTimeouts {
+            auth: Duration::from_millis(150),
+            ..AcpTimeouts::default()
+        }),
+    );
+    let task_client = Arc::clone(&client);
+    let directory = project_text.clone();
+    let create = tokio::spawn(async move { task_client.create_session(&session_input(&directory)).await });
+    let pending = wait_auth(&client, &project_text, 1).await;
+    let updated = client
+        .select_auth_method("", &pending[0].id, "login", Some(&project_text))
+        .await
+        .expect("authenticate attempt")
+        .expect("timeout keeps the auth surface");
+    assert_eq!(updated.fallback, Some(AuthFallback::Timeout));
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({"action": "cancel"}),
+        "a timed-out authenticate cancels its pending URL elicitation: {responses:?}"
+    );
+    assert!(
+        client
+            .list_questions(Some(&project_text))
+            .await
+            .expect("list questions")
+            .is_empty(),
+        "the cancelled elicitation is removed from the question surface"
+    );
+    create.abort();
+    client.detach(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn process_death_aborts_pending_auth_and_clears_request() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let args = vec![
+        "--auth-method".to_string(),
+        auth_method("login", "浏览器登录"),
+        "--auth-required-method".to_string(),
+        "session/new".to_string(),
+        "--auth-required-times".to_string(),
+        "1".to_string(),
+        "--die-on-method".to_string(),
+        "authenticate".to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let task_client = Arc::clone(&client);
+    let directory = project_text.clone();
+    let create = tokio::spawn(async move { task_client.create_session(&session_input(&directory)).await });
+    let pending = wait_auth(&client, &project_text, 1).await;
+    let select = client
+        .select_auth_method("", &pending[0].id, "login", Some(&project_text))
+        .await;
+    assert!(
+        select.is_err(),
+        "agent death during authenticate fails the click: {select:?}"
+    );
+    let create_result = create.await.expect("create task");
+    assert!(
+        create_result.is_err(),
+        "the pending session/new aborts instead of waiting forever: {create_result:?}"
+    );
+    wait_until("aborted auth request is cleared", || async {
+        client
+            .list_auth_requests(Some(&project_text))
+            .await
+            .expect("list auth requests")
+            .is_empty()
+            .then_some(())
+    })
+    .await;
 }
 
 async fn bridge_app(
@@ -616,6 +863,76 @@ async fn auth_card_routes_to_originating_chat_and_click_authenticates() {
         app.auth.sent_cards.lock().await.get(&pending[0].id).is_none(),
         "successful auth clears the standalone record"
     );
+}
+
+#[tokio::test]
+async fn directory_scoped_session_new_auth_card_click_authenticates_and_creates_session() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let args = vec![
+        "--auth-method".to_string(),
+        auth_method("login", "浏览器登录"),
+        "--auth-required-method".to_string(),
+        "session/new".to_string(),
+        "--auth-required-times".to_string(),
+        "1".to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let (app, platform) = bridge_app(&fake, Arc::clone(&client), &[]).await;
+    let task_client = Arc::clone(&client);
+    let directory = project_text.clone();
+    let mut input = session_input(&directory);
+    input.origin_thread = Some(ThreadKey::new("chat_new".into(), "chat_new".into()));
+    let create = tokio::spawn(async move { task_client.create_session(&input).await });
+    let pending = wait_auth(&client, &project_text, 1).await;
+    assert!(pending[0].session_id.is_empty());
+    let mut seen = std::collections::HashSet::new();
+    app.auth.sweep(&app.flow_handles(), &mut seen).await;
+    let send = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .find_map(|call| match call {
+            PlatformCall::SendCard {
+                receive_id,
+                receive_id_type,
+                card,
+            } if receive_id == "chat_new" => Some((receive_id_type.clone(), card.clone())),
+            _ => None,
+        })
+        .expect("directory-scoped auth card sent to the originating chat");
+    assert_eq!(send.0, "chat_id");
+    let buttons = card_buttons(&send.1);
+    assert_eq!(buttons.len(), 1, "one agent method button: {}", send.1);
+    let value = buttons[0]["value"].clone();
+    assert_eq!(value["directory"], json!(project_text));
+    assert_eq!(value["chat_id"], json!("chat_new"));
+    assert_eq!(value["thread_id"], json!("chat_new"));
+    let message_id = app
+        .auth
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("auth standalone record")
+        .message_id
+        .clone();
+    let result = app
+        .host_action_on_message(value, &message_id)
+        .await
+        .expect("auth click");
+    let ack = result.card.expect("completion card");
+    assert!(card_text(&ack).contains("认证已完成"), "{}", card_text(&ack));
+    let session = create
+        .await
+        .expect("create task")
+        .expect("session/new succeeds after auth click");
+    assert!(!session.id.is_empty());
+    assert_eq!(request_count(&fake, "authenticate"), 1);
+    assert_eq!(request_count(&fake, "session/new"), 2);
 }
 
 #[test]

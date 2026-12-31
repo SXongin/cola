@@ -369,10 +369,18 @@ pub(crate) async fn resolve_directory_card_target(
         let store = sessions.store.lock().await;
         store.newest_thread_for_directory(directory)?
     };
-    Some(match target_for_thread(sessions, platform, &thread_key).await {
+    Some(card_target_for_thread(sessions, platform, &thread_key).await)
+}
+
+async fn card_target_for_thread(
+    sessions: &SessionsHandle,
+    platform: &Arc<dyn crate::feishu::Platform>,
+    thread_key: &crate::config::ThreadKey,
+) -> CardTarget {
+    match target_for_thread(sessions, platform, thread_key).await {
         ThreadTarget::ReplyTo(anchor) => CardTarget::ReplyTo(anchor),
         ThreadTarget::Chat(chat_id) | ThreadTarget::UnresolvedTopic(chat_id) => CardTarget::Chat(chat_id),
-    })
+    }
 }
 
 /// Resolve a Location Form's delivery target: the directory's **newest mapped
@@ -696,8 +704,30 @@ pub(crate) async fn resolve_request_target(
 ) -> Option<Result<Option<CardTarget>, crate::error::BridgeError>> {
     crate::bridge::bounded_call_quiet(timeout_ms, async {
         if req.is_directory_scoped() {
+            if let PendingRequest::Auth(auth) = req {
+                if let Some(thread_key) = &auth.origin_thread {
+                    return Ok::<_, crate::error::BridgeError>(Some(
+                        card_target_for_thread(&handles.sessions, &handles.platform, thread_key).await,
+                    ));
+                }
+                if !auth.session_id.is_empty() {
+                    let thread_key = {
+                        let store = handles.sessions.store.lock().await;
+                        store.thread_for_session(&auth.session_id)
+                    };
+                    if let Some(thread_key) = thread_key {
+                        return Ok::<_, crate::error::BridgeError>(Some(
+                            card_target_for_thread(&handles.sessions, &handles.platform, &thread_key).await,
+                        ));
+                    }
+                }
+            }
+            let directory = match req {
+                PendingRequest::Auth(auth) if !auth.directory.is_empty() => auth.directory.as_str(),
+                _ => dir,
+            };
             return Ok::<_, crate::error::BridgeError>(
-                match resolve_directory_card_target(&handles.sessions, &handles.platform, dir).await {
+                match resolve_directory_card_target(&handles.sessions, &handles.platform, directory).await {
                     Some(target) => Some(target),
                     None => {
                         resolve_host_main_target(&handles.sessions, &handles.platform, &handles.access_file)

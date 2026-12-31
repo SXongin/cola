@@ -98,6 +98,7 @@ async fn create_session(client: &AcpClient, directory: &str) -> String {
                 directory: directory.to_string(),
             }),
             origin: crate::config::ThreadOrigin::Unknown,
+            origin_thread: None,
         })
         .await
         .expect("create_session")
@@ -632,6 +633,7 @@ async fn acp_bridge_app(args: &[String]) -> (FakeAcpAgent, Arc<App>, Arc<Recordi
                 directory: project.clone(),
             }),
             origin: crate::config::ThreadOrigin::Unknown,
+            origin_thread: None,
         })
         .await
         .expect("ACP session/new");
@@ -1011,6 +1013,7 @@ async fn help_lists_settings_and_missing_categories_leave_surfaces_absent() {
                     directory: project.clone(),
                 }),
                 origin: crate::config::ThreadOrigin::Unknown,
+                origin_thread: None,
             })
             .await
             .expect("session");
@@ -1403,6 +1406,7 @@ async fn optionless_and_pending_model_text_refuses_instead_of_legacy_success() {
                 directory: project.clone(),
             }),
             origin: crate::config::ThreadOrigin::Unknown,
+            origin_thread: None,
         })
         .await
         .expect("session");
@@ -1666,6 +1670,7 @@ async fn slow_agent_pick_acks_progress_and_patches_after_completion() {
                 directory: project.clone(),
             }),
             origin: crate::config::ThreadOrigin::Unknown,
+            origin_thread: None,
         })
         .await
         .expect("session");
@@ -1769,6 +1774,7 @@ async fn slow_settings_set_applies_and_updates_surface_after_callbacks() {
                 directory: project.clone(),
             }),
             origin: crate::config::ThreadOrigin::Unknown,
+            origin_thread: None,
         })
         .await
         .expect("session");

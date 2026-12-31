@@ -171,12 +171,17 @@ impl RequestKind for AuthKind {
 }
 
 fn auth_card(flow: &RequestFlow, auth: &AuthRequest, dir: &str) -> Value {
-    let mut card = crate::feishu::card::auth::build_auth_card(auth, dir);
+    let directory = if auth.directory.is_empty() {
+        dir
+    } else {
+        auth.directory.as_str()
+    };
+    let mut card = crate::feishu::card::auth::build_auth_card(auth, directory);
     let title = flow.standalone_session_title(&auth.id);
     crate::feishu::card::question::name_session(
         &mut card,
         &auth.session_id,
-        dir,
+        directory,
         Some(title.as_str()).filter(|title| !title.is_empty()),
     );
     card
@@ -194,7 +199,7 @@ struct AuthClickContext<'a> {
 
 enum AuthWork {
     Resolved,
-    Updated(AuthRequest),
+    Updated(Box<AuthRequest>),
     AlreadyHandled,
     Failed(String),
 }
@@ -245,6 +250,9 @@ enum MethodPick {
 }
 
 fn pick_auth_method(click: &AuthClickContext<'_>, snapshot: Option<&AuthRequest>) -> MethodPick {
+    let Some(snapshot) = snapshot else {
+        return MethodPick::AlreadyHandled;
+    };
     if click.reply != "select" {
         return MethodPick::Picked(None);
     }
@@ -253,9 +261,6 @@ fn pick_auth_method(click: &AuthClickContext<'_>, snapshot: Option<&AuthRequest>
         .get("method_index")
         .and_then(Value::as_u64)
         .unwrap_or(u64::MAX) as usize;
-    let Some(snapshot) = snapshot else {
-        return MethodPick::AlreadyHandled;
-    };
     let Some(method) = snapshot.methods.get(index) else {
         return MethodPick::Refused(result_card(
             "⚠️ 认证卡片已过期",
@@ -273,13 +278,23 @@ fn pick_auth_method(click: &AuthClickContext<'_>, snapshot: Option<&AuthRequest>
     MethodPick::Picked(Some(method.id.clone()))
 }
 
-async fn load_auth_snapshot(handles: &FlowHandles, directory: &str, request_id: &str) -> Option<AuthRequest> {
-    handles
-        .backend
-        .clone()
-        .for_directory(directory)
-        .list_auth_requests()
-        .await
+async fn load_auth_snapshot(
+    handles: &FlowHandles,
+    directory: Option<&str>,
+    request_id: &str,
+) -> Option<AuthRequest> {
+    let requests = match directory.filter(|dir| !dir.is_empty()) {
+        Some(directory) => {
+            handles
+                .backend
+                .clone()
+                .for_directory(directory)
+                .list_auth_requests()
+                .await
+        }
+        None => handles.backend.list_auth_requests(None).await,
+    };
+    requests
         .ok()
         .and_then(|requests| requests.into_iter().find(|req| req.id == request_id))
 }
@@ -306,7 +321,7 @@ fn spawn_auth_work(
         };
         match result {
             Ok(None) => AuthWork::Resolved,
-            Ok(Some(updated)) => AuthWork::Updated(updated),
+            Ok(Some(updated)) => AuthWork::Updated(Box::new(updated)),
             Err(error) if error.is_not_found() => AuthWork::AlreadyHandled,
             Err(error) => AuthWork::Failed(error.to_string()),
         }
@@ -318,12 +333,41 @@ async fn handle_auth_click(
     handles: &FlowHandles,
     click: AuthClickContext<'_>,
 ) -> Option<CardActionResult> {
-    let Some(directory) = click.directory else {
-        return Some(failed_result_card(
-            false,
-            "认证卡片缺少目录信息，请重新发送消息触发认证。",
-            "认证失败",
-        ));
+    let snapshot = match tokio::time::timeout_at(
+        click.deadline,
+        load_auth_snapshot(handles, click.directory, click.req_id),
+    )
+    .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            return Some(pending_progress_card(
+                None,
+                click.req_id,
+                click.session_id,
+                click.directory.unwrap_or(""),
+                None,
+                "正在读取认证信息…",
+            ));
+        }
+    };
+    let directory = click
+        .directory
+        .filter(|dir| !dir.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.directory.clone())
+                .filter(|dir| !dir.is_empty())
+        })
+        .unwrap_or_default();
+    let method_id = match pick_auth_method(&click, snapshot.as_ref()) {
+        MethodPick::Picked(method_id) => method_id,
+        MethodPick::AlreadyHandled => {
+            return Some(finish_auth_work(flow, handles, &click, &directory, AuthWork::AlreadyHandled).await);
+        }
+        MethodPick::Refused(result) => return Some(result),
     };
     if !flow.try_mark_answered(&handles.requests, click.req_id).await {
         return Some(result_card(
@@ -332,17 +376,6 @@ async fn handle_auth_click(
             "该认证请求正在处理中，请稍候。",
         ));
     }
-    let snapshot = load_auth_snapshot(handles, directory, click.req_id).await;
-    let method_id = match pick_auth_method(&click, snapshot.as_ref()) {
-        MethodPick::Picked(method_id) => method_id,
-        MethodPick::AlreadyHandled => {
-            return Some(finish_auth_work(flow, handles, &click, directory, AuthWork::AlreadyHandled).await);
-        }
-        MethodPick::Refused(result) => {
-            flow.unmark_answered(&handles.requests, click.req_id).await;
-            return Some(result);
-        }
-    };
     let method_name = snapshot.as_ref().and_then(|snapshot| {
         method_id
             .as_deref()
@@ -351,26 +384,27 @@ async fn handle_auth_click(
     });
     let mut work = spawn_auth_work(
         handles.backend.clone(),
-        directory.to_string(),
+        directory.clone(),
         click.session_id.to_string(),
         click.req_id.to_string(),
         click.reply.to_string(),
         method_id,
     );
     match tokio::time::timeout_at(click.deadline, &mut work).await {
-        Ok(Ok(work_result)) => Some(finish_auth_work(flow, handles, &click, directory, work_result).await),
+        Ok(Ok(work_result)) => Some(finish_auth_work(flow, handles, &click, &directory, work_result).await),
         Ok(Err(_)) => {
             flow.unmark_answered(&handles.requests, click.req_id).await;
             Some(failed_result_card(false, "认证操作失败，请重试。", "认证失败"))
         }
         Err(_) => {
-            spawn_late_auth_completion(handles, &click, directory, work);
-            Some(progress_card(
+            spawn_late_auth_completion(handles, &click, &directory, work);
+            Some(pending_progress_card(
                 snapshot.as_ref(),
                 click.req_id,
                 click.session_id,
-                directory,
+                &directory,
                 method_name.as_deref(),
+                "正在认证…",
             ))
         }
     }
@@ -410,12 +444,13 @@ fn spawn_late_auth_completion(
     });
 }
 
-fn progress_card(
+fn pending_progress_card(
     snapshot: Option<&AuthRequest>,
     req_id: &str,
     session_id: &str,
     directory: &str,
     method_name: Option<&str>,
+    toast: &str,
 ) -> CardActionResult {
     let fallback;
     let request = match snapshot {
@@ -424,6 +459,8 @@ fn progress_card(
             fallback = AuthRequest {
                 id: req_id.to_string(),
                 session_id: session_id.to_string(),
+                directory: directory.to_string(),
+                origin_thread: None,
                 agent: String::new(),
                 methods: Vec::new(),
                 url: None,
@@ -441,7 +478,7 @@ fn progress_card(
             directory,
             method_name,
         )),
-        toast: Some("正在认证…".to_string()),
+        toast: Some(toast.to_string()),
     }
 }
 
@@ -456,6 +493,7 @@ async fn finish_auth_work(
         AuthWork::Resolved => {
             flow.sent_cards.lock().await.remove(click.req_id);
             flow.surfaces.remove_standalone(click.req_id);
+            flow.unmark_answered(&handles.requests, click.req_id).await;
             let _ = click.clicked;
             let _ = directory;
             CardActionResult {
@@ -464,12 +502,18 @@ async fn finish_auth_work(
             }
         }
         AuthWork::Updated(updated) => {
-            let mut card = crate::feishu::card::auth::build_auth_card(&updated, directory);
+            let updated = *updated;
+            let effective_directory = if updated.directory.is_empty() {
+                directory
+            } else {
+                updated.directory.as_str()
+            };
+            let mut card = crate::feishu::card::auth::build_auth_card(&updated, effective_directory);
             let title = flow.standalone_session_title(click.req_id);
             crate::feishu::card::question::name_session(
                 &mut card,
                 &updated.session_id,
-                directory,
+                effective_directory,
                 Some(title.as_str()).filter(|title| !title.is_empty()),
             );
             flow.unmark_answered(&handles.requests, click.req_id).await;
@@ -488,6 +532,7 @@ async fn finish_auth_work(
         AuthWork::AlreadyHandled => {
             flow.sent_cards.lock().await.remove(click.req_id);
             flow.surfaces.remove_standalone(click.req_id);
+            flow.unmark_answered(&handles.requests, click.req_id).await;
             already_handled_result("认证", false, "该认证请求已处理")
         }
         AuthWork::Failed(reason) => {

@@ -135,6 +135,7 @@ async fn create_session(client: &AcpClient, directory: &str) -> String {
                 directory: directory.to_string(),
             }),
             origin: crate::config::ThreadOrigin::Unknown,
+            origin_thread: None,
         })
         .await
         .expect("create session")

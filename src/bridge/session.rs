@@ -555,6 +555,26 @@ impl SessionStore {
         self.write_to_disk()
     }
 
+    /// Remove a temporary Pending Session only while its epoch is still the
+    /// one the creator recorded, so a replacement pending is never cleared.
+    pub(crate) fn clear_pending_if_epoch(
+        &mut self,
+        key: &ThreadKey,
+        expected_epoch: u64,
+    ) -> crate::error::Result<bool> {
+        if self.pending_epoch.get(key).copied().unwrap_or_default() != expected_epoch {
+            return Ok(false);
+        }
+        if self.pending_for(key).is_none() {
+            return Ok(false);
+        }
+        let mut pending = (*self.pending).clone();
+        pending.retain(|pending| &pending.thread_key != key);
+        self.commit_state((*self.entries).clone(), pending)?;
+        self.prune_pending_epoch(key);
+        Ok(true)
+    }
+
     /// Replace the pending only while its identity is still `expected_epoch`
     /// (ADR-0095): a `/dir`, `/new` or `/topic` that landed while a command was
     /// doing its Git work must win, not be overwritten by the earlier command.
@@ -1574,22 +1594,23 @@ impl SessionStore {
             .map(|e| e.directory.clone())
     }
 
-    /// The newest mapped (or Pending) Chat/Topic for `directory`, used to route
-    /// a directory-scoped auth card to its originating Chat before any Session
-    /// is mapped. Mapped entries win over pendings; entries are newest-first.
+    /// The newest Pending or mapped Chat/Topic for `directory`. A Pending
+    /// Session wins over mapped entries because it is the originating operation
+    /// for a directory-scoped auth/consent card (for example `/new` in chat B
+    /// while chat A already maps the same directory).
     pub fn newest_thread_for_directory(&self, directory: &str) -> Option<ThreadKey> {
-        if let Some(entry) = self
-            .entries
-            .iter()
-            .find(|entry| entry.client_id == self.client_id && same_directory(&entry.directory, directory))
-        {
-            return Some(entry.thread_key.clone());
-        }
-        self.pending
+        if let Some(pending) = self
+            .pending
             .iter()
             .rev()
             .find(|pending| same_directory(&pending.directory, directory))
-            .map(|pending| pending.thread_key.clone())
+        {
+            return Some(pending.thread_key.clone());
+        }
+        self.entries
+            .iter()
+            .find(|entry| entry.client_id == self.client_id && same_directory(&entry.directory, directory))
+            .map(|entry| entry.thread_key.clone())
     }
 
     /// Unique session directories, used by the permission poller to check every
@@ -3557,5 +3578,38 @@ mod tests {
             "the mutation is applied in memory"
         );
         assert!(!path.exists(), "nothing was written");
+    }
+}
+
+impl crate::bridge::handles::FlowHandles {
+    /// Create a fresh-chat Session while temporarily declaring the originating
+    /// thread as a Pending Session so a directory-scoped `session/new` auth or
+    /// consent card reaches this Chat before any Session is mapped. A failed
+    /// create clears only that temporary pending (never a replacement).
+    pub(crate) async fn create_session_for_thread(
+        &self,
+        thread_key: &ThreadKey,
+        directory: &str,
+        input: &crate::backend::types::CreateSessionInput,
+    ) -> crate::error::Result<crate::backend::types::Session> {
+        let temporary_pending = {
+            let mut store = self.sessions.store.lock().await;
+            if store.pending_for(thread_key).is_none() && store.get_active(thread_key).is_none() {
+                store.set_pending(PendingEntry::new(thread_key.clone(), directory.to_string()))?;
+                Some(store.pending_epoch_for(thread_key))
+            } else {
+                None
+            }
+        };
+        match self.backend.create_session(input).await {
+            Ok(session) => Ok(session),
+            Err(error) => {
+                if let Some(epoch) = temporary_pending {
+                    let mut store = self.sessions.store.lock().await;
+                    let _ = store.clear_pending_if_epoch(thread_key, epoch);
+                }
+                Err(error)
+            }
+        }
     }
 }

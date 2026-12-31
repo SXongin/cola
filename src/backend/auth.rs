@@ -28,6 +28,8 @@ pub enum AuthFallback {
 pub struct AuthRequest {
     pub id: String,
     pub session_id: String,
+    pub directory: String,
+    pub origin_thread: Option<crate::config::ThreadKey>,
     pub agent: String,
     pub methods: Vec<AuthMethod>,
     pub url: Option<String>,

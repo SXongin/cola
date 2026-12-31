@@ -11635,6 +11635,7 @@ mod tests {
                 directory: "/work/cola".into(),
             }),
             origin: crate::config::ThreadOrigin::ColaCreated,
+            origin_thread: None,
         };
         let session = Backend::create_session(&client, &input).await.expect("create");
 
@@ -11929,6 +11930,7 @@ mod tests {
                     directory: "/work/cola".into(),
                 }),
                 origin: crate::config::ThreadOrigin::Adopted,
+                origin_thread: None,
             },
         )
         .await
@@ -11972,6 +11974,7 @@ mod tests {
                     directory: "/work/cola".into(),
                 }),
                 origin: crate::config::ThreadOrigin::ColaCreated,
+                origin_thread: None,
             },
         )
         .await
@@ -12267,6 +12270,7 @@ mod tests {
                     directory: "/work/cola".into(),
                 }),
                 origin: crate::config::ThreadOrigin::ColaCreated,
+                origin_thread: None,
             },
         )
         .await
@@ -12345,6 +12349,7 @@ mod tests {
                     directory: "/work/cola".into(),
                 }),
                 origin: crate::config::ThreadOrigin::ColaCreated,
+                origin_thread: None,
             },
         )
         .await
@@ -12416,6 +12421,7 @@ mod tests {
                     directory: "/work/cola".into(),
                 }),
                 origin: crate::config::ThreadOrigin::ColaCreated,
+                origin_thread: None,
             },
         )
         .await

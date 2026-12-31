@@ -3261,7 +3261,10 @@ impl FlowHandles {
     ) -> crate::error::Result<String> {
         let mut input = self.backend.new_session_input(Some(&directory));
         input.origin = crate::config::ThreadOrigin::ColaCreated;
-        let session = self.backend.create_session(&input).await?;
+        input.origin_thread = Some(thread_key.clone());
+        let session = self
+            .create_session_for_thread(thread_key, &directory, &input)
+            .await?;
         let mut entry = SessionEntry::new(thread_key.clone(), session.id.clone(), directory);
         entry.origin = crate::config::ThreadOrigin::ColaCreated;
         // A session cola creates gets the configured Auto-Accept default

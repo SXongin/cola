@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::backend::MessageError;
 
-use super::auth::{self, AcpAuth};
+use super::auth::{self, AcpAuth, PendingAuth};
 use super::error::{AcpError, Result};
 use super::host::AcpHost;
 use super::request::finish_cancellation_window_after_control;
@@ -40,12 +40,15 @@ pub(crate) fn spawn_waiter(start: PromptStart, pending: AcpRequest) {
 
 /// Spawn a prompt that first waits for an already-registered authentication
 /// request (the agent's advertised `auth/status` was unauthenticated).
-pub(crate) fn spawn_after_auth(start: PromptStart, baseline: u64) {
+pub(crate) fn spawn_after_auth(start: PromptStart, pending: PendingAuth) {
     tokio::spawn(async move {
         let mut cancel_rx = start.cancel_rx.clone();
-        match wait_auth_or_cancel(&start.auth, baseline, &mut cancel_rx).await {
-            AuthWait::Resolved => {}
+        match wait_auth_or_cancel(&start.auth, pending.baseline(), &mut cancel_rx).await {
+            AuthWait::Resolved => {
+                drop(pending);
+            }
             AuthWait::Cancelled => {
+                drop(pending);
                 let _operation = start.session_lock.lock().await;
                 start
                     .store
@@ -53,6 +56,7 @@ pub(crate) fn spawn_after_auth(start: PromptStart, baseline: u64) {
                 return;
             }
             AuthWait::Failed(error) => {
+                drop(pending);
                 let _operation = start.session_lock.lock().await;
                 start.store.fail_prompt(
                     &start.session,
@@ -214,16 +218,20 @@ impl PromptWaiter {
     /// in flight; `false` when the turn was settled (cancelled, aborted or
     /// request-start failure).
     async fn handle_auth_required(&mut self) -> bool {
-        let (_request_id, baseline) = self.auth.register(&self.session, &self.directory);
-        match wait_auth_or_cancel(&self.auth, baseline, &mut self.cancel_rx).await {
-            AuthWait::Resolved => {}
+        let pending = self.auth.register(&self.session, &self.directory, None);
+        match wait_auth_or_cancel(&self.auth, pending.baseline(), &mut self.cancel_rx).await {
+            AuthWait::Resolved => {
+                drop(pending);
+            }
             AuthWait::Cancelled => {
+                drop(pending);
                 let _operation = self.session_lock.lock().await;
                 self.store
                     .settle_cancelled_prompt(&self.session, self.generation, self.turn_id);
                 return false;
             }
             AuthWait::Failed(error) => {
+                drop(pending);
                 let _operation = self.session_lock.lock().await;
                 self.store.fail_prompt(
                     &self.session,

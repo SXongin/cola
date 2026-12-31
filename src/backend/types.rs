@@ -499,6 +499,11 @@ pub struct CreateSessionInput {
     /// `ColaCreated` thread may receive capability provisioning at `thread/start`.
     #[serde(skip)]
     pub origin: crate::config::ThreadOrigin,
+    /// The originating Chat/Topic for a session creation triggered by an
+    /// inbound message, when the bridge knows it (used to route an auth card
+    /// for `session/new` back to the originating conversation).
+    #[serde(skip)]
+    pub origin_thread: Option<crate::config::ThreadKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2232,6 +2237,7 @@ mod tests {
             }),
             location: None,
             origin: crate::config::ThreadOrigin::ColaCreated,
+            origin_thread: None,
         })
         .unwrap();
         assert!(body.get("provider").is_none(), "{body}");

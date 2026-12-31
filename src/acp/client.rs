@@ -1179,6 +1179,7 @@ impl Backend for AcpClient {
                 directory: directory.to_string(),
             }),
             origin: crate::config::ThreadOrigin::Unknown,
+            origin_thread: None,
         }
     }
 
@@ -1199,7 +1200,7 @@ impl Backend for AcpClient {
         let mut check_status = initialize.auth_status_advertised();
         loop {
             if check_status && auth::status_unauthenticated(&process, self.timeouts.request).await {
-                auth::await_authentication(&auth, None, &cwd).await?;
+                auth::await_authentication(&auth, None, &cwd, input.origin_thread.as_ref()).await?;
             }
             check_status = false;
             let result = process
@@ -1212,7 +1213,7 @@ impl Backend for AcpClient {
             let result = match result {
                 Ok(result) => result,
                 Err(error) if auth::is_auth_required_error(&error) => {
-                    auth::await_authentication(&auth, None, &cwd).await?;
+                    auth::await_authentication(&auth, None, &cwd, input.origin_thread.as_ref()).await?;
                     continue;
                 }
                 Err(error) => return Err(Self::client_error(error)),
@@ -1475,9 +1476,9 @@ impl Backend for AcpClient {
             cancel_rx,
         };
         if auth.status_advertised() && auth::status_unauthenticated(&process, self.timeouts.request).await {
-            let (_request_id, baseline) = auth.register(session_id, &start.directory);
+            let pending = auth.register(session_id, &start.directory, None);
             drop(_operation);
-            spawn_after_auth(start, baseline);
+            spawn_after_auth(start, pending);
             return Ok(());
         }
         let pending = match process
@@ -1539,6 +1540,7 @@ impl Backend for AcpClient {
             )));
         }
         let directory = directory
+            .filter(|directory| !directory.is_empty())
             .map(str::to_string)
             .or_else(|| auth.directory(request_id))
             .unwrap_or_default();
@@ -1572,6 +1574,7 @@ impl Backend for AcpClient {
             )));
         }
         let directory = directory
+            .filter(|directory| !directory.is_empty())
             .map(str::to_string)
             .or_else(|| auth.directory(request_id))
             .unwrap_or_default();

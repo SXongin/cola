@@ -1649,6 +1649,17 @@ fn spawn_auth_poller(app: Arc<App>) -> tokio::task::JoinHandle<()> {
     })
 }
 
+/// Build the backend's new-session input for a Pending Session, carrying the
+/// originating thread so a `session/new` auth card can route back to it.
+fn pending_session_input(
+    client: &dyn crate::backend::Backend,
+    pending: &PendingEntry,
+) -> crate::backend::types::CreateSessionInput {
+    let mut input = client.new_session_input(Some(&pending.directory));
+    input.origin_thread = Some(pending.thread_key.clone());
+    input
+}
+
 impl App {
     /// The test-suite constructor: the production daemon builds the layout once
     /// and calls [`Self::with_layout`].
@@ -3341,7 +3352,7 @@ impl App {
             };
             pending.directory = path;
         }
-        let mut input = self.client.new_session_input(Some(&pending.directory));
+        let mut input = pending_session_input(self.client.as_ref(), &pending);
         // A Codex thread takes the model at creation; the provider is a config
         // fact and never a creation field (spec #930). A client whose thread
         // selection is per-prompt (OpenCode) keeps applying the pending model

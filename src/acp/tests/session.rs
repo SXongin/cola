@@ -28,6 +28,7 @@ fn session_input(directory: &str) -> CreateSessionInput {
             directory: directory.to_string(),
         }),
         origin: crate::config::ThreadOrigin::Unknown,
+        origin_thread: None,
     }
 }
 
@@ -94,6 +95,7 @@ async fn create_session_sends_absolute_cwd_and_two_sessions_share_one_process() 
             directory: dir_a.to_string_lossy().into_owned(),
         }),
         origin: crate::config::ThreadOrigin::Unknown,
+        origin_thread: None,
     };
     let input_relative = CreateSessionInput {
         id: None,
@@ -103,6 +105,7 @@ async fn create_session_sends_absolute_cwd_and_two_sessions_share_one_process() 
             directory: relative.clone(),
         }),
         origin: crate::config::ThreadOrigin::Unknown,
+        origin_thread: None,
     };
     let (first, second) = tokio::join!(
         client.create_session(&input_a),

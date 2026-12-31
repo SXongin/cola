@@ -30,6 +30,7 @@ impl crate::backend::Backend for MockBackend {
                 directory: d.to_string(),
             }),
             origin: crate::config::ThreadOrigin::ColaCreated,
+            origin_thread: None,
         }
     }
 
@@ -1014,6 +1015,7 @@ impl crate::backend::Backend for MockBackend {
         &self,
         _directory: Option<&str>,
     ) -> crate::error::Result<Vec<crate::backend::types::AuthRequest>> {
+        hang_if_scripted(&self.hang_list_auth_requests).await;
         Ok(self.auth_requests.lock().await.clone())
     }
 
@@ -1039,6 +1041,10 @@ impl crate::backend::Backend for MockBackend {
             return Err(crate::error::BridgeError::OpenCode(
                 "simulated auth failure".into(),
             ));
+        }
+        let delay = self.auth_reply_delay_ms.load(std::sync::atomic::Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         }
         if self.auth_reply_not_found {
             return Err(crate::error::BridgeError::NotFound(request_id.to_string()));
@@ -1102,6 +1108,10 @@ impl crate::backend::Backend for MockBackend {
                 "simulated auth failure".into(),
             ));
         }
+        let delay = self.auth_reply_delay_ms.load(std::sync::atomic::Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
         if self.auth_reply_not_found {
             return Err(crate::error::BridgeError::NotFound(request_id.to_string()));
         }
@@ -1109,6 +1119,13 @@ impl crate::backend::Backend for MockBackend {
         let Some(index) = requests.iter().position(|req| req.id == request_id) else {
             return Err(crate::error::BridgeError::NotFound(request_id.to_string()));
         };
+        let has_agent_method = requests[index]
+            .methods
+            .iter()
+            .any(|method| method.kind == crate::backend::types::AuthMethodKind::Agent);
+        if requests[index].failure.is_none() && requests[index].fallback.is_none() && !has_agent_method {
+            return Ok(Some(requests[index].clone()));
+        }
         if let Some(reason) = self.auth_select_failure.lock().await.clone() {
             let request = &mut requests[index];
             request.failure = Some(reason);

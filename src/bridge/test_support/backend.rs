@@ -249,6 +249,10 @@ pub struct MockBackend {
     pub fail_auth_reply_count: Arc<std::sync::atomic::AtomicUsize>,
     /// When true, auth reply calls report the request as already gone (404).
     pub auth_reply_not_found: bool,
+    /// Number of initial `list_auth_requests` calls to hang forever.
+    pub hang_list_auth_requests: Arc<std::sync::atomic::AtomicUsize>,
+    /// Delay every auth reply by this many milliseconds (slow-callback tests).
+    pub auth_reply_delay_ms: Arc<std::sync::atomic::AtomicU64>,
     /// Directory → pending questions, served instead of [`Self::questions`]
     /// for that directory. The real V2 list is location-scoped; this is what
     /// lets a pooled/shared-connection test prove two directories see their
@@ -873,6 +877,8 @@ impl MockBackend {
             auth_select_fallback: Arc::new(tokio::sync::Mutex::new(None)),
             fail_auth_reply_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             auth_reply_not_found: false,
+            hang_list_auth_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            auth_reply_delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             questions_by_directory: std::collections::HashMap::new(),
             mcp_statuses: None,
             fail_mcp_statuses: Arc::new(std::sync::atomic::AtomicBool::new(false)),
