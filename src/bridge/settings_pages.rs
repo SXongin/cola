@@ -32,9 +32,17 @@ pub(crate) enum PageTokenError {
     WrongOwner,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PageSlot {
+    Missing,
+    InFlight,
+    Ambiguous,
+    Written(String),
+}
+
 struct TrackedPages {
     owner: SettingsPageOwner,
-    ids: Vec<Option<String>>,
+    slots: Vec<PageSlot>,
 }
 
 #[derive(Default)]
@@ -87,7 +95,7 @@ impl SettingsPageStore {
             token.to_string(),
             TrackedPages {
                 owner,
-                ids: ids.into_iter().map(Some).collect(),
+                slots: ids.into_iter().map(PageSlot::Written).collect(),
             },
         );
         state.latest_action.entry(token.to_string()).or_insert(0);
@@ -103,7 +111,7 @@ impl SettingsPageStore {
         &self,
         token: &str,
         owner: &SettingsPageOwner,
-    ) -> Result<Vec<Option<String>>, PageTokenError> {
+    ) -> Result<Vec<PageSlot>, PageTokenError> {
         let state = self.state.lock().expect("settings pages");
         let Some(tracked) = state.pages.get(token) else {
             return Err(PageTokenError::Unknown);
@@ -111,7 +119,7 @@ impl SettingsPageStore {
         if tracked.owner != *owner {
             return Err(PageTokenError::WrongOwner);
         }
-        Ok(tracked.ids.clone())
+        Ok(tracked.slots.clone())
     }
 
     /// Mark the start of one click action on an existing, owned page set.
@@ -147,30 +155,36 @@ impl SettingsPageStore {
             .cloned()
     }
 
-    /// Record a newly sent growth page at its exact page index, only while the
-    /// action that sent it is still current. No mapping is created for an
-    /// unknown or evicted token.
-    pub(crate) fn set_page_slot_if_latest(
-        &self,
-        token: &str,
-        action_seq: u64,
-        index: usize,
-        message_id: String,
-    ) -> bool {
+    /// Reserve one growth page slot before its create starts, so no second
+    /// patch can send the same page while this one is in flight.
+    pub(crate) fn reserve_page_slot(&self, token: &str, index: usize) -> bool {
         let mut state = self.state.lock().expect("settings pages");
-        if state.latest_action.get(token) != Some(&action_seq) {
-            return false;
-        }
         let Some(tracked) = state.pages.get_mut(token) else {
             return false;
         };
-        if tracked.ids.len() <= index {
-            tracked.ids.resize(index + 1, None);
+        if tracked.slots.len() <= index {
+            tracked.slots.resize(index + 1, PageSlot::Missing);
         }
-        if tracked.ids[index].is_some() {
+        if !matches!(tracked.slots[index], PageSlot::Missing) {
             return false;
         }
-        tracked.ids[index] = Some(message_id);
+        tracked.slots[index] = PageSlot::InFlight;
+        true
+    }
+
+    /// Resolve a reserved growth page at its exact index. Recording is not
+    /// conditioned on being the latest action: a page whose create already
+    /// produced a message must stay tracked even if a newer click superseded
+    /// this patch, or the next patch would create a duplicate.
+    pub(crate) fn complete_page_slot(&self, token: &str, index: usize, slot: PageSlot) -> bool {
+        let mut state = self.state.lock().expect("settings pages");
+        let Some(tracked) = state.pages.get_mut(token) else {
+            return false;
+        };
+        if tracked.slots.len() <= index {
+            tracked.slots.resize(index + 1, PageSlot::Missing);
+        }
+        tracked.slots[index] = slot;
         true
     }
 }
