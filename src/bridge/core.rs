@@ -183,6 +183,9 @@ pub struct SharedCore {
     /// async mutex per session; see [`crate::bridge::session_gates`] for the
     /// invariant it enforces.
     pub session_gates: crate::bridge::session_gates::SessionGates,
+    /// Tracked message ids for `/settings` page sets, keyed by the token in
+    /// each card's callback payload.
+    pub settings_pages: Arc<crate::bridge::settings_pages::SettingsPageStore>,
     /// Session ids with an inbound user message being routed to them (#424):
     /// set at admission, cleared when the message is taken or merged. See
     /// [`crate::bridge::handles::WaitsHandle`].
@@ -489,6 +492,7 @@ impl SharedCore {
             restart_cards: Arc::new(std::sync::Mutex::new(HashMap::new())),
             render_leases: Arc::new(Mutex::new(HashMap::new())),
             session_gates: crate::bridge::session_gates::SessionGates::default(),
+            settings_pages: Arc::new(crate::bridge::settings_pages::SettingsPageStore::new()),
             inbound: Arc::new(Mutex::new(HashMap::new())),
             stopped_sessions: Arc::new(Mutex::new(HashSet::new())),
             platform_context: crate::bridge::platform_context::open_delivered(
@@ -635,6 +639,7 @@ impl SharedCore {
             diff_cooldown: Arc::clone(&self.diff_cooldown),
             terminal_runs: Arc::clone(&self.terminal_runs),
             terminal_records: Arc::clone(&self.terminal_records),
+            settings_pages: Arc::clone(&self.settings_pages),
             terminal_log_root: Arc::clone(&self.terminal_log_root),
             terminal_log_cap_bytes: Arc::clone(&self.terminal_log_cap_bytes),
             terminal_size_probe_ms: Arc::clone(&self.terminal_size_probe_ms),

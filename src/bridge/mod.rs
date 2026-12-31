@@ -31,6 +31,7 @@ pub(crate) mod runtime;
 pub(crate) mod services;
 pub mod session;
 pub(crate) mod session_gates;
+pub(crate) mod settings_pages;
 pub(crate) mod sidecar;
 pub mod snapshot;
 pub mod span;

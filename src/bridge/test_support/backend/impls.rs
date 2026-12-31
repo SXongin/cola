@@ -804,23 +804,28 @@ impl crate::backend::Backend for MockBackend {
             value.clone(),
             directory.map(str::to_string),
         ));
-        if let Some(error) = self.fail_set_config_option.lock().await.clone() {
-            return Err(crate::error::BridgeError::Client {
-                client: "mock",
-                detail: error,
-            });
-        }
         let delay_ms = self
             .set_config_option_delay_ms
             .load(std::sync::atomic::Ordering::SeqCst);
         if delay_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         }
+        if let Some(error) = self.fail_set_config_option.lock().await.clone() {
+            return Err(crate::error::BridgeError::Client {
+                client: "mock",
+                detail: error,
+            });
+        }
         hang_if_scripted(&self.hang_set_config_option).await;
         let mut guard = self.session_config_options.lock().await;
-        let Some(options) = guard.get_mut(session_id) else {
+        if !guard.contains_key(session_id) {
             return Ok(None);
-        };
+        }
+        if let Some(replacement) = self.set_config_option_result.lock().await.clone() {
+            guard.insert(session_id.to_string(), replacement.clone());
+            return Ok(Some(replacement));
+        }
+        let options = guard.get_mut(session_id).expect("checked above");
         if let Some(option) = options.iter_mut().find(|option| option.id == option_id) {
             option.current_value = value.clone();
         }

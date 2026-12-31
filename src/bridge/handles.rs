@@ -3343,6 +3343,8 @@ pub(crate) struct CommandHandles {
     /// The **Terminal Run Record** store (ADR-0086 decision 5): the record a
     /// run is found by after a restart, and the source 「↻ 重跑」 replays from.
     pub(crate) terminal_records: Arc<crate::bridge::terminal_record::TerminalRunRecords>,
+    /// Tracked message ids for `/settings` page sets.
+    pub(crate) settings_pages: Arc<crate::bridge::settings_pages::SettingsPageStore>,
     /// The **Terminal Log** root override (ADR-0086 §7): unset in production,
     /// set once by a test so its runs never write under the real home.
     pub(crate) terminal_log_root: Arc<std::sync::OnceLock<std::path::PathBuf>>,

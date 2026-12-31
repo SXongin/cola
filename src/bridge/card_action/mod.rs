@@ -19,8 +19,10 @@
 //! ```
 //!
 //! The rule a verb follows: it reads its own payload keys, mints no clock (the
-//! dispatch owns `callback_started`), and never re-reads capabilities (it
-//! declares a [`Gate`]). A verb bounding its own surface read against the **ack**
+//! dispatch owns `callback_started`), and declares any attachment-level
+//! capability in its [`Gate`]. Per-Session config-option surfaces resolve their
+//! support in the async body after the Session is live/restored
+//! (ADR-0106/#1597). A verb bounding its own surface read against the **ack**
 //! budget derives that from `callback_started`; the dispatch's `deadline` is
 //! the tighter store budget every write settles on (ADR-0089). It returns the
 //! click's [`CardActionResult`] or `None` when the click must go unanswered.
