@@ -9,7 +9,7 @@ use crate::backend::types::SessionConfigOptionValue;
 use crate::bridge::card_action::VerbFuture;
 use crate::bridge::core::SharedCore;
 use crate::bridge::handler::{App, CardActionResult, thread_key_from_value};
-use crate::bridge::settings_pages::SettingsPageStore;
+use crate::bridge::settings_pages::{PageTokenError, SettingsPageOwner, SettingsPageStore};
 use crate::feishu::card::settings::{
     SETTINGS_OP_SELECT, build_settings_cards, build_settings_error_card, build_settings_progress_card,
     build_settings_stale_page_card,
@@ -19,6 +19,13 @@ fn toast(text: impl Into<String>) -> Option<CardActionResult> {
     Some(CardActionResult {
         card: None,
         toast: Some(text.into()),
+    })
+}
+
+fn stale_result(text: &str) -> Option<CardActionResult> {
+    Some(CardActionResult {
+        card: Some(build_settings_error_card(text)),
+        toast: Some(text.to_string()),
     })
 }
 
@@ -76,7 +83,8 @@ fn parse_click(value: &Value) -> Result<SettingsClick, String> {
     let page_token = value
         .get("page_token")
         .and_then(Value::as_str)
-        .unwrap_or("")
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| "⚠️ 此设置卡片已过期，请重新发送 `/settings`。".to_string())?
         .to_string();
     Ok(SettingsClick {
         thread_key: thread_key_from_value(value),
@@ -136,34 +144,48 @@ async fn perform_select(core: Arc<SharedCore>, click: SettingsClick) -> Settings
 }
 
 async fn handle_click(app: &Arc<App>, value: &Value, deadline: Instant) -> Option<CardActionResult> {
-    let mut click = match parse_click(value) {
+    let click = match parse_click(value) {
         Ok(click) => click,
-        Err(text) => return toast(text),
+        Err(text) => return stale_result(&text),
     };
-    if click.page_token.is_empty() {
-        click.page_token = app.core.settings_pages.allocate_token();
-    }
+    let owner = SettingsPageOwner::new(&click.thread_key, &click.session_id);
+    let action_seq = match app.core.settings_pages.begin_action(&click.page_token, &owner) {
+        Ok(seq) => seq,
+        Err(PageTokenError::Unknown) => {
+            return stale_result("⚠️ 此设置卡片已过期，请重新发送 `/settings`。");
+        }
+        Err(PageTokenError::WrongOwner) => {
+            return stale_result("⚠️ 此设置卡片属于其他会话，请重新发送 `/settings`。");
+        }
+    };
     let open_message_id = value
         .get("open_message_id")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .map(str::to_string);
     let token = click.page_token.clone();
-    let action_seq = app.core.settings_pages.begin_action(&token);
     let thread_key = click.thread_key.clone();
     let mut work = tokio::spawn(perform_select(Arc::clone(&app.core), click));
     match tokio::time::timeout_at(deadline, &mut work).await {
         Ok(Ok(SettingsWork::Updated { cards, clicked_page })) => {
+            if !app.core.settings_pages.is_latest_action(&token, action_seq) {
+                return Some(CardActionResult {
+                    card: None,
+                    toast: Some("⚠️ 设置已由最新操作更新，请查看最新卡片。".to_string()),
+                });
+            }
             let platform = Arc::clone(&app.core.feishu);
             let store = Arc::clone(&app.core.settings_pages);
             let cards_for_patch = cards.clone();
             let open = open_message_id.clone();
+            let owner_for_patch = owner.clone();
             tokio::spawn(async move {
                 patch_settings_pages(SettingsPagePatch {
                     platform,
                     store,
                     token,
                     action_seq,
+                    owner: owner_for_patch,
                     thread_key,
                     cards: cards_for_patch,
                     clicked_page,
@@ -180,48 +202,18 @@ async fn handle_click(app: &Arc<App>, value: &Value, deadline: Instant) -> Optio
         Ok(Ok(SettingsWork::ActionResult(result))) => result,
         Ok(Err(_)) => toast("⚠️ 更新会话设置失败，请重试。"),
         Err(_) => {
-            let platform = Arc::clone(&app.core.feishu);
-            let store = Arc::clone(&app.core.settings_pages);
-            tokio::spawn(async move {
-                let Ok(outcome) = work.await else {
-                    return;
-                };
-                if !store.is_latest_action(&token, action_seq) {
-                    return;
-                }
-                match outcome {
-                    SettingsWork::Updated { cards, clicked_page } => {
-                        patch_settings_pages(SettingsPagePatch {
-                            platform,
-                            store,
-                            token,
-                            action_seq,
-                            thread_key,
-                            cards,
-                            clicked_page,
-                            open_message_id,
-                            include_clicked: true,
-                        })
-                        .await;
-                    }
-                    SettingsWork::ActionResult(Some(result)) => {
-                        let card = result
-                            .card
-                            .or_else(|| result.toast.as_deref().map(build_settings_error_card));
-                        if let (Some(card), Some(message_id)) = (card, open_message_id.as_deref()) {
-                            let _ = platform.update_message(message_id, &card).await;
-                        }
-                    }
-                    SettingsWork::ActionResult(None) => {
-                        if let Some(message_id) = open_message_id.as_deref() {
-                            let card = build_settings_error_card(
-                                "当前 Agent Client 不提供会话设置，`/settings` 不可用。",
-                            );
-                            let _ = platform.update_message(message_id, &card).await;
-                        }
-                    }
-                }
-            });
+            spawn_slow_completion(
+                SettingsSlowCompletion {
+                    platform: Arc::clone(&app.core.feishu),
+                    store: Arc::clone(&app.core.settings_pages),
+                    token,
+                    action_seq,
+                    owner,
+                    thread_key,
+                    open_message_id,
+                },
+                work,
+            );
             Some(CardActionResult {
                 card: Some(build_settings_progress_card()),
                 toast: Some("正在更新会话设置…".to_string()),
@@ -230,11 +222,65 @@ async fn handle_click(app: &Arc<App>, value: &Value, deadline: Instant) -> Optio
     }
 }
 
+struct SettingsSlowCompletion {
+    platform: Arc<dyn crate::feishu::Platform>,
+    store: Arc<SettingsPageStore>,
+    token: String,
+    action_seq: u64,
+    owner: SettingsPageOwner,
+    thread_key: crate::config::ThreadKey,
+    open_message_id: Option<String>,
+}
+
+fn spawn_slow_completion(slow: SettingsSlowCompletion, work: tokio::task::JoinHandle<SettingsWork>) {
+    tokio::spawn(async move {
+        let Ok(outcome) = work.await else {
+            return;
+        };
+        if !slow.store.is_latest_action(&slow.token, slow.action_seq) {
+            return;
+        }
+        match outcome {
+            SettingsWork::Updated { cards, clicked_page } => {
+                patch_settings_pages(SettingsPagePatch {
+                    platform: slow.platform,
+                    store: slow.store,
+                    token: slow.token,
+                    action_seq: slow.action_seq,
+                    owner: slow.owner,
+                    thread_key: slow.thread_key,
+                    cards,
+                    clicked_page,
+                    open_message_id: slow.open_message_id,
+                    include_clicked: true,
+                })
+                .await;
+            }
+            SettingsWork::ActionResult(Some(result)) => {
+                let card = result
+                    .card
+                    .or_else(|| result.toast.as_deref().map(build_settings_error_card));
+                if let (Some(card), Some(message_id)) = (card, slow.open_message_id.as_deref()) {
+                    let _ = slow.platform.update_message(message_id, &card).await;
+                }
+            }
+            SettingsWork::ActionResult(None) => {
+                if let Some(message_id) = slow.open_message_id.as_deref() {
+                    let card =
+                        build_settings_error_card("当前 Agent Client 不提供会话设置，`/settings` 不可用。");
+                    let _ = slow.platform.update_message(message_id, &card).await;
+                }
+            }
+        }
+    });
+}
+
 struct SettingsPagePatch {
     platform: Arc<dyn crate::feishu::Platform>,
     store: Arc<SettingsPageStore>,
     token: String,
     action_seq: u64,
+    owner: SettingsPageOwner,
     thread_key: crate::config::ThreadKey,
     cards: Vec<Value>,
     clicked_page: usize,
@@ -248,24 +294,34 @@ async fn patch_settings_pages(patch: SettingsPagePatch) {
         store,
         token,
         action_seq,
+        owner,
         thread_key,
         cards,
         clicked_page,
         open_message_id,
         include_clicked,
     } = patch;
+    let Some(lock) = store.action_lock(&token) else {
+        return;
+    };
+    let _guard = lock.lock().await;
     let token = token.as_str();
     let open_message_id = open_message_id.as_deref();
     if !store.is_latest_action(token, action_seq) {
         return;
     }
-    let page_messages = store.pages(token);
+    let Ok(slots) = store.lookup(token, &owner) else {
+        return;
+    };
     let mut patched_clicked = false;
-    for (index, message_id) in page_messages.iter().enumerate() {
+    for (index, slot) in slots.iter().enumerate() {
         if !store.is_latest_action(token, action_seq) {
             return;
         }
-        if !include_clicked && open_message_id == Some(message_id.as_str()) {
+        let Some(message_id) = slot.as_deref() else {
+            continue;
+        };
+        if !include_clicked && open_message_id == Some(message_id) {
             continue;
         }
         let card = cards
@@ -275,7 +331,7 @@ async fn patch_settings_pages(patch: SettingsPagePatch) {
         if let Err(error) = platform.update_message(message_id, &card).await {
             tracing::warn!("settings page update failed: {error}");
         }
-        if open_message_id == Some(message_id.as_str()) {
+        if open_message_id == Some(message_id) {
             patched_clicked = true;
         }
     }
@@ -287,21 +343,25 @@ async fn patch_settings_pages(patch: SettingsPagePatch) {
     {
         tracing::warn!("settings clicked card update failed: {error}");
     }
-    if cards.len() > page_messages.len() {
-        let mut added = Vec::new();
-        for card in cards.iter().skip(page_messages.len()) {
-            if !store.is_latest_action(token, action_seq) {
+    for (index, card) in cards.iter().enumerate() {
+        if !store.is_latest_action(token, action_seq) {
+            break;
+        }
+        if slots.get(index).and_then(|slot| slot.as_ref()).is_some() {
+            continue;
+        }
+        let sent = match open_message_id {
+            Some(reply_to) => platform.reply_card(reply_to, card).await,
+            None => platform.send_card("chat_id", &thread_key.chat_id, card).await,
+        };
+        match sent {
+            Ok(id) => {
+                store.set_page_slot_if_latest(token, action_seq, index, id);
+            }
+            Err(error) => {
+                tracing::warn!("settings extra page send failed: {error}");
                 break;
             }
-            let sent = match open_message_id {
-                Some(reply_to) => platform.reply_card(reply_to, card).await,
-                None => platform.send_card("chat_id", &thread_key.chat_id, card).await,
-            };
-            match sent {
-                Ok(id) => added.push(id),
-                Err(error) => tracing::warn!("settings extra page send failed: {error}"),
-            }
         }
-        store.extend_pages(token, &added);
     }
 }

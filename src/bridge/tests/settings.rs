@@ -220,6 +220,15 @@ async fn settings_command_and_clicks_obey_the_settings_capability_gate() {
             .all(|call| !matches!(call, PlatformCall::ReplyCard { .. })),
         "no empty settings card is posted"
     );
+    let token = app.core.settings_pages.allocate_token();
+    app.core.settings_pages.set_pages(
+        &token,
+        crate::bridge::settings_pages::SettingsPageOwner::new(
+            &crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
+            "ses_test",
+        ),
+        vec!["msg_settings_card".into()],
+    );
     let ack = app
         .host_action(serde_json::json!({
             "action": "settings",
@@ -229,6 +238,7 @@ async fn settings_command_and_clicks_obey_the_settings_capability_gate() {
             "session_id": "ses_test",
             "option_id": "speed",
             "value": "balanced",
+            "page_token": token,
         }))
         .await;
     assert!(ack.is_none(), "a settings click on an absent surface is refused");
@@ -885,4 +895,127 @@ async fn slow_model_config_failure_patches_an_error_card() {
             .then_some(())
     })
     .await;
+}
+
+#[tokio::test]
+async fn unknown_token_after_restart_fails_closed_without_reposting() {
+    let (_dir, app_one, platform_one, _handle_one) =
+        settings_fixture(crate::backend::AgentCapabilities::full(), Some(sample_options())).await;
+    send_command(&app_one, "/settings", "msg_old_settings").await;
+    let old_card = platform_one
+        .replied_cards()
+        .await
+        .into_iter()
+        .next()
+        .expect("old settings card");
+    let old_button = card_buttons(&old_card)
+        .into_iter()
+        .find(|button| button["value"]["action"] == "settings")
+        .expect("old settings button")
+        .clone();
+    let old_token = old_button["value"]["page_token"]
+        .as_str()
+        .expect("page token")
+        .to_string();
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.with_session_config_options("ses_test", sample_options());
+    let calls = backend.set_config_option_calls.clone();
+    let (app_two, platform_two) = build_app(cfg, backend).await;
+    seed_session(&app_two, "ses_test", &fixture_dir("work")).await;
+    let ack = app_two
+        .host_action_on_message(old_button["value"].clone(), "msg_old_click")
+        .await
+        .expect("stale click still acks");
+    let card = ack.card.expect("expired card result");
+    assert!(
+        card_text(&card).contains("过期"),
+        "expired token shows a stale notice: {}",
+        card_text(&card)
+    );
+    assert!(
+        ack.toast.as_deref().unwrap_or_default().contains("过期"),
+        "{:?}",
+        ack.toast
+    );
+    assert!(
+        calls.lock().await.is_empty(),
+        "unknown token must not write the backend"
+    );
+    assert!(
+        platform_two.calls.lock().await.iter().all(|call| !matches!(
+            call,
+            PlatformCall::ReplyCard { .. }
+                | PlatformCall::SendCard { .. }
+                | PlatformCall::UpdateMessage { .. }
+        )),
+        "unknown token must not repost or patch any card"
+    );
+    let owner = crate::bridge::settings_pages::SettingsPageOwner::new(
+        &crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
+        "ses_test",
+    );
+    assert!(
+        app_two.core.settings_pages.lookup(&old_token, &owner).is_err(),
+        "unknown token is not auto-created into the store"
+    );
+}
+
+#[tokio::test]
+async fn wrong_owner_page_token_is_rejected() {
+    let (_dir, app, platform, handle) =
+        settings_fixture(crate::backend::AgentCapabilities::full(), Some(sample_options())).await;
+    send_command(&app, "/settings", "msg_owner_settings").await;
+    let card = platform
+        .replied_cards()
+        .await
+        .into_iter()
+        .next()
+        .expect("settings card");
+    let mut button = card_buttons(&card)
+        .into_iter()
+        .find(|button| button["value"]["action"] == "settings")
+        .expect("settings button")
+        .clone();
+    let mut value = button["value"].clone();
+    value["session_id"] = serde_json::json!("ses_other");
+    button["value"] = value;
+    let ack = app
+        .host_action_on_message(button["value"].clone(), "msg_wrong_owner")
+        .await
+        .expect("wrong owner acks");
+    let card = ack.card.expect("wrong owner card");
+    assert!(
+        card_text(&card).contains("其他会话"),
+        "wrong owner is rejected: {}",
+        card_text(&card)
+    );
+    assert!(
+        handle.calls.lock().await.is_empty(),
+        "wrong owner token must not write the backend"
+    );
+}
+
+#[tokio::test]
+async fn settings_page_token_eviction_fails_closed() {
+    let (_dir, app, _platform, _handle) =
+        settings_fixture(crate::backend::AgentCapabilities::full(), Some(sample_options())).await;
+    let store = Arc::clone(&app.core.settings_pages);
+    let owner = crate::bridge::settings_pages::SettingsPageOwner::new(
+        &crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
+        "ses_test",
+    );
+    let first = store.allocate_token();
+    store.set_pages(&first, owner.clone(), vec!["msg_first".into()]);
+    for _ in 0..128 {
+        let token = store.allocate_token();
+        store.set_pages(&token, owner.clone(), vec!["msg_other".into()]);
+    }
+    assert_eq!(
+        store.begin_action(&first, &owner),
+        Err(crate::bridge::settings_pages::PageTokenError::Unknown),
+        "an evicted token fails closed"
+    );
 }

@@ -743,7 +743,7 @@ pub(crate) async fn settings_card_data(
     handles: &CommandHandles,
     thread_key: &ThreadKey,
     page_token: &str,
-) -> (Vec<Value>, Option<String>) {
+) -> (Vec<Value>, Option<String>, Option<String>) {
     let Some(settings) = handles.flow.sessions.session_settings(thread_key).await else {
         return (
             Vec::new(),
@@ -751,12 +751,14 @@ pub(crate) async fn settings_card_data(
                 "{}还没有会话，先用 `/new` 或 `/dir` 创建。",
                 feishu_side_label(thread_key)
             )),
+            None,
         );
     };
     let Some(session_id) = settings.session_id.as_deref() else {
         return (
             Vec::new(),
             Some("⚠️ `/settings` 仅适用于当前活动的会话（Active Session）。".to_string()),
+            None,
         );
     };
     let directory = (!settings.directory.is_empty()).then_some(settings.directory.as_str());
@@ -775,9 +777,10 @@ pub(crate) async fn settings_card_data(
                     "不提供会话设置",
                     "/settings",
                 )),
+                None,
             );
         }
-        Err(error) => return (Vec::new(), Some(format!("⚠️ {error}"))),
+        Err(error) => return (Vec::new(), Some(format!("⚠️ {error}")), None),
     }
     match handles
         .flow
@@ -788,6 +791,7 @@ pub(crate) async fn settings_card_data(
         Ok(Some(options)) if !super::settings::settings_options(&options).is_empty() => (
             super::settings::build_settings_cards(thread_key, session_id, &options, page_token),
             None,
+            Some(session_id.to_string()),
         ),
         Ok(_) => (
             Vec::new(),
@@ -796,8 +800,9 @@ pub(crate) async fn settings_card_data(
                 "不提供会话设置",
                 "/settings",
             )),
+            None,
         ),
-        Err(error) => (Vec::new(), Some(format!("⚠️ 读取会话设置失败：{error}"))),
+        Err(error) => (Vec::new(), Some(format!("⚠️ 读取会话设置失败：{error}")), None),
     }
 }
 
@@ -808,7 +813,7 @@ pub(crate) async fn send_settings_card(
     message_id: &str,
 ) -> Result<()> {
     let page_token = handles.settings_pages.allocate_token();
-    let (cards, error) = settings_card_data(handles, thread_key, &page_token).await;
+    let (cards, error, session_id) = settings_card_data(handles, thread_key, &page_token).await;
     if cards.is_empty() {
         handles
             .flow
@@ -820,7 +825,11 @@ pub(crate) async fn send_settings_card(
         for card in &cards {
             message_ids.push(handles.flow.platform.reply_card(message_id, card).await?);
         }
-        handles.settings_pages.set_pages(&page_token, message_ids);
+        let Some(session_id) = session_id else {
+            return Ok(());
+        };
+        let owner = crate::bridge::settings_pages::SettingsPageOwner::new(thread_key, &session_id);
+        handles.settings_pages.set_pages(&page_token, owner, message_ids);
     }
     Ok(())
 }
