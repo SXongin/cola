@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::backend::types::{AuthMethodKind, AuthRequest};
+use crate::backend::types::{AuthMethodKind, AuthRequest, AuthRetryOutcome};
 use crate::bridge::handler::CardActionResult;
 use crate::bridge::handles::{CardsHandle, FlowHandles};
 use crate::bridge::pollers::result_card;
@@ -199,6 +199,7 @@ struct AuthClickContext<'a> {
 
 enum AuthWork {
     Resolved,
+    Resumed,
     Updated(Box<AuthRequest>),
     AlreadyHandled,
     Failed(String),
@@ -303,17 +304,22 @@ fn spawn_auth_work(
 ) -> tokio::task::JoinHandle<AuthWork> {
     tokio::spawn(async move {
         let dir_backend = backend.for_directory(&directory);
-        let result = if reply == "retry" {
-            dir_backend.retry_auth(&session_id, &req_id).await
-        } else {
-            let Some(method_id) = method_id else {
-                return AuthWork::Failed("缺少登录方式".to_string());
+        if reply == "retry" {
+            return match dir_backend.retry_auth(&session_id, &req_id).await {
+                Ok(AuthRetryOutcome::Resolved) => AuthWork::Resolved,
+                Ok(AuthRetryOutcome::Resumed) => AuthWork::Resumed,
+                Ok(AuthRetryOutcome::Updated(updated)) => AuthWork::Updated(updated),
+                Err(error) if error.is_not_found() => AuthWork::AlreadyHandled,
+                Err(error) => AuthWork::Failed(error.to_string()),
             };
-            dir_backend
-                .select_auth_method(&session_id, &req_id, &method_id)
-                .await
+        }
+        let Some(method_id) = method_id else {
+            return AuthWork::Failed("缺少登录方式".to_string());
         };
-        match result {
+        match dir_backend
+            .select_auth_method(&session_id, &req_id, &method_id)
+            .await
+        {
             Ok(None) => AuthWork::Resolved,
             Ok(Some(updated)) => AuthWork::Updated(Box::new(updated)),
             Err(error) if error.is_not_found() => AuthWork::AlreadyHandled,
@@ -520,6 +526,15 @@ async fn finish_auth_work(
             CardActionResult {
                 card: Some(crate::feishu::card::auth::build_auth_success_card()),
                 toast: Some("认证已完成".to_string()),
+            }
+        }
+        AuthWork::Resumed => {
+            flow.sent_cards.lock().await.remove(click.req_id);
+            flow.surfaces.remove_standalone(click.req_id);
+            flow.unmark_answered(&handles.requests, click.req_id).await;
+            CardActionResult {
+                card: Some(crate::feishu::card::auth::build_auth_retry_card()),
+                toast: Some("正在确认登录状态".to_string()),
             }
         }
         AuthWork::Updated(updated) => {

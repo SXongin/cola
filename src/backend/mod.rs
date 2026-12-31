@@ -50,8 +50,8 @@ use async_trait::async_trait;
 use crate::error::Result;
 
 use types::{
-    AgentInfo, AuthRequest, CreateSessionInput, FormAnswer, McpServerStatus, ModelInfo, ModelSurface,
-    ModelSurfaceQuery, PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session,
+    AgentInfo, AuthRequest, AuthRetryOutcome, CreateSessionInput, FormAnswer, McpServerStatus, ModelInfo,
+    ModelSurface, ModelSurfaceQuery, PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session,
     SessionCapabilities, SessionInfo, SessionList, SessionListQuery, SessionSelection, SessionStatus,
     ThreadSettings, ThreadSettingsPatch,
 };
@@ -143,7 +143,9 @@ pub trait DirectoryBackend: Send + Sync {
     }
 
     /// Retry an auth surface after a failure, loopback fallback or timeout.
-    async fn retry_auth(&self, session_id: &str, request_id: &str) -> Result<Option<AuthRequest>> {
+    /// A terminal-only surface resumes its pending operation without invoking
+    /// `authenticate`; only a real authenticate success returns `Resolved`.
+    async fn retry_auth(&self, session_id: &str, request_id: &str) -> Result<AuthRetryOutcome> {
         let _ = (session_id, request_id);
         Err(crate::error::BridgeError::OpenCode(
             "authentication is not supported by this client".into(),
@@ -234,7 +236,7 @@ impl DirectoryBackend for BackendDirectory {
             .await
     }
 
-    async fn retry_auth(&self, session_id: &str, request_id: &str) -> Result<Option<AuthRequest>> {
+    async fn retry_auth(&self, session_id: &str, request_id: &str) -> Result<AuthRetryOutcome> {
         self.backend
             .retry_auth(session_id, request_id, Some(&self.directory))
             .await
@@ -1126,13 +1128,15 @@ pub trait Backend: ServerLifecycle + Send + Sync {
     }
 
     /// Retry a pending auth surface after failure, loopback fallback or
-    /// timeout. The default is unsupported, matching [`Self::select_auth_method`].
+    /// timeout. A terminal-only surface resumes its pending operation without
+    /// invoking `authenticate`. The default is unsupported, matching
+    /// [`Self::select_auth_method`].
     async fn retry_auth(
         &self,
         _session_id: &str,
         _request_id: &str,
         _directory: Option<&str>,
-    ) -> Result<Option<AuthRequest>> {
+    ) -> Result<AuthRetryOutcome> {
         Err(crate::error::BridgeError::OpenCode(
             "authentication is not supported by this client".into(),
         ))

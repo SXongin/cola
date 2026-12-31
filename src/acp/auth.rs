@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::backend::types::{AuthFallback, AuthMethod, AuthMethodKind, AuthRequest};
+use crate::backend::types::{AuthFallback, AuthMethod, AuthMethodKind, AuthRequest, AuthRetryOutcome};
 use crate::error::BridgeError;
 
 use super::error::AcpError;
@@ -566,24 +566,37 @@ pub(crate) async fn authenticate_method(
     }
 }
 
-/// Retry a pending auth request: with a selected agent method, run
-/// `authenticate` again (a loopback/timeout fallback or failure stays on the
-/// auth surface until a real `authenticate` succeeds). A terminal-only request
-/// has no agent method to invoke, so retry re-renders its instructions rather
-/// than falsely resolving the operation.
+/// Retry a pending auth request. With a selected agent method, run
+/// `authenticate` again: real success is [`AuthRetryOutcome::Resolved`], while
+/// a loopback/timeout fallback or failure stays on the auth surface. An
+/// agent-method card with nothing selected yet stays requiring a selection. A
+/// terminal-only request has no agent method to invoke, so retry wakes its
+/// pending operation to re-check host login ([`AuthRetryOutcome::Resumed`])
+/// without calling `authenticate` or claiming success.
 pub(crate) async fn retry_authentication(
     ctx: &AuthContext<'_>,
     request_id: &str,
     directory: &str,
-) -> Result<Option<AuthRequest>, BridgeError> {
+) -> Result<AuthRetryOutcome, BridgeError> {
     let auth = ctx.auth;
     let Some(snapshot) = auth.snapshot(request_id) else {
         return Err(BridgeError::NotFound(format!(
             "ACP auth request `{request_id}` is not pending"
         )));
     };
-    let Some(method_id) = auth.selected_method(request_id) else {
-        return Ok(Some(snapshot));
-    };
-    authenticate_method(ctx, request_id, &method_id, directory).await
+    if let Some(method_id) = auth.selected_method(request_id) {
+        return match authenticate_method(ctx, request_id, &method_id, directory).await? {
+            None => Ok(AuthRetryOutcome::Resolved),
+            Some(updated) => Ok(AuthRetryOutcome::Updated(Box::new(updated))),
+        };
+    }
+    if snapshot
+        .methods
+        .iter()
+        .any(|method| method.kind == AuthMethodKind::Agent)
+    {
+        return Ok(AuthRetryOutcome::Updated(Box::new(snapshot)));
+    }
+    auth.resolve_all();
+    Ok(AuthRetryOutcome::Resumed)
 }

@@ -26,10 +26,11 @@ use crate::backend::lifecycle::{
     ServerLifecycle,
 };
 use crate::backend::types::{
-    AgentCapabilities, AgentInfo, AuthMethod, AuthRequest, CreateSessionInput, FormAnswer, ModelInfo,
-    ModelSurface, ModelSurfaceQuery, PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session,
-    SessionCapabilities, SessionConfigOption, SessionConfigOptionValue, SessionInfo, SessionList,
-    SessionListInfo, SessionListQuery, SessionStatus, SessionTime, ThreadSettings, ThreadSettingsPatch,
+    AgentCapabilities, AgentInfo, AuthMethod, AuthRequest, AuthRetryOutcome, CreateSessionInput, FormAnswer,
+    ModelInfo, ModelSurface, ModelSurfaceQuery, PermissionRequest, PromptFile, ProviderModels,
+    QuestionRequest, Session, SessionCapabilities, SessionConfigOption, SessionConfigOptionValue,
+    SessionInfo, SessionList, SessionListInfo, SessionListQuery, SessionStatus, SessionTime, ThreadSettings,
+    ThreadSettingsPatch,
 };
 use crate::backend::{
     Backend, BackendDirectory, ChildAgentMode, MessageError, PendingRequestRecovery, PlanMode, PromptSkill,
@@ -1619,7 +1620,7 @@ impl Backend for AcpClient {
         session_id: &str,
         request_id: &str,
         directory: Option<&str>,
-    ) -> BridgeResult<Option<AuthRequest>> {
+    ) -> BridgeResult<AuthRetryOutcome> {
         let (process, host, auth, directory) =
             self.auth_reply_context(session_id, request_id, directory).await?;
         let context = auth::AuthContext {

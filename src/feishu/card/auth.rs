@@ -275,6 +275,22 @@ pub fn build_auth_progress_card(req: &AuthRequest, method_name: Option<&str>) ->
     )
 }
 
+/// The neutral card after a terminal-only retry woke its pending operation to
+/// re-check host login. It never claims success; the operation's own result (or
+/// a fresh auth card) follows.
+pub fn build_auth_retry_card() -> Value {
+    card_shell(
+        "⏳ 正在确认登录状态",
+        "blue",
+        vec![
+            CardElement::markdown(sanitize_markdown(
+                "已重新检查登录状态，正在继续之前的操作；如仍需认证，会发送新的认证卡片。",
+            ))
+            .into_value(),
+        ],
+    )
+}
+
 /// The completion card after an auth method succeeded and the pending operation
 /// resumed.
 pub fn build_auth_success_card() -> Value {

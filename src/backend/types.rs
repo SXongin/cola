@@ -1096,7 +1096,7 @@ impl QuestionRequest {
     }
 }
 
-pub use crate::backend::auth::{AuthFallback, AuthMethod, AuthMethodKind, AuthRequest};
+pub use crate::backend::auth::{AuthFallback, AuthMethod, AuthMethodKind, AuthRequest, AuthRetryOutcome};
 
 /// One MCP server's connection state (ADR-0103's `/mcp` pull surface). The
 /// neutral shape carries the wire's states, not its JSON: `needs_auth` in
