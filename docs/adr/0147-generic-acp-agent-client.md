@@ -889,3 +889,14 @@ sending `session/cancel`. If the child became idle/terminal/unknown/stopped or
 disappeared meanwhile, no `session/cancel` is sent, `interrupt` succeeds without
 error, the child keeps its own terminal outcome, and no local cancelled state
 is recorded unless the cancel frame was actually sent.
+
+## Update (2027-01-01, ticket #1600 gate R1 follow-up): transport-admission predicate
+
+`session/cancel` for a child uses a conditional permission-ordered notification
+whose final `should_send` predicate runs inside the transport immediately before
+frame admission, after outgoing-queue reservation (including backpressure
+waits) and after in-flight permission-response waits. The predicate is called
+with no transport lock held and no await remains between its true result and
+`permit.send`; a child that becomes idle/terminal/unknown/stopped during queue
+admission or pending permission/elicitation cancellation is skipped without
+sending a cancel frame, and `interrupt` succeeds preserving its terminal state.

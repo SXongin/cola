@@ -59,16 +59,20 @@ impl AcpClient {
             if !self.child_cancel_still_matches(session_id, &wire_id, generation) {
                 return Ok(false);
             }
-            process
-                .notify_after_permissions(
+            let sessions = Arc::clone(&self.sessions);
+            let session = session_id.to_string();
+            let wire = wire_id.clone();
+            let sent = process
+                .notify_after_permissions_if(
                     "session/cancel",
                     json!({ "sessionId": &wire_id }),
                     &wire_id,
                     self.timeouts.request,
+                    move || sessions.child_cancel_matches(&session, &wire, generation),
                 )
                 .await
                 .map_err(AcpClient::client_error)?;
-            Ok(true)
+            Ok(sent)
         }
         .await;
         finish_cancellation_window_after_control(&host, session_id).await;
@@ -79,12 +83,8 @@ impl AcpClient {
     }
 
     fn child_cancel_still_matches(&self, session_id: &str, wire_id: &str, generation: u64) -> bool {
-        let Some((current_wire, current_generation, cancel, live)) =
-            self.sessions.child_cancel_target(session_id)
-        else {
-            return false;
-        };
-        current_wire == wire_id && current_generation == generation && cancel && live
+        self.sessions
+            .child_cancel_matches(session_id, wire_id, generation)
     }
 
     async fn pause_child_cancel_gate(&self) {

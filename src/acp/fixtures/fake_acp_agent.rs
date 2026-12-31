@@ -78,6 +78,7 @@ fn main() {
     let mut cancel_update_delay_ms = 0u64;
     let mut cancel_update_always = false;
     let mut stall_after_method: Option<String> = None;
+    let mut stall_after_method_until: Option<String> = None;
     let mut client_requests: Vec<String> = Vec::new();
     let mut client_notifications: Vec<String> = Vec::new();
     let mut client_notifications_after_response: Vec<String> = Vec::new();
@@ -279,6 +280,7 @@ fn main() {
                 cancel_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
             }
             "--stall-after-method" => stall_after_method = arguments.next(),
+            "--stall-after-method-until" => stall_after_method_until = arguments.next(),
             "--client-request" => {
                 if let Some(request) = arguments.next() {
                     client_requests.push(request);
@@ -1075,8 +1077,15 @@ fn main() {
             std::process::exit(0);
         }
         if stall_after_method.as_deref() == Some(method.as_str()) {
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(1));
+            match &stall_after_method_until {
+                Some(path) => {
+                    while !std::path::Path::new(path).exists() {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+                None => loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                },
             }
         }
     }

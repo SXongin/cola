@@ -308,6 +308,14 @@ impl AcpSessionStore {
         Some((session.wire_id.clone(), session.generation, child.cancel, live))
     }
 
+    pub(crate) fn child_cancel_matches(&self, session_id: &str, wire_id: &str, generation: u64) -> bool {
+        self.child_cancel_target(session_id).is_some_and(
+            |(current_wire, current_generation, cancel, live)| {
+                current_wire == wire_id && current_generation == generation && cancel && live
+            },
+        )
+    }
+
     /// Locally record the cancelled outcome after a child `session/cancel` was
     /// sent, so the run does not remain live if the agent emits no follow-up
     /// `subagent_update`.
