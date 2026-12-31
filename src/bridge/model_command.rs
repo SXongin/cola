@@ -4,6 +4,16 @@
 use crate::bridge::command::capability_unavailable;
 use crate::bridge::handles::{CommandHandles, PickReply, classify_pick};
 
+/// How the config-option model route handled a `/model <name>` text command:
+/// `Handled` owns the reply (success, refusal, or read error) and must never
+/// fall through to the legacy provider/model override; `NotApplicable` means
+/// the client exposes no config-option read (`Ok(None)`), so the legacy path
+/// still applies.
+enum ConfigOptionModelRoute {
+    Handled,
+    NotApplicable,
+}
+
 pub(crate) async fn handle_model_command(
     handles: &CommandHandles,
     name: String,
@@ -45,7 +55,10 @@ pub(crate) async fn handle_model_command(
             return Ok(());
         }
     }
-    if try_config_option_model(handles, &name, &thread_key, message_id).await? {
+    if matches!(
+        try_config_option_model(handles, &name, &thread_key, message_id).await?,
+        ConfigOptionModelRoute::Handled
+    ) {
         return Ok(());
     }
     let Some(parsed) = crate::backend::parsing::parse_model(&name) else {
@@ -186,23 +199,40 @@ async fn try_config_option_model(
     name: &str,
     thread_key: &crate::config::ThreadKey,
     message_id: &str,
-) -> crate::error::Result<bool> {
+) -> crate::error::Result<ConfigOptionModelRoute> {
     let Some(settings) = handles.flow.sessions.session_settings(thread_key).await else {
-        return Ok(false);
+        return Ok(ConfigOptionModelRoute::NotApplicable);
     };
     let Some(session_id) = settings.session_id.as_deref() else {
-        return Ok(false);
+        return Ok(ConfigOptionModelRoute::NotApplicable);
     };
-    let Ok(Some(options)) = handles
+    let options = match handles
         .flow
         .backend
         .session_config_options(session_id, Some(&settings.directory))
         .await
-    else {
-        return Ok(false);
+    {
+        Ok(Some(options)) => options,
+        Ok(None) => return Ok(ConfigOptionModelRoute::NotApplicable),
+        Err(error) => {
+            handles
+                .flow
+                .platform
+                .reply_text(message_id, &format!("⚠️ 读取模型配置失败：{error}"))
+                .await?;
+            return Ok(ConfigOptionModelRoute::Handled);
+        }
     };
     let Some(option) = options.into_iter().find(|option| option.is_model()) else {
-        return Ok(false);
+        handles
+            .flow
+            .platform
+            .reply_text(
+                message_id,
+                &capability_unavailable(handles, "不提供模型选择", "/model"),
+            )
+            .await?;
+        return Ok(ConfigOptionModelRoute::Handled);
     };
     let choice = option
         .choices()
@@ -258,5 +288,5 @@ async fn try_config_option_model(
             )
             .await?;
     }
-    Ok(true)
+    Ok(ConfigOptionModelRoute::Handled)
 }

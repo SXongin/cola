@@ -41,6 +41,7 @@ struct SettingsClick {
 
 enum SettingsWork {
     Updated { cards: Vec<Value>, clicked_page: usize },
+    Superseded,
     ActionResult(Option<CardActionResult>),
 }
 
@@ -96,7 +97,7 @@ fn parse_click(value: &Value) -> Result<SettingsClick, String> {
     })
 }
 
-async fn perform_select(core: Arc<SharedCore>, click: SettingsClick) -> SettingsWork {
+async fn perform_select(core: Arc<SharedCore>, click: SettingsClick, action_seq: u64) -> SettingsWork {
     let handles = core.command_handles();
     let Some(current) = handles.flow.sessions.session_settings(&click.thread_key).await else {
         return SettingsWork::ActionResult(toast(format!(
@@ -107,6 +108,12 @@ async fn perform_select(core: Arc<SharedCore>, click: SettingsClick) -> Settings
     if current.session_id.as_deref() != Some(click.session_id.as_str()) {
         return SettingsWork::ActionResult(toast("⚠️ 当前会话已切换，请重新打开 `/settings`。"));
     }
+    if !handles
+        .settings_pages
+        .is_latest_action(&click.page_token, action_seq)
+    {
+        return SettingsWork::Superseded;
+    }
     match handles
         .flow
         .backend
@@ -116,6 +123,28 @@ async fn perform_select(core: Arc<SharedCore>, click: SettingsClick) -> Settings
         Ok(true) => {}
         Ok(false) => return SettingsWork::ActionResult(None),
         Err(error) => return SettingsWork::ActionResult(toast(format!("⚠️ {error}"))),
+    }
+    // Serialize the support-check-to-write window per Session: a newer click
+    // may have started while this one awaited support. Once the write lock is
+    // held, a superseded older click skips its write entirely; if it was
+    // already writing, serialization makes the newer click write and reconcile
+    // last. Either way a stale value never lands after the latest one.
+    let write_lock = handles.settings_pages.session_write_lock(&click.session_id);
+    let _write = write_lock.lock().await;
+    if !handles
+        .settings_pages
+        .is_latest_action(&click.page_token, action_seq)
+    {
+        return SettingsWork::Superseded;
+    }
+    let Some(current) = handles.flow.sessions.session_settings(&click.thread_key).await else {
+        return SettingsWork::ActionResult(toast(format!(
+            "⚠️ {}还没有会话，先用 `/new` 或 `/dir` 创建。",
+            crate::bridge::display::feishu_side_label(&click.thread_key)
+        )));
+    };
+    if current.session_id.as_deref() != Some(click.session_id.as_str()) {
+        return SettingsWork::ActionResult(toast("⚠️ 当前会话已切换，请重新打开 `/settings`。"));
     }
     match handles
         .flow
@@ -165,7 +194,7 @@ async fn handle_click(app: &Arc<App>, value: &Value, deadline: Instant) -> Optio
         .map(str::to_string);
     let token = click.page_token.clone();
     let thread_key = click.thread_key.clone();
-    let mut work = tokio::spawn(perform_select(Arc::clone(&app.core), click));
+    let mut work = tokio::spawn(perform_select(Arc::clone(&app.core), click, action_seq));
     match tokio::time::timeout_at(deadline, &mut work).await {
         Ok(Ok(SettingsWork::Updated { cards, clicked_page })) => {
             if !app.core.settings_pages.is_latest_action(&token, action_seq) {
@@ -199,6 +228,10 @@ async fn handle_click(app: &Arc<App>, value: &Value, deadline: Instant) -> Optio
                 toast: Some("已更新会话设置".to_string()),
             })
         }
+        Ok(Ok(SettingsWork::Superseded)) => Some(CardActionResult {
+            card: None,
+            toast: Some("⚠️ 设置已由最新操作更新，请查看最新卡片。".to_string()),
+        }),
         Ok(Ok(SettingsWork::ActionResult(result))) => result,
         Ok(Err(_)) => toast("⚠️ 更新会话设置失败，请重试。"),
         Err(_) => {
@@ -256,6 +289,7 @@ fn spawn_slow_completion(slow: SettingsSlowCompletion, work: tokio::task::JoinHa
                 })
                 .await;
             }
+            SettingsWork::Superseded => {}
             SettingsWork::ActionResult(Some(result)) => {
                 let card = result
                     .card

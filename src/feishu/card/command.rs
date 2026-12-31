@@ -661,10 +661,11 @@ pub(crate) fn build_viewer_for_classified(
 /// own agent service sorts the configured default (or `build`) first, so the
 /// first primary visible agent in that order IS the server default — no
 /// `/config` round trip needed. A thin alias over
-/// [`AgentInfo::default_agent`](crate::backend::types::AgentInfo::default_agent)
-/// so the card and V2's `/agent --reset` switch resolve one rule.
+/// [`AgentInfo::default_agent_info`](crate::backend::types::AgentInfo::default_agent_info)
+/// so the card and V2's `/agent --reset` switch resolve one rule; the card
+/// displays the human name while the switch uses the callback value.
 fn server_default_agent(agents: &[crate::backend::types::AgentInfo]) -> Option<String> {
-    crate::backend::types::AgentInfo::default_agent(agents)
+    crate::backend::types::AgentInfo::default_agent_info(agents).map(|agent| agent.name.clone())
 }
 
 /// Resolve what the `/agent` card should show for a thread's target session:
@@ -712,8 +713,16 @@ pub(crate) async fn agent_card(
         Some(session_id) => handles.flow.backend.session_agent(session_id).await,
         None => None,
     };
-    let override_agent = backend_agent.as_deref().or(settings.agent.as_deref());
-    let card = super::picker::build_agent_card(thread_key, &agents, override_agent, default.as_deref());
+    let raw_override = backend_agent.as_deref().or(settings.agent.as_deref());
+    let override_agent = raw_override.map(|picked| {
+        agents
+            .iter()
+            .find(|agent| agent.callback_value() == picked)
+            .map(|agent| agent.name.clone())
+            .unwrap_or_else(|| picked.to_string())
+    });
+    let card =
+        super::picker::build_agent_card(thread_key, &agents, override_agent.as_deref(), default.as_deref());
     (Some(card), None)
 }
 

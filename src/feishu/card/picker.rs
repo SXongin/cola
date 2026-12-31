@@ -247,11 +247,30 @@ pub fn build_agent_card(
     override_agent: Option<&str>,
     default_agent: Option<&str>,
 ) -> serde_json::Value {
-    let options: Vec<(String, String)> = agents
+    let visible = agents
         .iter()
         .filter(|a| a.hidden != Some(true) && a.mode.as_deref() != Some("subagent"))
-        .map(|a| (a.name.clone(), a.name.clone()))
-        .collect();
+        .collect::<Vec<_>>();
+    let mut name_counts = std::collections::HashMap::<&str, usize>::new();
+    for agent in &visible {
+        *name_counts.entry(agent.name.as_str()).or_default() += 1;
+    }
+    let options = visible
+        .iter()
+        .map(|agent| {
+            let value = agent.callback_value().to_string();
+            let label = if name_counts.get(agent.name.as_str()).copied().unwrap_or(0) > 1 {
+                format!("{} — {}", agent.name, value)
+            } else {
+                agent.name.clone()
+            };
+            PickerOption {
+                label,
+                value,
+                disabled: false,
+            }
+        })
+        .collect::<Vec<_>>();
     let intro = if options.is_empty() {
         "_(没有可用 agent)_".to_string()
     } else {
@@ -275,11 +294,7 @@ pub fn build_agent_card(
         } else {
             Some(("默认（清除）", "agent_clear"))
         },
-        &options
-            .iter()
-            .cloned()
-            .map(PickerOption::from)
-            .collect::<Vec<_>>(),
+        &options,
         &[],
         None,
         None,
@@ -1367,18 +1382,21 @@ mod tests {
         let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
         let agents = vec![
             crate::backend::types::AgentInfo {
+                value: None,
                 name: "default".into(),
                 description: None,
                 mode: Some("primary".into()),
                 hidden: Some(false),
             },
             crate::backend::types::AgentInfo {
+                value: None,
                 name: "build".into(),
                 description: None,
                 mode: Some("primary".into()),
                 hidden: Some(true),
             },
             crate::backend::types::AgentInfo {
+                value: None,
                 name: "explore".into(),
                 description: None,
                 mode: Some("subagent".into()),
@@ -1434,12 +1452,14 @@ mod tests {
         let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
         let agents = vec![
             crate::backend::types::AgentInfo {
+                value: None,
                 name: "explore".into(),
                 description: None,
                 mode: Some("subagent".into()),
                 hidden: Some(false),
             },
             crate::backend::types::AgentInfo {
+                value: None,
                 name: "hidden-primary".into(),
                 description: None,
                 mode: Some("primary".into()),

@@ -929,18 +929,21 @@ async fn agent_card_picker_and_button() {
     let mut backend = MockBackend::new(realistic_parts());
     backend.with_agents(vec![
         crate::backend::types::AgentInfo {
+            value: None,
             name: "sec-agent".into(),
             description: Some("a subagent".into()),
             mode: Some("subagent".into()),
             hidden: Some(false),
         },
         crate::backend::types::AgentInfo {
+            value: None,
             name: "build".into(),
             description: Some("build agent".into()),
             mode: Some("primary".into()),
             hidden: Some(false),
         },
         crate::backend::types::AgentInfo {
+            value: None,
             name: "default".into(),
             description: Some("an agent literally named default".into()),
             mode: Some("primary".into()),
@@ -1062,6 +1065,7 @@ async fn the_agent_clicks_carry_four_keys_and_ack_with_their_toasts() {
     let cfg = test_config(&dir.path().join("sessions.json"));
     let mut backend = MockBackend::new(realistic_parts());
     backend.with_agents(vec![crate::backend::types::AgentInfo {
+        value: None,
         name: "build".into(),
         description: Some("build agent".into()),
         mode: Some("primary".into()),
@@ -3124,12 +3128,14 @@ async fn agent_pick_switches_the_session_and_reset_switches_the_default() {
     let mut backend = MockBackend::new(realistic_parts());
     backend.with_agents(vec![
         AgentInfo {
+            value: None,
             name: "build".into(),
             description: None,
             mode: Some("primary".into()),
             hidden: Some(false),
         },
         AgentInfo {
+            value: None,
             name: "explore".into(),
             description: None,
             mode: Some("subagent".into()),
@@ -3643,6 +3649,7 @@ async fn picker_buttons_switch_the_session_on_a_durable_generation() {
         models: vec![model_option("alt-model", &["low", "high"])],
     }]);
     backend.with_agents(vec![AgentInfo {
+        value: None,
         name: "build".into(),
         description: None,
         mode: Some("primary".into()),

@@ -788,7 +788,28 @@ impl crate::backend::Backend for MockBackend {
         session_id: &str,
         _directory: Option<&str>,
     ) -> crate::error::Result<Option<Vec<crate::backend::types::SessionConfigOption>>> {
+        if let Some(error) = self.fail_session_config_options.lock().await.clone() {
+            return Err(crate::error::BridgeError::Client {
+                client: "mock",
+                detail: error,
+            });
+        }
         Ok(self.session_config_options.lock().await.get(session_id).cloned())
+    }
+
+    async fn session_supports_settings(
+        &self,
+        _session_id: Option<&str>,
+        _directory: Option<&str>,
+    ) -> crate::error::Result<bool> {
+        let gated = self.session_supports_settings_gate.lock().unwrap().take();
+        if let Some(gate) = gated {
+            self.session_supports_settings_gate_entered
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let permit = gate.acquire().await.expect("settings support test gate closed");
+            permit.forget();
+        }
+        Ok(self.capabilities.settings)
     }
 
     async fn set_session_config_option(

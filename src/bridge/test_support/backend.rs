@@ -640,6 +640,12 @@ pub struct MockBackend {
     >,
     /// Every `set_session_config_option` call, in order.
     pub set_config_option_calls: Arc<tokio::sync::Mutex<Vec<SetConfigOptionCall>>>,
+    /// When set, `session_config_options` fails with this message.
+    pub fail_session_config_options: Arc<tokio::sync::Mutex<Option<String>>>,
+    /// Holds only the next `session_supports_settings` check until released.
+    pub session_supports_settings_gate: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+    /// Counts `session_supports_settings` calls that reached the gate.
+    pub session_supports_settings_gate_entered: Arc<std::sync::atomic::AtomicUsize>,
     /// When set, `set_session_config_option` fails with this message.
     pub fail_set_config_option: Arc<tokio::sync::Mutex<Option<String>>>,
     /// The next N `set_session_config_option` calls hang forever.
@@ -963,6 +969,9 @@ impl MockBackend {
             hang_thread_settings: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             session_config_options: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             set_config_option_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            fail_session_config_options: Arc::new(tokio::sync::Mutex::new(None)),
+            session_supports_settings_gate: Arc::new(std::sync::Mutex::new(None)),
+            session_supports_settings_gate_entered: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             fail_set_config_option: Arc::new(tokio::sync::Mutex::new(None)),
             hang_set_config_option: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             set_config_option_delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),

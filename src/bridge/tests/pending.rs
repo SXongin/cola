@@ -1402,6 +1402,7 @@ async fn settings_cards_render_and_configure_a_pending() {
         models: vec![model_option("test", &["low", "high"])],
     }]);
     backend.with_agents(vec![crate::backend::types::AgentInfo {
+        value: None,
         name: "build".into(),
         description: None,
         mode: Some("primary".into()),
