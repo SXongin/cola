@@ -9,7 +9,7 @@ use crate::backend::types::SessionConfigOptionValue;
 use crate::bridge::card_action::VerbFuture;
 use crate::bridge::core::SharedCore;
 use crate::bridge::handler::{App, CardActionResult, thread_key_from_value};
-use crate::bridge::settings_pages::{PageTokenError, SettingsPageOwner, SettingsPageStore};
+use crate::bridge::settings_pages::{PageSlot, PageTokenError, SettingsPageOwner, SettingsPageStore};
 use crate::feishu::card::settings::{
     SETTINGS_OP_SELECT, build_settings_cards, build_settings_error_card, build_settings_progress_card,
     build_settings_stale_page_card,
@@ -310,7 +310,7 @@ async fn patch_settings_pages(patch: SettingsPagePatch) {
     if !store.is_latest_action(token, action_seq) {
         return;
     }
-    let Ok(slots) = store.lookup(token, &owner) else {
+    let Ok(mut slots) = store.lookup(token, &owner) else {
         return;
     };
     let mut patched_clicked = false;
@@ -318,20 +318,25 @@ async fn patch_settings_pages(patch: SettingsPagePatch) {
         if !store.is_latest_action(token, action_seq) {
             return;
         }
-        let Some(message_id) = slot.as_deref() else {
+        let PageSlot::Written(message_id) = slot else {
             continue;
         };
-        if !include_clicked && open_message_id == Some(message_id) {
+        if !include_clicked && open_message_id == Some(message_id.as_str()) {
             continue;
         }
         let card = cards
             .get(index)
             .cloned()
+            .or_else(|| {
+                (include_clicked && open_message_id == Some(message_id.as_str()))
+                    .then(|| cards.get(clicked_page).cloned())
+                    .flatten()
+            })
             .unwrap_or_else(build_settings_stale_page_card);
         if let Err(error) = platform.update_message(message_id, &card).await {
             tracing::warn!("settings page update failed: {error}");
         }
-        if open_message_id == Some(message_id) {
+        if open_message_id == Some(message_id.as_str()) {
             patched_clicked = true;
         }
     }
@@ -347,7 +352,13 @@ async fn patch_settings_pages(patch: SettingsPagePatch) {
         if !store.is_latest_action(token, action_seq) {
             break;
         }
-        if slots.get(index).and_then(|slot| slot.as_ref()).is_some() {
+        if slots.len() <= index {
+            slots.resize(index + 1, PageSlot::Missing);
+        }
+        if !matches!(slots[index], PageSlot::Missing) {
+            continue;
+        }
+        if !store.reserve_page_slot(token, index) {
             continue;
         }
         let sent = match open_message_id {
@@ -356,10 +367,18 @@ async fn patch_settings_pages(patch: SettingsPagePatch) {
         };
         match sent {
             Ok(id) => {
-                store.set_page_slot_if_latest(token, action_seq, index, id);
+                slots[index] = PageSlot::Written(id.clone());
+                store.complete_page_slot(token, index, PageSlot::Written(id));
             }
             Err(error) => {
+                let slot = if error.is_definite_non_delivery() {
+                    PageSlot::Missing
+                } else {
+                    PageSlot::Ambiguous
+                };
                 tracing::warn!("settings extra page send failed: {error}");
+                slots[index] = slot.clone();
+                store.complete_page_slot(token, index, slot);
                 break;
             }
         }

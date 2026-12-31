@@ -1019,3 +1019,226 @@ async fn settings_page_token_eviction_fails_closed() {
         "an evicted token fails closed"
     );
 }
+
+async fn growth_fixture() -> (
+    tempfile::TempDir,
+    std::sync::Arc<App>,
+    std::sync::Arc<RecordingPlatform>,
+) {
+    let initial = (0..40).map(bool_option).collect::<Vec<_>>();
+    let grown = (0..100).map(bool_option).collect::<Vec<_>>();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.with_session_config_options("ses_test", initial);
+    *backend.set_config_option_result.lock().await = Some(grown);
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+    for index in 0..8 {
+        platform
+            .reply_ids
+            .lock()
+            .unwrap()
+            .push_back(format!("msg_g{index}"));
+    }
+    (dir, app, platform)
+}
+
+#[tokio::test]
+async fn click_during_inflight_growth_send_does_not_duplicate_pages() {
+    let (_dir, app, platform) = growth_fixture().await;
+    send_command(&app, "/settings", "msg_growth_race_start").await;
+    let initial_cards = platform.replied_cards().await;
+    assert_eq!(initial_cards.len(), 2);
+    let first_button = card_buttons(&initial_cards[0])
+        .into_iter()
+        .find(|button| button["value"]["action"] == "settings")
+        .expect("page 1 control")
+        .clone();
+    let second_card = platform
+        .replied_cards()
+        .await
+        .into_iter()
+        .find(|card| card_text(card).contains("（第 2 / 2 页）"))
+        .expect("page 2 card");
+    let second_button = card_buttons(&second_card)
+        .into_iter()
+        .find(|button| button["value"]["action"] == "settings")
+        .expect("page 2 control")
+        .clone();
+    let (entered, release) = platform.pause("reply", "msg_g0");
+    let ack_a = app
+        .host_action_on_message(first_button["value"].clone(), "msg_g0")
+        .await
+        .expect("click A acks");
+    assert!(ack_a.card.is_some());
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("growth page send is in flight");
+    let ack_b = app
+        .host_action_on_message(second_button["value"].clone(), "msg_g1")
+        .await
+        .expect("click B acks");
+    assert!(ack_b.card.is_some());
+    release.notify_one();
+    wait_for("both growth pages land once", || async {
+        let cards = platform.replied_cards().await;
+        let page3 = cards
+            .iter()
+            .filter(|card| card_text(card).contains("（第 3 / 4 页）"))
+            .count();
+        let page4 = cards
+            .iter()
+            .filter(|card| card_text(card).contains("（第 4 / 4 页）"))
+            .count();
+        (page3 == 1 && page4 == 1).then_some(())
+    })
+    .await;
+    let cards = platform.replied_cards().await;
+    assert_eq!(
+        cards
+            .iter()
+            .filter(|card| card_text(card).contains("（第 3 / 4 页）"))
+            .count(),
+        1,
+        "page 3 must be sent exactly once across concurrent clicks"
+    );
+    assert_eq!(
+        cards
+            .iter()
+            .filter(|card| card_text(card).contains("（第 4 / 4 页）"))
+            .count(),
+        1,
+        "page 4 must be sent exactly once across concurrent clicks"
+    );
+    let token = first_button["value"]["page_token"].as_str().unwrap().to_string();
+    let owner = crate::bridge::settings_pages::SettingsPageOwner::new(
+        &crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
+        "ses_test",
+    );
+    let slots = app
+        .core
+        .settings_pages
+        .lookup(&token, &owner)
+        .expect("token tracked");
+    assert_eq!(slots.len(), 4, "all grown pages are tracked");
+    assert!(
+        slots
+            .iter()
+            .all(|slot| matches!(slot, crate::bridge::settings_pages::PageSlot::Written(_))),
+        "every page has a recorded message id: {slots:?}"
+    );
+    let calls = platform.calls.lock().await;
+    for message_id in ["msg_g0", "msg_g1", "msg_g2"] {
+        assert!(
+            calls.iter().any(|call| matches!(
+                call,
+                PlatformCall::UpdateMessage { message_id: id, .. } if id == message_id
+            )),
+            "tracked page {message_id} must be patched after the concurrent clicks"
+        );
+    }
+}
+
+#[tokio::test]
+async fn after_send_growth_page_is_marked_ambiguous_and_not_reposted() {
+    let (_dir, app, platform) = growth_fixture().await;
+    send_command(&app, "/settings", "msg_growth_after_send").await;
+    let cards = platform.replied_cards().await;
+    assert_eq!(cards.len(), 2);
+    let button = card_buttons(&cards[0])
+        .into_iter()
+        .find(|button| button["value"]["action"] == "settings")
+        .expect("page 1 control")
+        .clone();
+    platform.given_reply_card_outcome(crate::bridge::test_support::ReplyOutcome::AfterSend);
+    let ack = app
+        .host_action_on_message(button["value"].clone(), "msg_g0")
+        .await
+        .expect("first click acks");
+    assert!(ack.card.is_some());
+    wait_for("ambiguous growth page attempt recorded", || async {
+        let count = platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .filter(|call| matches!(call, PlatformCall::ReplyCard { .. }))
+            .count();
+        (count >= 3).then_some(())
+    })
+    .await;
+    let token = button["value"]["page_token"].as_str().unwrap().to_string();
+    let owner = crate::bridge::settings_pages::SettingsPageOwner::new(
+        &crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
+        "ses_test",
+    );
+    let slots = app
+        .core
+        .settings_pages
+        .lookup(&token, &owner)
+        .expect("token tracked");
+    assert_eq!(
+        slots.get(2),
+        Some(&crate::bridge::settings_pages::PageSlot::Ambiguous),
+        "accepted-but-lost create is tracked as ambiguous: {slots:?}"
+    );
+
+    let posts_before = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|call| matches!(call, PlatformCall::ReplyCard { .. }))
+        .count();
+    let next_button = card_buttons(&cards[0])
+        .into_iter()
+        .find(|button| button["value"]["action"] == "settings")
+        .expect("page 1 control")
+        .clone();
+    let ack = app
+        .host_action_on_message(next_button["value"].clone(), "msg_g0")
+        .await
+        .expect("second click acks");
+    assert!(ack.card.is_some());
+    wait_for("remaining growth page is sent once", || async {
+        let count = platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .filter(|call| matches!(call, PlatformCall::ReplyCard { .. }))
+            .count();
+        (count > posts_before).then_some(())
+    })
+    .await;
+    let posts_after = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|call| matches!(call, PlatformCall::ReplyCard { .. }))
+        .count();
+    assert_eq!(
+        posts_after - posts_before,
+        1,
+        "the ambiguous page is not retried; only the next missing page is sent"
+    );
+    let slots = app
+        .core
+        .settings_pages
+        .lookup(&token, &owner)
+        .expect("token tracked");
+    assert_eq!(
+        slots.get(2),
+        Some(&crate::bridge::settings_pages::PageSlot::Ambiguous),
+        "ambiguous slot stays suppressed: {slots:?}"
+    );
+    assert!(
+        matches!(
+            slots.get(3),
+            Some(crate::bridge::settings_pages::PageSlot::Written(_))
+        ),
+        "page 4 is tracked after its send: {slots:?}"
+    );
+}
