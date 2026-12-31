@@ -17,7 +17,7 @@ use crate::error::BridgeError;
 
 use super::error::AcpError;
 use super::host::AcpHost;
-use super::transport::{AcpProcess, OriginInfo, RequestOrigins};
+use super::transport::{AcpProcess, OriginInfo, RequestOrigin, RequestOrigins, WaitStep};
 
 /// The connection-scoped authentication coordinator for one agent generation.
 pub(crate) struct AcpAuth {
@@ -42,6 +42,10 @@ struct AuthEntry {
     directory: String,
     selected_method: Option<String>,
     loopback_detected: bool,
+    /// Request-id origins of timed-out `authenticate` calls, retained until
+    /// this auth request resolves/removes/aborts (bounded per request) so a
+    /// late elicitation still attributes to this auth surface.
+    retained_origins: Vec<RequestOrigin>,
 }
 
 /// A registered pending auth request whose drop removes the snapshot when the
@@ -151,6 +155,7 @@ impl AcpAuth {
                 directory: directory.to_string(),
                 selected_method: None,
                 loopback_detected: false,
+                retained_origins: Vec::new(),
             },
         );
         Ok(Some(PendingAuth {
@@ -167,6 +172,21 @@ impl AcpAuth {
             .expect("acp auth state")
             .requests
             .remove(request_id);
+    }
+
+    /// Retain a timed-out authenticate request's origin attribution on the
+    /// pending auth entry. Dropping the entry (resolve/remove/abort) releases
+    /// every retained origin; the per-request cap bounds repeated timeouts.
+    pub(crate) fn retain_request_origin(&self, request_id: &str, origin: RequestOrigin) {
+        const MAX_RETAINED_ORIGINS: usize = 8;
+        let mut state = self.state.lock().expect("acp auth state");
+        let Some(entry) = state.requests.get_mut(request_id) else {
+            return;
+        };
+        if entry.retained_origins.len() >= MAX_RETAINED_ORIGINS {
+            entry.retained_origins.remove(0);
+        }
+        entry.retained_origins.push(origin);
     }
 
     pub(crate) fn list(&self, directory: Option<&str>) -> Vec<AuthRequest> {
@@ -524,15 +544,33 @@ pub(crate) async fn authenticate_method(
         directory: (!directory.is_empty()).then(|| directory.to_string()),
         auth_request_id: Some(request_id.to_string()),
     };
-    let result = process
-        .request_with_timeout_origin_info(
+    let started = tokio::time::Instant::now();
+    let result = match process
+        .start_request_with_origin_info(
             "authenticate",
             serde_json::json!({ "methodId": method_id }),
-            timeout,
             origins,
             info,
+            timeout,
         )
-        .await;
+        .await
+    {
+        Ok(mut request) => {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            match request.wait_step(remaining).await {
+                WaitStep::Finished(result) => result,
+                WaitStep::TimedOut => {
+                    let error = request.timeout_error(timeout);
+                    if let Some(origin) = request.take_origin() {
+                        auth.retain_request_origin(request_id, origin);
+                    }
+                    drop(request);
+                    Err(error)
+                }
+            }
+        }
+        Err(error) => Err(error),
+    };
     match result {
         Ok(_) => {
             if auth.loopback_detected(request_id) {
