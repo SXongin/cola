@@ -298,6 +298,23 @@ fn card_action_field<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
 /// click landed on and who clicked. Ids only, never form values. The card's own
 /// message id is what a deferred Location Form withdraws (issue #1254), so it
 /// must be recoverable from a user's report.
+/// Redact user-entered form/answer fields before the debug card-action dump.
+fn redacted_card_action_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => map
+            .iter()
+            .map(|(key, value)| match key.as_str() {
+                "answer" | "form_value" => (key.clone(), serde_json::Value::String("<redacted>".to_string())),
+                _ => (key.clone(), redacted_card_action_value(value)),
+            })
+            .collect(),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(redacted_card_action_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
 fn card_action_receipt(value: &serde_json::Value) -> String {
     format!(
         "action={} reply={} request_id={} message_id={} principal={}",
@@ -1379,7 +1396,10 @@ async fn handle_binary_frame(
             // back from within 3 s. The handler runs detached so a slow backend
             // cannot hold the ack hostage; only a result that beats the budget
             // rides the response.
-            tracing::debug!("card action value: {:?}", value.to_string());
+            tracing::debug!(
+                "card action value: {:?}",
+                redacted_card_action_value(&value).to_string()
+            );
             tracing::info!("card action: {}", card_action_receipt(&value));
             let started = std::time::Instant::now();
             let mut handler = tokio::spawn({
@@ -1667,6 +1687,19 @@ mod tests {
         assert_eq!(value["question_index"], 2);
         assert_eq!(value["answer"], "/a2");
         assert_eq!(value["request_id"], "que_1");
+    }
+
+    #[test]
+    fn card_action_debug_value_redacts_answers_and_form_values() {
+        let raw = serde_json::json!({
+            "action": "question",
+            "reply": "answer",
+            "answer": "hunter2",
+            "form_value": { "custom_0": "hunter2" }
+        });
+        let logged = redacted_card_action_value(&raw).to_string();
+        assert!(!logged.contains("hunter2"), "{logged}");
+        assert!(logged.contains("<redacted>"), "{logged}");
     }
 
     /// A form-submitted custom answer arrives as `action.form_value`; the typed

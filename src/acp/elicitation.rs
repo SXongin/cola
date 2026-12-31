@@ -327,6 +327,11 @@ fn parse_field(name: &str, raw: &Map<String, Value>, required: bool) -> Result<F
         }
     };
     let kind = constraint.kind();
+    let masked = kind == FormFieldKind::String
+        && raw
+            .get("format")
+            .and_then(Value::as_str)
+            .is_some_and(|format| matches!(format, "password" | "secret"));
     let min_length = match &constraint {
         FieldConstraint::String { min_length, .. } => *min_length,
         _ => None,
@@ -348,9 +353,11 @@ fn parse_field(name: &str, raw: &Map<String, Value>, required: bool) -> Result<F
         default_value,
         accept_blank_submit: true,
         // ACP form elicitations are answered on the owning Chat even when a
-        // string declares `format: "password"` or `"secret"`: keep it as an
-        // ordinary answerable string field rather than decline-only.
+        // string declares `format: "password"` or `"secret"`: collect it with
+        // a masked password input and redact its value after submit instead of
+        // making the form decline-only.
         secret: false,
+        masked,
     };
     Ok(FormField { info, constraint })
 }
@@ -923,7 +930,7 @@ fn validate_string_value(
     if let Some(values) = values
         && !values.contains(text)
     {
-        return Err(format!("`{text}` is not one of the allowed values"));
+        return Err("value is not one of the allowed values".to_string());
     }
     let length = text.chars().count();
     if min_length.is_some_and(|min| length < min) {

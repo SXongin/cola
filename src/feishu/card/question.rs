@@ -5,6 +5,7 @@ use crate::backend::types::UncollectableReason;
 use super::MAX_CARD_JSON_CHARS;
 use super::budget::SurfaceBudget;
 use super::clip;
+use super::question_input::answer_input;
 use super::sanitize::CardMarkdown;
 use super::shell::card_shell;
 
@@ -702,11 +703,16 @@ fn question_elements_with(
                                 let mut payload =
                                     question_value(request_id, session_id, directory, i, "answer");
                                 payload["answer"] = json!(value);
+                                let label = if q.masked {
+                                    crate::backend::types::MASKED_ANSWER_DISPLAY.to_string()
+                                } else {
+                                    custom_answer_label(value)
+                                };
                                 form.push(json!({
                                     "tag": "button",
                                     "text": {
                                         "tag": "plain_text",
-                                        "content": format!("✅ {}", custom_answer_label(value)),
+                                        "content": format!("✅ {label}"),
                                     },
                                     "type": "primary",
                                     "value": payload,
@@ -728,6 +734,7 @@ fn question_elements_with(
                                 directory,
                                 i,
                                 multi,
+                                q.masked,
                                 draft_of(drafts, i),
                             ));
                         }
@@ -901,7 +908,12 @@ fn question_heading(
             heading.push_str(&format!("\n🔗 {url}"));
         }
         if let Some(default) = &q.default_value {
-            heading.push_str(&format!("\n默认：{}", default.to_strings().join("、")));
+            let shown = if q.masked {
+                crate::backend::types::MASKED_ANSWER_DISPLAY.to_string()
+            } else {
+                default.to_strings().join("、")
+            };
+            heading.push_str(&format!("\n默认：{shown}"));
         }
     }
     if let Some(values) = selected.filter(|values| !values.is_empty()) {
@@ -1335,6 +1347,7 @@ fn custom_answer_elements(
     directory: &str,
     index: usize,
     multi: bool,
+    masked: bool,
     draft: &str,
 ) -> Vec<serde_json::Value> {
     let (reply, name_prefix) = if multi {
@@ -1348,6 +1361,7 @@ fn custom_answer_elements(
         "✍️ 输入自定义答案",
         CUSTOM_INPUT_MAX_CHARS,
         draft,
+        masked,
     );
     vec![
         input,
@@ -1360,34 +1374,6 @@ fn custom_answer_elements(
             "value": value,
         }),
     ]
-}
-
-/// One answer box, seeded with a draft when there is one. Multiline instead of
-/// the default single line: the single-line input is a cramped one-row strip
-/// that types poorly on both PC and mobile — the card therefore renders a
-/// free-text answer as `multiline_text`. `rows:1` starts it at one line;
-/// `auto_resize` grows it with the text (Feishu's docs say PC-only, but mobile
-/// grows too in practice). Callbacks arrive unchanged via `action.form_value`.
-///
-/// A NUMBER/INTEGER field does not use this: its value is parsed as a number,
-/// and a multiline box makes a trailing newline (Return) an ordinary edit, so
-/// it keeps the single-line `text` input (issue #917 part 3 review).
-fn answer_input(name: &str, placeholder: &str, max_length: usize, draft: &str) -> serde_json::Value {
-    let mut input = json!({
-        "tag": "input",
-        "name": name,
-        "input_type": "multiline_text",
-        "rows": 1,
-        "auto_resize": true,
-        "max_rows": 8,
-        "placeholder": { "tag": "plain_text", "content": placeholder },
-        "max_length": max_length,
-        "width": "fill",
-    });
-    if !draft.is_empty() {
-        input["default_value"] = json!(draft);
-    }
-    input
 }
 
 /// A numeric field's answer box: single-line `text`, never `multiline_text`, so
@@ -5125,6 +5111,67 @@ mod tests {
         );
     }
 
+    /// A locked masked field uses a single-line password input, never echoes
+    /// a draft/default, and renders only the hidden placeholder once answered.
+    #[test]
+    fn masked_question_input_is_password_and_answers_render_hidden() {
+        let masked = crate::backend::types::QuestionInfo {
+            key: "password".into(),
+            question: "密码".into(),
+            header: "密码".into(),
+            kind: crate::backend::types::FormFieldKind::String,
+            custom: Some(true),
+            required: true,
+            masked: true,
+            default_value: Some(crate::backend::types::FormValue::Text("default-secret".into())),
+            ..Default::default()
+        };
+        let open = build_question_card(
+            "",
+            "req_secret",
+            "ses_1",
+            std::slice::from_ref(&masked),
+            "/work",
+            &[None],
+            &[false],
+            0,
+            &["typed-secret".into()],
+            &[],
+            true,
+        );
+        let open_json = open.to_string();
+        assert!(!open_json.contains("typed-secret"), "draft must not echo: {open}");
+        assert!(
+            !open_json.contains("default-secret"),
+            "default must not echo: {open}"
+        );
+        let input = form_elements(&open)
+            .iter()
+            .find(|element| element["tag"] == "input")
+            .expect("password input");
+        assert_eq!(input["input_type"], "password");
+        assert!(input.get("rows").is_none());
+        assert!(input.get("auto_resize").is_none());
+        assert!(input.get("default_value").is_none());
+
+        let answered = build_question_card(
+            "",
+            "req_secret",
+            "ses_1",
+            &[masked],
+            "/work",
+            &[Some(vec!["hunter2".into()])],
+            &[true],
+            0,
+            &[String::new()],
+            &[],
+            true,
+        );
+        let answered_json = answered.to_string();
+        assert!(!answered_json.contains("hunter2"));
+        assert!(card_text(&answered).contains("已隐藏"), "{answered}");
+    }
+
     /// An ACP form card carries distinct decline/reject and cancel controls;
     /// the ordinary question card keeps its single reject control.
     #[test]
@@ -5237,6 +5284,7 @@ mod tests {
             default_value: None,
             accept_blank_submit: false,
             secret: false,
+            masked: false,
         };
         let boolean = QuestionInfo {
             key: "q1".into(),

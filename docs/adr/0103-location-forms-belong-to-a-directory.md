@@ -1,5 +1,9 @@
 # Location forms belong to a directory Chat/Topic
 
+> **Amended (2026-12-31, #1596)**: ACP secret-format form fields are collectable
+> through Feishu's masked password input with post-submit redaction; existing
+> MCP/Location Form/Codex secret forms remain decline-only.
+
 > **Amended (2026-12-01, issue #1254)**: 「稍后」 paints the clicked card through
 > the click's ack, never through a PATCH; only a tracked card that is not the one
 > clicked is PATCHed.
@@ -357,3 +361,28 @@ is nothing to make terminal, while the dismissal stands and `/mcp` still reopens
 the form. The
 toast reports the dismissal, never the card write (the **Dismissal** decision's
 ordering is unchanged: the durable decision comes first).
+
+## Update (2026-12-31, #1596): ACP secret-format fields use masked input with post-submit redaction
+
+The 2026-11-09 secret-input refusal remains in force for existing MCP/Location
+Form and Codex secret-format fields: a form carrying `format: "password"` or
+`"secret"` is still uncollectable (`SecretInput`) and decline-only. **ACP
+elicitation forms are the one explicit exception.** A required or optional ACP
+string field with `format: "password"` or `"secret"` is collected on the owning
+Chat instead of making the form decline-only; it uses a neutral `masked` marker,
+distinct from the legacy `secret` refusal marker.
+
+The field renders Feishu Card JSON 2.0's masked password input
+(`input_type: "password"`, single-line), so typed characters display as bullets.
+This is display masking, **not end-to-end encryption**: the callback still
+carries the plaintext over TLS to cola and the agent, and `accept` returns the
+exact typed value in content. cola therefore redacts the value from every
+rendered and cached view: masked drafts/defaults are not seeded into cards, and
+completion bodies, Interaction Receipts, answered-state headings, inline and
+standalone cards, ack/PATCH cards, answered-result caches and `QuestionState`
+display snapshots show `••••••（已隐藏）`. The raw value survives only in the
+in-flight answer state long enough to send the backend reply and is dropped when
+the request settles; card-action debug logs redact answers and form values, and
+question completion logs omit them. Validation (required, `minLength`, enum)
+still applies before `accept`, and non-secret fields and legacy secret refusal
+behavior stay unchanged.

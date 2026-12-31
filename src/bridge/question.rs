@@ -49,10 +49,12 @@ pub struct QuestionState {
 /// The initial draft a typed field starts with from its schema default.
 fn default_draft(question: &crate::backend::types::QuestionInfo) -> String {
     use crate::backend::types::FormFieldKind;
-    if !matches!(
-        question.kind,
-        FormFieldKind::String | FormFieldKind::Number | FormFieldKind::Integer
-    ) {
+    if question.masked
+        || !matches!(
+            question.kind,
+            FormFieldKind::String | FormFieldKind::Number | FormFieldKind::Integer
+        )
+    {
         return String::new();
     }
     question
@@ -177,7 +179,10 @@ impl QuestionState {
     /// hand-made submit could otherwise park an arbitrarily large string here,
     /// and every later repaint would render it back into the card's JSON.
     pub(crate) fn record_draft(&mut self, index: usize, text: &str) {
-        if index >= self.drafts.len() || self.answers[index].is_some() {
+        if index >= self.drafts.len()
+            || self.answers[index].is_some()
+            || self.request.questions.get(index).is_some_and(|q| q.masked)
+        {
             return;
         }
         let cap = draft_max_chars(index, &self.request);
@@ -238,11 +243,23 @@ impl QuestionState {
     /// Everything the card paints, in one value (see [`QuestionPaint`]).
     pub(crate) fn paint(&self) -> QuestionPaint {
         let (_, display, done) = self.merge();
+        let drafts = self
+            .drafts
+            .iter()
+            .enumerate()
+            .map(|(index, draft)| {
+                if self.request.questions.get(index).is_some_and(|q| q.masked) {
+                    String::new()
+                } else {
+                    draft.clone()
+                }
+            })
+            .collect();
         QuestionPaint {
             display,
             done,
             open: self.open,
-            drafts: self.drafts.clone(),
+            drafts,
             option_pages: self.option_pages.clone(),
         }
     }
@@ -410,13 +427,20 @@ impl QuestionState {
         let mut display = vec![None; n];
         let mut done = vec![false; n];
         let mut count = 0;
+        let display_labels = |index: usize, labels: &[String]| {
+            if self.request.questions.get(index).is_some_and(|q| q.masked) {
+                vec![crate::backend::types::MASKED_ANSWER_DISPLAY.to_string()]
+            } else {
+                labels.to_vec()
+            }
+        };
         for i in 0..n {
             if let Some(labels) = &self.answers[i] {
-                display[i] = Some(labels.clone());
+                display[i] = Some(display_labels(i, labels));
                 done[i] = true;
                 count += 1;
             } else if let Some(labels) = &self.toggles[i] {
-                display[i] = Some(labels.clone());
+                display[i] = Some(display_labels(i, labels));
             }
         }
         (count, display, done)
@@ -1005,6 +1029,58 @@ mod tests {
         // Confirming locks the selection, so the unsubmitted text goes too.
         state.confirm(1);
         assert_eq!(state.paint().drafts[1], "");
+    }
+
+    /// Masked fields keep their raw value only in `answers` for backend
+    /// submission; every paint snapshot/draft/completion view is redacted.
+    #[test]
+    fn masked_question_state_and_completion_redact_the_value() {
+        use crate::backend::types::{FormFieldKind, QuestionInfo, QuestionRequest};
+        let masked = QuestionInfo {
+            key: "password".into(),
+            question: "密码".into(),
+            header: "密码".into(),
+            kind: FormFieldKind::String,
+            required: true,
+            masked: true,
+            default_value: Some(crate::backend::types::FormValue::Text("default-secret".into())),
+            ..Default::default()
+        };
+        let request = QuestionRequest {
+            id: "q_secret".into(),
+            session_id: "ses_1".into(),
+            questions: vec![masked.clone()],
+            ..Default::default()
+        };
+        let mut state = QuestionState::new(request, "/work".into());
+        assert_eq!(
+            state.paint().drafts,
+            vec![String::new()],
+            "no masked default draft"
+        );
+        state.record_draft(0, "typed-secret");
+        assert_eq!(
+            state.paint().drafts,
+            vec![String::new()],
+            "no masked draft retained"
+        );
+        state.record_answer(0, "hunter2");
+        assert_eq!(
+            state.answers(),
+            &[Some(vec!["hunter2".to_string()])],
+            "the backend payload still sees the exact value"
+        );
+        let paint = state.paint();
+        assert_eq!(
+            paint.display,
+            vec![Some(vec![
+                crate::backend::types::MASKED_ANSWER_DISPLAY.to_string()
+            ])],
+            "rendered/cached display is redacted"
+        );
+        let body = qa_completion_body(&[masked], &[Some(vec!["hunter2".into()])]);
+        assert!(!body.contains("hunter2"), "{body}");
+        assert!(body.contains("已隐藏"), "{body}");
     }
 
     #[test]

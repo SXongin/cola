@@ -16,6 +16,7 @@ pub(crate) mod notify;
 pub(crate) mod permission;
 pub(crate) mod picker;
 pub(crate) mod question;
+pub(crate) mod question_input;
 pub(crate) mod quote;
 pub(crate) mod restart;
 pub(crate) mod sanitize;

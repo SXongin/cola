@@ -579,6 +579,9 @@ pub(crate) async fn session_anchor(handles: &FlowHandles, session_id: &str, time
 /// not text the Host typed.
 fn persisted_field_value(field: &crate::backend::types::QuestionInfo, value: &str) -> bool {
     use crate::backend::types::FormFieldKind;
+    if field.masked {
+        return false;
+    }
     match field.kind {
         FormFieldKind::Boolean => value == "true" || value == "false",
         FormFieldKind::External => value == "true",

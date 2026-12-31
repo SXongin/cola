@@ -901,6 +901,7 @@ impl WireQuestion {
                     default_value: None,
                     accept_blank_submit: false,
                     secret: false,
+                    masked: false,
                 })
                 .collect(),
             uncollectable: None,
