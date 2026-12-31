@@ -51,11 +51,20 @@ impl AcpSessionStore {
             return;
         }
         if kind == "subagent_update" {
-            Self::handle_subagent_update(&mut state, &neutral, generation, update);
+            let persist =
+                Self::handle_subagent_update(&mut state, &self.client_id, &neutral, generation, update);
+            if persist && let Err(error) = self.persist_records(&state.persisted) {
+                tracing::warn!("could not persist ACP child session relation: {error}");
+            }
             return;
         }
+        let child_historical = historical
+            && state
+                .sessions
+                .get(&neutral)
+                .is_some_and(|session| session.child.is_some());
         if let Some(session) = state.sessions.get_mut(&neutral) {
-            apply_session_update(session, kind, params, historical, &neutral);
+            apply_session_update(session, kind, params, child_historical, &neutral);
         }
     }
 }
