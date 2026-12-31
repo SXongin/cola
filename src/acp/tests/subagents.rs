@@ -1983,3 +1983,205 @@ async fn child_cancel_skips_when_child_finishes_during_permission_cancel_wait() 
     let transcript = client.transcript(&parent).await.unwrap();
     assert_eq!(transcript.runs[0].status, RunStatus::Completed);
 }
+
+#[tokio::test]
+async fn child_cancel_transport_admission_skips_after_child_finishes() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let project_s = project.to_string_lossy().into_owned();
+    let args = vec![
+        "--prompt-update".to_string(),
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child_1",
+            "title": "Admission gate child",
+            "capabilities": { "cancel": {} },
+            "state": { "state": "running" }
+        })
+        .to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let parent = create_session(&client, &project_s).await;
+    run_prompt(&client, &parent).await;
+    let process = super::process_of(&client).await;
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *process.admission_gate.lock().expect("admission gate") = Some((reached_tx, release_rx));
+    let task_client = Arc::clone(&client);
+    let task = tokio::spawn(async move { task_client.interrupt("child_1").await });
+    tokio::time::timeout(Duration::from_secs(5), reached_rx)
+        .await
+        .expect("admission gate reached")
+        .expect("admission gate sender");
+    let generation = client.sessions.generation(&parent).expect("generation");
+    let parent_wire = client.sessions.wire_id(&parent).expect("parent wire");
+    client.sessions.apply_update(
+        generation,
+        &json!({
+            "sessionId": parent_wire,
+            "update": {
+                "sessionUpdate": "subagent_update",
+                "sessionId": "child_1",
+                "state": { "state": "idle", "stopReason": "end_turn" }
+            }
+        }),
+    );
+    release_tx.send(()).expect("release admission gate");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("interrupt completes")
+        .expect("interrupt task");
+    outcome.expect("interrupt succeeds after child finished before admission");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let cancels = fake
+        .requests()
+        .into_iter()
+        .filter(|(method, _)| method == "session/cancel")
+        .count();
+    assert_eq!(cancels, 0, "admission check sees the committed idle state");
+    let transcript = client.transcript(&parent).await.unwrap();
+    assert_eq!(transcript.runs[0].status, RunStatus::Completed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closed_connection_at_cancel_admission_does_not_mark_cancelled() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    let child_dir = fake.dir().join("child");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&child_dir).unwrap();
+    let project_s = project.to_string_lossy().into_owned();
+    let child_s = child_dir.to_string_lossy().into_owned();
+    let args = vec![
+        "--prompt-update".to_string(),
+        announcement("child_1", &child_s, &[]),
+        "--prompt-update".to_string(),
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child_1",
+            "capabilities": { "cancel": {} },
+            "state": { "state": "running" }
+        })
+        .to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let parent = create_session(&client, &project_s).await;
+    run_prompt(&client, &parent).await;
+    let process = super::process_of(&client).await;
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *client.child_cancel_admission_gate.lock().expect("admission gate") = Some((reached_tx, release_rx));
+    let task_client = Arc::clone(&client);
+    let task = tokio::spawn(async move { task_client.interrupt("child_1").await });
+    tokio::time::timeout(Duration::from_secs(5), reached_rx)
+        .await
+        .expect("admission gate reached")
+        .expect("admission gate sender");
+
+    // The child matched under the store lock and the cancel is paused before
+    // ReservedFrame::send; dropping the connection now must make admission
+    // fail rather than report a delivered cancel.
+    process.shutdown().await;
+    release_tx.send(()).expect("release admission gate");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("interrupt completes")
+        .expect("interrupt task");
+    outcome.expect("a closed connection at admission is not claimed as sent");
+    let evidence = client
+        .sessions
+        .child_evidence("child_1", None)
+        .unwrap_or(ChildEvidence::Unfinished);
+    assert_eq!(
+        evidence,
+        ChildEvidence::Unfinished,
+        "closed before send never records a local cancelled outcome"
+    );
+    let cancels = fake
+        .requests()
+        .into_iter()
+        .filter(|(method, _)| method == "session/cancel")
+        .count();
+    assert_eq!(cancels, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_cancel_admission_holds_store_lock_until_frame_is_sent() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let project_s = project.to_string_lossy().into_owned();
+    let args = vec![
+        "--prompt-update".to_string(),
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child_1",
+            "title": "Admission lock child",
+            "capabilities": { "cancel": {} },
+            "state": { "state": "running" }
+        })
+        .to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let parent = create_session(&client, &project_s).await;
+    run_prompt(&client, &parent).await;
+    let generation = client.sessions.generation(&parent).expect("generation");
+    let parent_wire = client.sessions.wire_id(&parent).expect("parent wire");
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *client.child_cancel_admission_gate.lock().expect("admission gate") = Some((reached_tx, release_rx));
+    let task_client = Arc::clone(&client);
+    let task = tokio::spawn(async move { task_client.interrupt("child_1").await });
+    tokio::time::timeout(Duration::from_secs(5), reached_rx)
+        .await
+        .expect("admission gate reached")
+        .expect("admission gate sender");
+
+    // The admission closure holds the session-store lock. A concurrent child
+    // idle update cannot apply until the cancel frame has been sent.
+    let sessions = Arc::clone(&client.sessions);
+    let (update_started_tx, update_started_rx) = tokio::sync::oneshot::channel();
+    let (update_done_tx, mut update_done_rx) = tokio::sync::oneshot::channel();
+    let update = tokio::task::spawn_blocking(move || {
+        let _ = update_started_tx.send(());
+        sessions.apply_update(
+            generation,
+            &json!({
+                "sessionId": parent_wire,
+                "update": {
+                    "sessionUpdate": "subagent_update",
+                    "sessionId": "child_1",
+                    "state": { "state": "idle", "stopReason": "end_turn" }
+                }
+            }),
+        );
+        let _ = update_done_tx.send(());
+    });
+    update_started_rx.await.expect("update started");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        update_done_rx.try_recv().is_err(),
+        "apply_update must block on the session-store lock until admission finishes"
+    );
+    release_tx.send(()).expect("release admission gate");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("interrupt completes")
+        .expect("interrupt task");
+    outcome.expect("interrupt succeeds while a child update is queued");
+    update.await.expect("update thread");
+    update_done_rx.await.expect("update done");
+    wait_until("cancel observed by the agent", || async {
+        (fake
+            .requests()
+            .into_iter()
+            .filter(|(method, _)| method == "session/cancel")
+            .count()
+            == 1)
+            .then_some(())
+    })
+    .await;
+    let transcript = client.transcript(&parent).await.unwrap();
+    assert_eq!(transcript.runs[0].status, RunStatus::Completed);
+}

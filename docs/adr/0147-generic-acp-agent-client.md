@@ -900,3 +900,18 @@ with no transport lock held and no await remains between its true result and
 `permit.send`; a child that becomes idle/terminal/unknown/stopped during queue
 admission or pending permission/elicitation cancellation is skipped without
 sending a cancel frame, and `interrupt` succeeds preserving its terminal state.
+
+
+## Update (2027-01-01, ticket #1600 gate R1 admission atomicity): lock-scoped admission
+
+Conditional permission-ordered enqueue hands the reserved `OwnedPermit`-backed
+admission slot to a synchronous closure after every await, queue reservation,
+permission-response wait and closed check, with no transport lock held across
+the closure. The child `session/cancel` closure acquires the session-store
+mutex, verifies the same wire id/generation, cancel capability and live
+`running`/`requires_action` state, and sends the frame while that store guard
+is still held, so a concurrent `apply_update` cannot interleave between the
+check and enqueue. The closure reports a sent frame only when the connection
+and channel remain open at admission; a frame dropped or closed before send
+returns false, records no local cancelled state, and preserves the child's own
+terminal outcome.
