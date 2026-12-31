@@ -42,9 +42,10 @@ struct AuthEntry {
     directory: String,
     selected_method: Option<String>,
     loopback_detected: bool,
-    /// Request-id origins of timed-out `authenticate` calls, retained until
-    /// this auth request resolves/removes/aborts (bounded per request) so a
-    /// late elicitation still attributes to this auth surface.
+    /// Request-id origins of timed-out `authenticate` calls, retained for the
+    /// lifetime of this pending auth request (all of them, never evicting a
+    /// still-live attempt) so a late elicitation from any attempt still
+    /// attributes to this auth surface. Dropping the entry releases them all.
     retained_origins: Vec<RequestOrigin>,
 }
 
@@ -175,18 +176,15 @@ impl AcpAuth {
     }
 
     /// Retain a timed-out authenticate request's origin attribution on the
-    /// pending auth entry. Dropping the entry (resolve/remove/abort) releases
-    /// every retained origin; the per-request cap bounds repeated timeouts.
+    /// pending auth entry. Every timed-out attempt stays attributable until the
+    /// entry is dropped (resolve/remove/abort/process death); growth is bounded
+    /// by the pending auth request's lifecycle rather than evicting a live
+    /// attempt that could still emit a late loopback elicitation.
     pub(crate) fn retain_request_origin(&self, request_id: &str, origin: RequestOrigin) {
-        const MAX_RETAINED_ORIGINS: usize = 8;
         let mut state = self.state.lock().expect("acp auth state");
-        let Some(entry) = state.requests.get_mut(request_id) else {
-            return;
-        };
-        if entry.retained_origins.len() >= MAX_RETAINED_ORIGINS {
-            entry.retained_origins.remove(0);
+        if let Some(entry) = state.requests.get_mut(request_id) {
+            entry.retained_origins.push(origin);
         }
-        entry.retained_origins.push(origin);
     }
 
     pub(crate) fn list(&self, directory: Option<&str>) -> Vec<AuthRequest> {
