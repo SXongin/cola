@@ -3008,3 +3008,294 @@ async fn child_terminal_requests_use_child_root_set_and_confirm_outside_cwd() {
         "approved outside child cwd creates a terminal: {approved:?}"
     );
 }
+
+#[test]
+fn recipientless_chunk_ambiguous_direct_child_holders_is_ignored() {
+    let store = AcpSessionStore::new();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    for (wire, text) in [("child_a", "alpha"), ("child_b", "beta")] {
+        announce_running_child(&store, 1, wire);
+        store_update_gen(
+            &store,
+            1,
+            wire,
+            json!({
+                "sessionUpdate": "session_message",
+                "messageId": "shared_message_id",
+                "content": [{ "type": "text", "text": text }]
+            }),
+        );
+    }
+    store_update_gen(
+        &store,
+        1,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "session_message_chunk",
+            "messageId": "shared_message_id",
+            "content": { "type": "text", "text": "AMBIGUOUS_CHUNK" }
+        }),
+    );
+    let parent_transcript = store
+        .transcript_with_terminal(&parent, &|_| None)
+        .expect("parent transcript");
+    assert!(
+        parent_transcript.messages.is_empty(),
+        "ambiguous child chunk must not leak into the parent: {:?}",
+        parent_transcript.messages
+    );
+    for (wire, expected) in [("child_a", "alpha"), ("child_b", "beta")] {
+        let child = store
+            .transcript_with_terminal(wire, &|_| None)
+            .expect("child transcript");
+        assert_eq!(child.messages.len(), 1, "neither child accepts the chunk");
+        assert_eq!(child.messages[0].text(), expected);
+    }
+}
+
+#[test]
+fn recipientless_chunk_ineligible_holder_is_ignored() {
+    // Lost/old-generation child holder.
+    let store = AcpSessionStore::new();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_lost");
+    store_update_gen(
+        &store,
+        1,
+        "child_lost",
+        json!({
+            "sessionUpdate": "session_message",
+            "messageId": "held_lost",
+            "content": [{ "type": "text", "text": "held" }]
+        }),
+    );
+    store
+        .mark_lost("child_lost", "lost child")
+        .expect("mark child lost");
+    store_update_gen(
+        &store,
+        1,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "session_message_chunk",
+            "messageId": "held_lost",
+            "content": { "type": "text", "text": "LEAK_LOST" }
+        }),
+    );
+    let parent_transcript = store
+        .transcript_with_terminal(&parent, &|_| None)
+        .expect("parent transcript");
+    assert!(parent_transcript.messages.is_empty());
+    let lost = store
+        .transcript_with_terminal("child_lost", &|_| None)
+        .expect("lost child transcript");
+    assert!(
+        lost.messages
+            .iter()
+            .all(|message| !message.text().contains("LEAK_LOST"))
+    );
+
+    // Old-generation child holder while the parent is live at a newer generation.
+    let store = AcpSessionStore::new();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_old");
+    store_update_gen(
+        &store,
+        1,
+        "child_old",
+        json!({
+            "sessionUpdate": "session_message",
+            "messageId": "held_old",
+            "content": [{ "type": "text", "text": "held" }]
+        }),
+    );
+    store.bind_resumed(&parent, 2);
+    store_update_gen(
+        &store,
+        2,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "session_message_chunk",
+            "messageId": "held_old",
+            "content": { "type": "text", "text": "LEAK_OLD" }
+        }),
+    );
+    let parent_transcript = store
+        .transcript_with_terminal_live(&parent, Some(2), &|_| None)
+        .expect("parent transcript");
+    assert!(parent_transcript.messages.is_empty());
+    let old = store
+        .transcript_with_terminal("child_old", &|_| None)
+        .expect("old child transcript");
+    assert!(
+        old.messages
+            .iter()
+            .all(|message| !message.text().contains("LEAK_OLD"))
+    );
+
+    // Abandoned child holder.
+    let store = AcpSessionStore::new();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_abandoned");
+    store_update_gen(
+        &store,
+        1,
+        "child_abandoned",
+        json!({
+            "sessionUpdate": "session_message",
+            "messageId": "held_abandoned",
+            "content": [{ "type": "text", "text": "held" }]
+        }),
+    );
+    let (turn, _cancel) = store
+        .begin_prompt("child_abandoned", 1, "turn_abandoned", "work")
+        .expect("begin abandoned turn");
+    store.timeout_prompt(
+        "child_abandoned",
+        1,
+        turn,
+        crate::backend::MessageError::unclassified("timed out"),
+    );
+    assert!(store.abandon_active_turn("child_abandoned", 1, turn));
+    store_update_gen(
+        &store,
+        1,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "session_message_chunk",
+            "messageId": "held_abandoned",
+            "content": { "type": "text", "text": "LEAK_ABANDONED" }
+        }),
+    );
+    let parent_transcript = store
+        .transcript_with_terminal(&parent, &|_| None)
+        .expect("parent transcript");
+    assert!(parent_transcript.messages.is_empty());
+    let abandoned = store
+        .transcript_with_terminal("child_abandoned", &|_| None)
+        .expect("abandoned child transcript");
+    assert!(
+        abandoned
+            .messages
+            .iter()
+            .all(|message| !message.text().contains("LEAK_ABANDONED"))
+    );
+
+    // Child holder under a different parent.
+    let store = AcpSessionStore::new();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    let _other_parent = store
+        .insert("other-parent".into(), "/other".into(), 1, 1)
+        .expect("insert other parent");
+    store_update_gen(
+        &store,
+        1,
+        "other-parent",
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child_other_parent",
+            "title": "Other child",
+            "state": { "state": "running" }
+        }),
+    );
+    store_update_gen(
+        &store,
+        1,
+        "child_other_parent",
+        json!({
+            "sessionUpdate": "session_message",
+            "messageId": "held_other_parent",
+            "content": [{ "type": "text", "text": "held" }]
+        }),
+    );
+    store_update_gen(
+        &store,
+        1,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "session_message_chunk",
+            "messageId": "held_other_parent",
+            "content": { "type": "text", "text": "LEAK_OTHER_PARENT" }
+        }),
+    );
+    let parent_transcript = store
+        .transcript_with_terminal(&parent, &|_| None)
+        .expect("parent transcript");
+    assert!(parent_transcript.messages.is_empty());
+    let other = store
+        .transcript_with_terminal("child_other_parent", &|_| None)
+        .expect("other-parent child transcript");
+    assert!(
+        other
+            .messages
+            .iter()
+            .all(|message| !message.text().contains("LEAK_OTHER_PARENT"))
+    );
+}
+
+#[test]
+fn recipientless_chunk_without_holder_routes_outer_and_null_recipient_is_ignored() {
+    let store = AcpSessionStore::new();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    store_update_gen(
+        &store,
+        1,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "session_message_chunk",
+            "messageId": "brand_new_outer_message",
+            "content": { "type": "text", "text": "outer chunk" }
+        }),
+    );
+    let transcript = store
+        .transcript_with_terminal(&parent, &|_| None)
+        .expect("parent transcript");
+    assert!(
+        transcript.messages.iter().any(
+            |message| message.id.as_str() == "brand_new_outer_message" && message.text() == "outer chunk"
+        ),
+        "a zero-holder recipient-less chunk still starts an outer message"
+    );
+
+    store_update_gen(
+        &store,
+        1,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "session_message_chunk",
+            "messageId": "malformed_recipient_message",
+            "recipientSessionId": null,
+            "content": { "type": "text", "text": "MALFORMED_RECIPIENT_LEAK" }
+        }),
+    );
+    let transcript = store
+        .transcript_with_terminal(&parent, &|_| None)
+        .expect("parent transcript");
+    assert!(
+        transcript
+            .messages
+            .iter()
+            .all(|message| !message.text().contains("MALFORMED_RECIPIENT_LEAK")),
+        "a present null recipient is malformed and ignored fail-closed: {:?}",
+        transcript.messages
+    );
+    assert!(
+        transcript
+            .messages
+            .iter()
+            .all(|message| message.id.as_str() != "malformed_recipient_message"),
+        "malformed recipient chunk creates no message"
+    );
+}

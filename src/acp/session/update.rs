@@ -169,25 +169,31 @@ fn route_chunk_by_message_id(
     }) {
         return MessageRoute::Outer;
     }
-    let mut matches = state.sessions.values().filter(|session| {
-        session.generation == generation
-            && session.lost.is_none()
-            && !session.abandoned
-            && session
-                .child
-                .as_ref()
-                .is_some_and(|child| child.parent_id == outer_id)
-            && session
+    let holders: Vec<&AcpSession> = state
+        .sessions
+        .values()
+        .filter(|session| {
+            session
                 .messages
                 .iter()
                 .any(|message| message.id.as_str() == message_id)
-    });
-    if let Some(child) = matches.next()
-        && matches.next().is_none()
-    {
-        return MessageRoute::Child(child.id.clone());
+        })
+        .collect();
+    match holders.as_slice() {
+        [] => MessageRoute::Outer,
+        [holder]
+            if holder.generation == generation
+                && holder.lost.is_none()
+                && !holder.abandoned
+                && holder
+                    .child
+                    .as_ref()
+                    .is_some_and(|child| child.parent_id == outer_id) =>
+        {
+            MessageRoute::Child(holder.id.clone())
+        }
+        _ => MessageRoute::Ignore,
     }
-    MessageRoute::Outer
 }
 
 fn apply_session_update(session: &mut AcpSession, kind: &str, params: &Value, neutral: &str) {

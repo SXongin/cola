@@ -976,3 +976,13 @@ ambiguous, or non-child recipients are ignored fail-closed rather than leaking
 into the parent transcript. A `session_message_chunk` without a recipient
 routes to a unique direct child already holding its `messageId` when the outer
 transcript does not, covering recipient-inherited chunks.
+
+## Update (2027-01-01, ticket #1600 gate R3 follow-up): holder-inspected recipientless chunks
+
+A recipient-less `session_message_chunk` first checks the outer transcript;
+if the outer session already holds its `messageId` it stays outer. Otherwise
+the route inspects every session holding that `messageId`: no holder starts a
+new outer message, exactly one eligible live generation-current non-lost
+non-abandoned direct child holder routes to that child, and every other case
+(multiple holders of any kind, or a single stale/old-generation/lost/abandoned/
+other-parent/non-child holder) is ignored fail-closed with no parent leak.
