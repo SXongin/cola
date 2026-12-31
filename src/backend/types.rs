@@ -2298,6 +2298,11 @@ mod tests {
             None,
             "an empty value slice still honours minLength"
         );
+        assert_eq!(
+            field_answer(&optional_min, &[String::new()]),
+            None,
+            "an optional minLength string omits a blank typed value"
+        );
         // The positional wire form keeps the integer integral.
         assert_eq!(decoded[0].value.as_ref().unwrap().to_strings(), vec!["3"]);
 

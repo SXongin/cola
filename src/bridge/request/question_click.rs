@@ -804,12 +804,16 @@ async fn absorb_submit_edits(flow: &RequestFlow, click: &QuestionClick<'_>) -> R
                         field.kind,
                         crate::backend::types::FormFieldKind::Number
                             | crate::backend::types::FormFieldKind::Integer
+                            | crate::backend::types::FormFieldKind::String
                     )
                     && !field.required
                     && field.default_value.is_none()
                 {
-                    // An untouched optional numeric field with no default is
-                    // omitted rather than parsed as an invalid empty number.
+                    // An untouched optional typed field with no default is
+                    // omitted (satisfying e.g. an optional string minLength)
+                    // rather than validated as an invalid empty value. A
+                    // required empty-allowed string and a cleared prefilled
+                    // default are recorded explicitly below.
                     continue;
                 }
                 if let Some(error) =

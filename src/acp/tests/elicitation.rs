@@ -3893,6 +3893,131 @@ async fn optional_only_form_submit_sends_a_cleared_prefilled_default_as_empty() 
 }
 
 #[tokio::test]
+async fn optional_string_min_length_blank_submit_omits_the_field() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "可选最小长度",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "note": { "type": "string", "title": "备注", "minLength": 1 }
+            }
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[("chat_own", &session, &project_text)],
+    )
+    .await;
+    trigger(&client, &session, "msg_optional_min_blank").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_own").await;
+    let submit = form_submit_callback(&cards[0], json!({ "custom_0": "" }));
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("standalone optional minLength form record")
+        .message_id
+        .clone();
+    app.host_action_on_message(submit, &message_id)
+        .await
+        .expect("blank optional minLength submit");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "accept", "content": {} }),
+        "an untouched optional minLength field is omitted, not sent as empty: {responses:?}"
+    );
+    assert!(client.list_questions(None).await.expect("list").is_empty());
+}
+
+#[tokio::test]
+async fn optional_string_min_length_rejects_a_too_short_typed_value() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "可选最小长度",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "note": { "type": "string", "title": "备注", "minLength": 3 }
+            }
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[("chat_own", &session, &project_text)],
+    )
+    .await;
+    trigger(&client, &session, "msg_optional_min_short").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_own").await;
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("standalone optional minLength form record")
+        .message_id
+        .clone();
+    let short = form_submit_callback(&cards[0], json!({ "custom_0": "ab" }));
+    let result = app
+        .host_action_on_message(short, &message_id)
+        .await
+        .expect("too-short optional edit returns a validation toast");
+    assert!(
+        result
+            .toast
+            .as_deref()
+            .is_some_and(|toast| toast.contains("至少需要 3 个字符")),
+        "the user sees the minLength validation error: {:?}",
+        result.toast
+    );
+    assert!(
+        fake.client_responses().is_empty(),
+        "a typed too-short optional value must not be omitted or accepted"
+    );
+    assert_eq!(
+        client.list_questions(None).await.expect("list").len(),
+        1,
+        "the elicitation stays pending for correction"
+    );
+    let valid = form_submit_callback(&cards[0], json!({ "custom_0": "abc" }));
+    app.host_action_on_message(valid, &message_id)
+        .await
+        .expect("valid optional minLength edit submits");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "accept", "content": { "note": "abc" } }),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
 async fn resume_request_scoped_elicitation_routes_to_initiating_chat() {
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join("project");
