@@ -41,11 +41,43 @@ pub(crate) fn run<'a>(
         // bridge never infers the action from a scope id (OpenCode's and
         // Codex's provider scopes are both named `provider` but do opposite
         // things — #910).
+        let settings = core.session_settings(&thread_key).await;
+        let session_id = settings
+            .as_ref()
+            .and_then(|settings| settings.session_id.as_deref());
+        let directory = settings
+            .as_ref()
+            .map(|settings| settings.directory.as_str())
+            .filter(|directory| !directory.is_empty());
+        let supported = matches!(
+            tokio::time::timeout_at(
+                deadline,
+                core.client.session_supports_model(session_id, directory),
+            )
+            .await,
+            Ok(true)
+        );
+        if !supported {
+            return None;
+        }
+
         let level = value.get("level").and_then(|v| v.as_str()).unwrap_or("");
         if let Some(option_id) =
             level.strip_prefix(crate::feishu::card::picker::PICKER_LEVEL_CONFIG_OPTION_PREFIX)
         {
-            return Some(pick_config_option(core, &thread_key, option_id, &picked).await);
+            let result = match tokio::time::timeout_at(
+                deadline,
+                pick_config_option(core, &thread_key, option_id, &picked),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => CardActionResult {
+                    card: None,
+                    toast: Some("⚠️ 切换模型超时，请稍后重试。".to_string()),
+                },
+            };
+            return Some(result);
         }
         if level == crate::feishu::card::picker::PICKER_LEVEL_PROVIDER {
             // A Codex callback from a pre-#931 provider card is stale: its

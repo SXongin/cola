@@ -810,6 +810,7 @@ impl crate::backend::Backend for MockBackend {
                 detail: error,
             });
         }
+        hang_if_scripted(&self.hang_set_config_option).await;
         let mut guard = self.session_config_options.lock().await;
         let Some(options) = guard.get_mut(session_id) else {
             return Ok(None);

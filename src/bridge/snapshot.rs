@@ -73,8 +73,8 @@ pub struct SnapshotData {
     /// them (ADR-0142). `None` on OpenCode or a failed read omits the mode line.
     pub thread_settings: Option<crate::backend::types::ThreadSettings>,
     /// The Session's generic Session Config Options for the Session Card's
-    /// summary entry (ADR-0147, ticket #1597). `None` when the client declares
-    /// no `/settings` surface or the read fails.
+    /// summary entry. `None` when the client declares no `/settings` surface
+    /// or the read fails.
     pub config_options: Option<Vec<crate::backend::types::SessionConfigOption>>,
 }
 
@@ -324,7 +324,16 @@ async fn card_config_options(
     session_id: &str,
     directory: &str,
 ) -> Option<Vec<crate::backend::types::SessionConfigOption>> {
-    if !backend.capabilities().settings {
+    let supported =
+        crate::bridge::bounded_call("session settings support", CAPABILITY_STATUS_TIMEOUT_MS, async {
+            Ok::<_, crate::error::BridgeError>(
+                backend
+                    .session_supports_settings(Some(session_id), Some(directory))
+                    .await,
+            )
+        })
+        .await;
+    if !matches!(supported, Some(Ok(true))) {
         return None;
     }
     match crate::bridge::bounded_call(

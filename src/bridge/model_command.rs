@@ -10,6 +10,30 @@ pub(crate) async fn handle_model_command(
     thread_key: crate::config::ThreadKey,
     message_id: &str,
 ) -> crate::error::Result<()> {
+    let settings = handles.flow.sessions.session_settings(&thread_key).await;
+    let session_id = settings
+        .as_ref()
+        .and_then(|settings| settings.session_id.as_deref());
+    let directory = settings
+        .as_ref()
+        .map(|settings| settings.directory.as_str())
+        .filter(|directory| !directory.is_empty());
+    if !handles
+        .flow
+        .backend
+        .session_supports_model(session_id, directory)
+        .await
+    {
+        handles
+            .flow
+            .platform
+            .reply_text(
+                message_id,
+                &capability_unavailable(handles, "不提供模型选择", "/model"),
+            )
+            .await?;
+        return Ok(());
+    }
     if try_config_option_model(handles, &name, &thread_key, message_id).await? {
         return Ok(());
     }

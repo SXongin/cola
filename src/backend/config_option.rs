@@ -5,8 +5,8 @@
 //! and write seams live on `Backend` (`session_config_options` /
 //! `set_session_config_option`).
 
-/// One neutral **Session Config Option** (ADR-0147, ticket #1597): an
-/// agent-declared select, grouped-select or boolean setting for a Session.
+/// One neutral **Session Config Option**: an agent-declared select,
+/// grouped-select or boolean setting for a Session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionConfigOption {
     pub id: String,

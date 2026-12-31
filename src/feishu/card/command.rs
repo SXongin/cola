@@ -686,6 +686,22 @@ pub(crate) async fn agent_card(
         );
     };
     let session_id = settings.session_id.as_deref();
+    let directory = (!settings.directory.is_empty()).then_some(settings.directory.as_str());
+    if !handles
+        .flow
+        .backend
+        .session_supports_agent(session_id, directory)
+        .await
+    {
+        return (
+            None,
+            Some(crate::bridge::command::capability_unavailable(
+                handles,
+                "不提供 Agent 选择",
+                "/agent",
+            )),
+        );
+    }
     let agents = handles.flow.backend.list_agents_for_session(session_id).await;
     let default = server_default_agent(&agents);
     let backend_agent = match session_id {
@@ -722,10 +738,10 @@ pub(crate) async fn send_agent_card(
 pub(crate) async fn settings_card_data(
     handles: &CommandHandles,
     thread_key: &ThreadKey,
-) -> (Option<Value>, Option<String>) {
+) -> (Vec<Value>, Option<String>) {
     let Some(settings) = handles.flow.sessions.session_settings(thread_key).await else {
         return (
-            None,
+            Vec::new(),
             Some(format!(
                 "{}还没有会话，先用 `/new` 或 `/dir` 创建。",
                 feishu_side_label(thread_key)
@@ -734,11 +750,26 @@ pub(crate) async fn settings_card_data(
     };
     let Some(session_id) = settings.session_id.as_deref() else {
         return (
-            None,
+            Vec::new(),
             Some("⚠️ `/settings` 仅适用于当前活动的会话（Active Session）。".to_string()),
         );
     };
     let directory = (!settings.directory.is_empty()).then_some(settings.directory.as_str());
+    if !handles
+        .flow
+        .backend
+        .session_supports_settings(Some(session_id), directory)
+        .await
+    {
+        return (
+            Vec::new(),
+            Some(crate::bridge::command::capability_unavailable(
+                handles,
+                "不提供会话设置",
+                "/settings",
+            )),
+        );
+    }
     match handles
         .flow
         .backend
@@ -746,20 +777,18 @@ pub(crate) async fn settings_card_data(
         .await
     {
         Ok(Some(options)) if !super::settings::settings_options(&options).is_empty() => (
-            Some(super::settings::build_settings_card(
-                thread_key, session_id, &options,
-            )),
+            super::settings::build_settings_cards(thread_key, session_id, &options),
             None,
         ),
         Ok(_) => (
-            None,
+            Vec::new(),
             Some(crate::bridge::command::capability_unavailable(
                 handles,
                 "不提供会话设置",
                 "/settings",
             )),
         ),
-        Err(error) => (None, Some(format!("⚠️ 读取会话设置失败：{error}"))),
+        Err(error) => (Vec::new(), Some(format!("⚠️ 读取会话设置失败：{error}"))),
     }
 }
 
@@ -769,15 +798,17 @@ pub(crate) async fn send_settings_card(
     thread_key: &ThreadKey,
     message_id: &str,
 ) -> Result<()> {
-    let (card, error) = settings_card_data(handles, thread_key).await;
-    if let Some(card) = card {
-        handles.flow.platform.reply_card(message_id, &card).await?;
-    } else {
+    let (cards, error) = settings_card_data(handles, thread_key).await;
+    if cards.is_empty() {
         handles
             .flow
             .platform
             .reply_text(message_id, &error.unwrap_or_default())
             .await?;
+    } else {
+        for card in &cards {
+            handles.flow.platform.reply_card(message_id, card).await?;
+        }
     }
     Ok(())
 }

@@ -569,8 +569,11 @@ impl AcpClient {
             }
         };
         if let Some(options) = config_options_field(&restored_result) {
-            self.sessions
-                .replace_config_options_for_generation(session_id, generation, options);
+            self.sessions.replace_config_options_for_generation(
+                session_id,
+                generation,
+                (!options.is_empty()).then_some(options),
+            );
         }
         if let Some(modes) = legacy_modes_field(&restored_result) {
             self.sessions.set_legacy_modes(session_id, Some(modes));
@@ -858,7 +861,7 @@ pub(crate) fn client_capabilities() -> Value {
         "plan": {},
         "session": {
             "compaction": {},
-            "configOptions": { "boolean": true },
+            "configOptions": { "boolean": {} },
         },
         "elicitation": {
             "form": {},
@@ -1373,7 +1376,7 @@ impl Backend for AcpClient {
             .await
             .map_err(Self::client_error)?;
         let wire_session_id = parse_session_id(&result)?;
-        let initial_options = config_options_field(&result);
+        let initial_options = config_options_field(&result).filter(|options| !options.is_empty());
         let initial_modes = legacy_modes_field(&result);
         let now = jiff::Timestamp::now().as_millisecond();
         let session_id = match self
@@ -1840,6 +1843,18 @@ impl Backend for AcpClient {
         _directory: Option<&str>,
     ) -> BridgeResult<Option<Vec<SessionConfigOption>>> {
         self.write_config_option(session_id, option_id, value).await
+    }
+
+    async fn session_supports_model(&self, session_id: Option<&str>, _directory: Option<&str>) -> bool {
+        self.session_model_supported(session_id).await
+    }
+
+    async fn session_supports_agent(&self, session_id: Option<&str>, _directory: Option<&str>) -> bool {
+        self.session_agent_supported(session_id).await
+    }
+
+    async fn session_supports_settings(&self, session_id: Option<&str>, _directory: Option<&str>) -> bool {
+        self.session_settings_supported(session_id).await
     }
 
     async fn list_skills(&self, _directory: Option<&str>) -> Vec<SkillInfo> {

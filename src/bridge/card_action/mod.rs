@@ -79,12 +79,6 @@ pub(crate) enum Gate {
     Always,
     /// The Backend reads session/turn diffs.
     Diffs,
-    /// The Backend can select an agent (`/agent`) with a per-session override.
-    Modes,
-    /// The Backend exposes a Model Surface (`/model`).
-    Models,
-    /// The Backend exposes generic Session Config Options (`/settings`).
-    Settings,
 }
 
 impl Gate {
@@ -92,9 +86,6 @@ impl Gate {
         match self {
             Self::Always => true,
             Self::Diffs => core.flow_handles().backend.capabilities().diffs,
-            Self::Modes => core.flow_handles().backend.capabilities().modes,
-            Self::Models => core.flow_handles().backend.capabilities().models,
-            Self::Settings => core.flow_handles().backend.capabilities().settings,
         }
     }
 }
@@ -225,13 +216,13 @@ pub(crate) const VERBS: &[Entry] = &[
     Entry {
         action: "agent",
         op: None,
-        gate: Gate::Modes,
+        gate: Gate::Always,
         run: agent::run,
     },
     Entry {
         action: "agent_clear",
         op: None,
-        gate: Gate::Modes,
+        gate: Gate::Always,
         run: agent::run_clear,
     },
     Entry {
@@ -279,13 +270,13 @@ pub(crate) const VERBS: &[Entry] = &[
     Entry {
         action: "model",
         op: None,
-        gate: Gate::Models,
+        gate: Gate::Always,
         run: model::run,
     },
     Entry {
         action: crate::feishu::card::settings::SETTINGS_ACTION,
         op: None,
-        gate: Gate::Settings,
+        gate: Gate::Always,
         run: settings::run,
     },
     Entry {

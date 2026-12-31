@@ -111,7 +111,7 @@ async fn initialize_sends_protocol_version_client_info_and_staged_capabilities()
             "fs": { "readTextFile": true, "writeTextFile": true },
             "terminal": true,
             "plan": {},
-            "session": { "compaction": {}, "configOptions": { "boolean": true } },
+            "session": { "compaction": {}, "configOptions": { "boolean": {} } },
             "elicitation": { "form": {}, "url": {} },
         })
     );

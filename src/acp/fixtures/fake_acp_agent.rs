@@ -43,6 +43,8 @@ fn main() {
     let mut config_options: Vec<String> = Vec::new();
     let mut config_modes: Option<String> = None;
     let mut config_set_result: Option<String> = None;
+    let mut config_set_omit_options = false;
+    let mut empty_config_options = false;
     let mut config_update_on_set: Option<String> = None;
     let mut session_prefix = "fake-session".to_string();
     let mut fixed_session_id: Option<String> = None;
@@ -168,6 +170,8 @@ fn main() {
             }
             "--config-modes" => config_modes = arguments.next(),
             "--config-set-result" => config_set_result = arguments.next(),
+            "--config-set-omit-options" => config_set_omit_options = true,
+            "--empty-config-options" => empty_config_options = true,
             "--config-update-on-set" => config_update_on_set = arguments.next(),
             "--session-id-prefix" => {
                 session_prefix = arguments.next().unwrap_or_else(|| "fake-session".to_string());
@@ -299,7 +303,9 @@ fn main() {
         .map(|capability| format!("\"{}\":{{}}", escape(capability)))
         .collect::<Vec<_>>()
         .join(",");
-    let config_options_json = if config_options.is_empty() {
+    let config_options_json = if empty_config_options {
+        ",\"configOptions\":[]".to_string()
+    } else if config_options.is_empty() {
         String::new()
     } else {
         format!(",\"configOptions\":[{}]", config_options.join(","))
@@ -767,10 +773,14 @@ fn main() {
                     return;
                 }
             }
+            let load = if config_options_json.is_empty() && config_modes_json.is_empty() {
+                String::new()
+            } else {
+                format!("{config_options_json}{config_modes_json}")
+            };
             format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{{}{}}}}}",
-                config_options_json.trim_start_matches(','),
-                config_modes_json.trim_start_matches(',')
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{{}}}}}",
+                load.trim_start_matches(',')
             )
         } else if method == "session/resume" {
             let load = if config_options_json.is_empty() && config_modes_json.is_empty() {
@@ -793,7 +803,9 @@ fn main() {
                     return;
                 }
             }
-            let result = if let Some(result) = &config_set_result {
+            let result = if config_set_omit_options {
+                "{}".to_string()
+            } else if let Some(result) = &config_set_result {
                 format!("{{\"configOptions\":{result}}}")
             } else if !config_options.is_empty() {
                 format!("{{\"configOptions\":[{}]}}", config_options.join(","))

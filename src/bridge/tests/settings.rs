@@ -84,13 +84,15 @@ async fn settings_fixture(
         backend.with_session_config_options("ses_test", options);
     }
     let calls = backend.set_config_option_calls.clone();
+    let fail = backend.fail_set_config_option.clone();
     let (app, platform) = build_app(cfg, backend).await;
     seed_session(&app, "ses_test", &fixture_dir("work")).await;
-    (dir, app, platform, MockBackendHandle { calls })
+    (dir, app, platform, MockBackendHandle { calls, fail })
 }
 
 struct MockBackendHandle {
     calls: std::sync::Arc<tokio::sync::Mutex<Vec<SetConfigOptionCall>>>,
+    fail: std::sync::Arc<tokio::sync::Mutex<Option<String>>>,
 }
 
 async fn reply_card_after_command(
@@ -319,4 +321,243 @@ async fn card_read_summarizes_session_config_options() {
     assert!(text.contains("Reasoning：High"), "{text}");
     assert!(text.contains("Auto approve：开启"), "{text}");
     assert!(text.contains("`/settings`"), "{text}");
+}
+
+fn bool_option(index: usize) -> SessionConfigOption {
+    SessionConfigOption {
+        id: format!("flag_{index}"),
+        name: format!("Boolean option {index}"),
+        description: Some(format!("Boolean description {index}")),
+        category: Some("other".into()),
+        kind: SessionConfigOptionKind::Boolean,
+        current_value: SessionConfigOptionValue::Bool(index.is_multiple_of(2)),
+        options: Vec::new(),
+        groups: Vec::new(),
+    }
+}
+
+fn many_option() -> SessionConfigOption {
+    SessionConfigOption {
+        id: "big_choice".into(),
+        name: "Big choice".into(),
+        description: Some("Many choices".into()),
+        category: Some("other".into()),
+        kind: SessionConfigOptionKind::Select,
+        current_value: SessionConfigOptionValue::Select("choice_0".into()),
+        options: (0..250)
+            .map(|index| choice(&format!("choice_{index}"), &format!("Choice {index}"), None))
+            .collect(),
+        groups: Vec::new(),
+    }
+}
+
+async fn all_fit(cards: &[serde_json::Value]) {
+    assert!(!cards.is_empty(), "at least one settings card");
+    for (index, card) in cards.iter().enumerate() {
+        assert!(
+            crate::feishu::card::session::fits_card(card),
+            "settings card {index} exceeds Feishu budget: {} bytes, {} components",
+            card.to_string().len(),
+            crate::feishu::card::session::card_components(card)
+        );
+        assert!(
+            crate::feishu::card::session::card_components(card) <= crate::feishu::card::MAX_CARD_COMPONENTS,
+            "card {index} exceeds component ceiling"
+        );
+    }
+}
+
+#[tokio::test]
+async fn large_settings_cards_split_within_feishu_limits() {
+    let mut options = (0..70).map(bool_option).collect::<Vec<_>>();
+    options.push(many_option());
+    let (_dir, app, platform, _handle) =
+        settings_fixture(crate::backend::AgentCapabilities::full(), Some(options)).await;
+    send_command(&app, "/settings", "msg_large_settings").await;
+    let cards: Vec<serde_json::Value> = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter_map(|call| match call {
+            PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(cards.len() > 1, "large option set pages across multiple cards");
+    all_fit(&cards).await;
+    let joined = cards.iter().map(card_text).collect::<Vec<_>>().join("\n");
+    for index in [0usize, 34, 69] {
+        assert!(
+            joined.contains(&format!("Boolean option {index}")),
+            "option {index} missing across pages"
+        );
+    }
+    for index in [0usize, 125, 249] {
+        assert!(
+            joined.contains(&format!("Choice {index}")),
+            "choice {index} missing across pages"
+        );
+    }
+
+    let button = card_buttons(&cards[0])
+        .into_iter()
+        .find(|button| button["value"]["action"] == "settings")
+        .expect("a settings control on the first page")
+        .clone();
+    let ack = app
+        .host_action(button["value"].clone())
+        .await
+        .expect("large settings click acks");
+    if let Some(card) = ack.card {
+        assert!(
+            crate::feishu::card::session::fits_card(&card),
+            "rebuilt settings card must also fit"
+        );
+    }
+}
+
+#[tokio::test]
+async fn settings_click_reports_failure_and_refuses_stale_session() {
+    let (_dir, app, platform, handle) =
+        settings_fixture(crate::backend::AgentCapabilities::full(), Some(sample_options())).await;
+    let card = reply_card_after_command(&app, &platform, "/settings", "msg_settings").await;
+    *handle.fail.lock().await = Some("write boom".to_string());
+    let pick = card_buttons(&card)
+        .into_iter()
+        .find(|button| button["value"]["option_id"] == "speed")
+        .expect("speed button")
+        .clone();
+    let ack = app
+        .host_action(pick["value"].clone())
+        .await
+        .expect("failed click still acks");
+    assert!(ack.card.is_none());
+    assert!(
+        ack.toast
+            .as_deref()
+            .unwrap_or_default()
+            .contains("修改会话设置失败"),
+        "{:?}",
+        ack.toast
+    );
+    assert_eq!(
+        handle.calls.lock().await.len(),
+        1,
+        "the failed write was attempted"
+    );
+
+    let (_dir, app, platform, handle) =
+        settings_fixture(crate::backend::AgentCapabilities::full(), Some(sample_options())).await;
+    let card = reply_card_after_command(&app, &platform, "/settings", "msg_settings_stale").await;
+    let pick = card_buttons(&card)
+        .into_iter()
+        .find(|button| button["value"]["option_id"] == "speed")
+        .expect("speed button")
+        .clone();
+    let mut other = crate::config::SessionEntry::new(
+        crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
+        "ses_other",
+        fixture_dir("work"),
+    );
+    other.origin = crate::config::ThreadOrigin::Unknown;
+    seed_entry(&app, other).await;
+    let ack = app
+        .host_action(pick["value"].clone())
+        .await
+        .expect("stale click acks");
+    assert!(ack.card.is_none());
+    assert!(
+        ack.toast
+            .as_deref()
+            .unwrap_or_default()
+            .contains("当前会话已切换"),
+        "{:?}",
+        ack.toast
+    );
+    assert!(
+        handle.calls.lock().await.is_empty(),
+        "a stale click must not write the old session"
+    );
+}
+
+#[tokio::test]
+async fn slow_settings_and_model_config_picks_timeout_within_callback_budget() {
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.with_session_config_options("ses_test", sample_options());
+    backend
+        .hang_set_config_option
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    let surface = crate::backend::types::ModelSurface {
+        current: None,
+        scopes: vec![crate::backend::types::ModelScope {
+            id: "model".into(),
+            title: "Model".into(),
+            changeable: crate::backend::types::ChangeScope::ThisTurn,
+            pick: crate::backend::types::PickKind::ConfigOption,
+            options: vec![{
+                let mut option = crate::backend::types::ModelOption::new("model-a");
+                option.value = Some("model-a".into());
+                option
+            }],
+            note: None,
+            free_text: None,
+            intro: None,
+        }],
+    };
+    backend.model_surface = Some(surface);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let calls = backend.set_config_option_calls.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+
+    let card = reply_card_after_command(&app, &platform, "/settings", "msg_settings_slow").await;
+    let pick = card_buttons(&card)
+        .into_iter()
+        .find(|button| button["value"]["option_id"] == "speed")
+        .expect("speed button")
+        .clone();
+    let started = std::time::Instant::now();
+    let ack = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        app.host_action(pick["value"].clone()),
+    )
+    .await
+    .expect("slow settings click must return within Feishu callback budget")
+    .expect("click acks");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(ack.card.is_none());
+    assert!(
+        ack.toast.as_deref().unwrap_or_default().contains("超时"),
+        "{:?}",
+        ack.toast
+    );
+
+    let card = reply_card_after_command(&app, &platform, "/model", "msg_model_slow").await;
+    let pick = card_buttons(&card)
+        .into_iter()
+        .find(|button| button["value"]["action"] == "model")
+        .expect("model option button")
+        .clone();
+    let started = std::time::Instant::now();
+    let ack = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        app.host_action(pick["value"].clone()),
+    )
+    .await
+    .expect("slow model click must return within Feishu callback budget")
+    .expect("click acks");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(ack.card.is_none());
+    assert!(
+        ack.toast.as_deref().unwrap_or_default().contains("超时"),
+        "{:?}",
+        ack.toast
+    );
+    assert_eq!(
+        calls.lock().await.len(),
+        2,
+        "both hung attempts reached the backend"
+    );
 }
