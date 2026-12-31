@@ -51,6 +51,7 @@ struct AuthProbe {
     failure: Arc<Mutex<Option<String>>>,
     fallback: Arc<Mutex<Option<AuthFallback>>>,
     hang_list: Arc<AtomicUsize>,
+    fail_list: Arc<AtomicUsize>,
 }
 
 async fn app_with_auth(
@@ -67,6 +68,7 @@ async fn app_with_auth(
         failure: Arc::clone(&backend.auth_select_failure),
         fallback: Arc::clone(&backend.auth_select_fallback),
         hang_list: Arc::clone(&backend.hang_list_auth_requests),
+        fail_list: Arc::clone(&backend.fail_list_auth_requests),
     };
     let (app, platform) = build_app(cfg, backend).await;
     seed_entry(
@@ -83,16 +85,6 @@ async fn app_with_auth(
 
 async fn sweep_auth(app: &Arc<App>, seen: &mut std::collections::HashSet<String>) {
     app.auth.sweep(&app.flow_handles(), seen).await;
-}
-
-fn auth_value(request_id: &str, session_id: &str, directory: &str, reply: &str) -> serde_json::Value {
-    json!({
-        "action": "auth",
-        "reply": reply,
-        "request_id": request_id,
-        "session_id": session_id,
-        "directory": directory,
-    })
 }
 
 #[tokio::test]
@@ -381,6 +373,12 @@ async fn terminal_only_auth_card_retry_keeps_instructions_and_never_claims_succe
         .host_action_on_message(buttons[0]["value"].clone(), &message_id)
         .await
         .expect("retry click");
+    let toast = result.toast.clone().unwrap_or_default();
+    assert!(
+        toast.contains("主机"),
+        "terminal-only retry toast is accurate: {toast}"
+    );
+    assert!(!toast.contains("选择登录方式"), "{toast}");
     let card = result.card.expect("auth card");
     let text = card_text(&card);
     assert!(text.contains("在主机运行 agent login"), "{text}");
@@ -457,13 +455,20 @@ async fn auth_backend_failure_renders_failure_card_and_allows_retry() {
         .message_id
         .clone();
     let select = card_buttons(&card)[0]["value"].clone();
-    let failed = app
+    let failed_result = app
         .host_action_on_message(select, &message_id)
         .await
-        .expect("select click")
-        .card
-        .expect("failure card");
-    assert!(card_text(&failed).contains("处理失败"), "{}", card_text(&failed));
+        .expect("select click");
+    let failed = failed_result.card.expect("failure card");
+    let failed_text = card_text(&failed);
+    assert!(
+        failed_text.contains("simulated auth failure"),
+        "concrete backend failure reason is shown: {failed_text}"
+    );
+    assert!(
+        failed_text.contains("🔄 重试"),
+        "failure card keeps retry: {failed_text}"
+    );
     assert!(
         !app.core
             .requests_handle()
@@ -473,7 +478,11 @@ async fn auth_backend_failure_renders_failure_card_and_allows_retry() {
             .contains("acp-auth-1"),
         "a failed reply releases the answered claim for retry"
     );
-    let retry = auth_value("acp-auth-1", "ses_1", "/work", "retry");
+    let retry = card_buttons(&failed)
+        .into_iter()
+        .find(|button| button["value"]["reply"] == json!("retry"))
+        .expect("retry button from the failure card")["value"]
+        .clone();
     let done = app
         .host_action_on_message(retry, &message_id)
         .await
@@ -664,7 +673,22 @@ async fn hung_auth_snapshot_read_is_bounded_and_does_not_mark_answered() {
         started.elapsed() < Duration::from_millis(500),
         "callback must stay bounded"
     );
-    assert!(result.card.is_some(), "a progress card is returned on timeout");
+    assert!(
+        result.card.is_none(),
+        "snapshot timeout preserves the original clickable auth card"
+    );
+    assert!(
+        result.toast.unwrap_or_default().contains("正在读取认证信息"),
+        "the toast explains the bounded read"
+    );
+    assert!(
+        card_buttons(&card).len() == 1,
+        "the original card still carries its control"
+    );
+    assert!(
+        app.auth.sent_cards.lock().await.contains_key("acp-auth-1"),
+        "the standalone surface remains tracked"
+    );
     assert!(
         !app.core
             .requests_handle()
@@ -682,6 +706,58 @@ async fn hung_auth_snapshot_read_is_bounded_and_does_not_mark_answered() {
         .card
         .expect("completion card");
     assert!(card_text(&retry).contains("认证已完成"), "{}", card_text(&retry));
+    assert_eq!(probe.replies.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn transient_auth_list_error_preserves_card_and_retry_works() {
+    let (app, platform, probe, _dir) = app_with_auth(auth_request("ses_1"), |_| {}).await;
+    let mut seen = std::collections::HashSet::new();
+    sweep_auth(&app, &mut seen).await;
+    let card = platform.sent_cards().await.into_iter().last().expect("auth card");
+    let message_id = app
+        .auth
+        .sent_cards
+        .lock()
+        .await
+        .get("acp-auth-1")
+        .expect("standalone auth record")
+        .message_id
+        .clone();
+    let button = card_buttons(&card)[0]["value"].clone();
+    probe.fail_list.store(1, Ordering::SeqCst);
+    let failed = app
+        .host_action_on_message(button.clone(), &message_id)
+        .await
+        .expect("click during list failure");
+    assert!(
+        failed.card.is_none(),
+        "a transient read error keeps the original clickable card"
+    );
+    assert!(
+        failed.toast.unwrap_or_default().contains("读取认证信息失败"),
+        "the toast reports the read failure"
+    );
+    assert!(
+        app.auth.sent_cards.lock().await.contains_key("acp-auth-1"),
+        "a read failure must not drop the surface as already handled"
+    );
+    assert!(
+        !app.core
+            .requests_handle()
+            .answered_requests
+            .lock()
+            .await
+            .contains("acp-auth-1"),
+        "a read failure must not mark the request answered"
+    );
+    let done = app
+        .host_action_on_message(button, &message_id)
+        .await
+        .expect("retry after read failure")
+        .card
+        .expect("completion card");
+    assert!(card_text(&done).contains("认证已完成"));
     assert_eq!(probe.replies.lock().await.len(), 1);
 }
 
@@ -747,4 +823,239 @@ fn auth_card_url_and_instructions_render_on_the_auth_card() {
     let text = card_text(&card);
     assert!(text.contains("请授权仓库访问"), "{text}");
     assert!(text.contains("https://auth.example.test:8443/connect"), "{text}");
+}
+
+#[tokio::test]
+async fn fresh_chat_creation_is_ephemeral_and_second_message_is_busy() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions_path = dir.path().join("sessions.json");
+    let cfg = test_config(&sessions_path);
+    let mut backend = MockBackend::new(realistic_parts());
+    let gate = backend.hold_create_session();
+    let entered = backend.create_session_gate_entered.clone();
+    backend
+        .questions
+        .push(crate::backend::types::QuestionRequest::directory_scoped(
+            "que_fresh_consent",
+            "请授权".into(),
+            Vec::new(),
+            Some("https://auth.example.test/connect".into()),
+            None,
+        ));
+    let (app, platform) = build_app(cfg, backend).await;
+    let key = ThreadKey::new("chat_fresh".into(), "chat_fresh".into());
+    let directory = app.default_session_directory();
+    let first = {
+        let app = Arc::clone(&app);
+        tokio::spawn(async move {
+            app.handle_message(incoming(
+                "msg_fresh_first".into(),
+                "chat_fresh".into(),
+                "p2p".into(),
+                None,
+                "第一条".into(),
+                None,
+            ))
+            .await;
+        })
+    };
+    wait_for("fresh creation enters create_session", || async {
+        (entered.load(Ordering::SeqCst) >= 1).then_some(())
+    })
+    .await;
+    {
+        let store = app.sessions.lock().await;
+        assert!(
+            store.pending_for(&key).is_none(),
+            "a fresh creation waiting on auth is not a durable Pending Session"
+        );
+        assert!(
+            store.pending_directories().contains(&directory),
+            "the fresh origin directory is polled for directory-scoped auth/consent"
+        );
+        assert_eq!(
+            store.newest_thread_for_directory(&directory),
+            Some(key.clone()),
+            "the transient fresh origin routes directory cards to this Chat"
+        );
+    }
+    let mut seen = std::collections::HashSet::new();
+    app.question.sweep(&app.flow_handles(), &mut seen).await;
+    let consent_target = platform.calls.lock().await.iter().find_map(|call| match call {
+        PlatformCall::SendCard { receive_id, .. } => Some(receive_id.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        consent_target.as_deref(),
+        Some("chat_fresh"),
+        "the transient fresh origin routes a directory-scoped consent card to the originating Chat"
+    );
+    let reloaded =
+        crate::bridge::session::SessionStore::for_client(sessions_path, crate::config::DEFAULT_CLIENT_ID)
+            .expect("reload sessions");
+    assert!(
+        reloaded.pending_for(&key).is_none(),
+        "a crash during the auth wait leaves no durable pending"
+    );
+    app.handle_message(incoming(
+        "msg_fresh_second".into(),
+        "chat_fresh".into(),
+        "p2p".into(),
+        None,
+        "第二条".into(),
+        None,
+    ))
+    .await;
+    assert_eq!(
+        entered.load(Ordering::SeqCst),
+        1,
+        "the second message must not start a concurrent session/new"
+    );
+    let texts: Vec<String> = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter_map(|call| match call {
+            PlatformCall::ReplyText { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|text| text.contains("正在创建中")),
+        "the second message is told the creation is in flight: {texts:?}"
+    );
+    gate.add_permits(1);
+    wait_for("fresh session mapped", || async {
+        app.sessions.lock().await.get_active(&key).is_some().then_some(())
+    })
+    .await;
+    first.await.expect("first message task");
+    {
+        let store = app.sessions.lock().await;
+        assert!(store.pending_for(&key).is_none(), "no residual pending");
+        assert!(
+            !store.pending_directories().contains(&directory),
+            "the transient fresh origin is cleaned after activation"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fresh_chat_activation_failure_releases_claim_and_allows_retry() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions_path = dir.path().join("sessions.json");
+    let cfg = test_config(&sessions_path);
+    let backend = MockBackend::new(realistic_parts());
+    let (app, _platform) = build_app(cfg, backend).await;
+    let key = ThreadKey::new("chat_fresh".into(), "chat_fresh".into());
+    let directory = app.default_session_directory();
+    app.sessions.lock().await.fail_writes_after(0);
+    app.handle_message(incoming(
+        "msg_fresh_fail".into(),
+        "chat_fresh".into(),
+        "p2p".into(),
+        None,
+        "第一条".into(),
+        None,
+    ))
+    .await;
+    {
+        let store = app.sessions.lock().await;
+        assert!(
+            store.pending_for(&key).is_none(),
+            "no pending after activation failure"
+        );
+        assert!(
+            store.get_active(&key).is_none(),
+            "no mapping after activation failure"
+        );
+        assert!(
+            !store.pending_directories().contains(&directory),
+            "the transient fresh origin is cleaned after activation failure"
+        );
+        assert_eq!(
+            store.newest_thread_for_directory(&directory),
+            None,
+            "no stale origin remains after activation failure"
+        );
+    }
+    app.handle_message(incoming(
+        "msg_fresh_retry".into(),
+        "chat_fresh".into(),
+        "p2p".into(),
+        None,
+        "重试".into(),
+        None,
+    ))
+    .await;
+    wait_for("retry creates and maps the session", || async {
+        app.sessions.lock().await.get_active(&key).is_some().then_some(())
+    })
+    .await;
+    let store = app.sessions.lock().await;
+    assert!(store.pending_for(&key).is_none());
+    assert!(!store.pending_directories().contains(&directory));
+}
+
+#[tokio::test]
+async fn replacement_pending_survives_fresh_creation_and_cleans_transient_origin() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions_path = dir.path().join("sessions.json");
+    let cfg = test_config(&sessions_path);
+    let backend = MockBackend::new(realistic_parts());
+    let session_id = backend.session_id.clone();
+    let gate = backend.hold_create_session();
+    let entered = backend.create_session_gate_entered.clone();
+    let (app, _platform) = build_app(cfg, backend).await;
+    let key = ThreadKey::new("chat_fresh".into(), "chat_fresh".into());
+    let directory = app.default_session_directory();
+    let first = {
+        let app = Arc::clone(&app);
+        tokio::spawn(async move {
+            app.handle_message(incoming(
+                "msg_fresh_first".into(),
+                "chat_fresh".into(),
+                "p2p".into(),
+                None,
+                "第一条".into(),
+                None,
+            ))
+            .await;
+        })
+    };
+    wait_for("fresh creation enters create_session", || async {
+        (entered.load(Ordering::SeqCst) >= 1).then_some(())
+    })
+    .await;
+    let replacement_directory = fixture_dir("work/replacement");
+    let replacement = crate::bridge::session::PendingEntry::new(key.clone(), replacement_directory.clone());
+    app.sessions
+        .lock()
+        .await
+        .set_pending(replacement)
+        .expect("replacement pending declared");
+    gate.add_permits(1);
+    wait_for("fresh session mapped beside replacement", || async {
+        app.sessions
+            .lock()
+            .await
+            .thread_for_session(&session_id)
+            .is_some()
+            .then_some(())
+    })
+    .await;
+    first.await.expect("first message task");
+    let store = app.sessions.lock().await;
+    let pending = store
+        .pending_for(&key)
+        .expect("the replacement pending must survive the older fresh creation");
+    assert_eq!(pending.directory, replacement_directory);
+    assert!(
+        !store.pending_directories().contains(&directory),
+        "the transient origin of the completed fresh creation is removed"
+    );
 }

@@ -4129,6 +4129,7 @@ impl RequestFlow {
         &self,
         handles: &FlowHandles,
         value: &serde_json::Value,
+        deadline: tokio::time::Instant,
     ) -> Option<CardActionResult> {
         let session_id = value.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
         let request_id = value.get("request_id").and_then(|v| v.as_str());
@@ -4212,6 +4213,7 @@ impl RequestFlow {
         self.kind
             .handle_action(
                 self, handles, session_id, req_id, reply, value, directory, inline, &host, clicked, owner,
+                deadline,
             )
             .await
     }

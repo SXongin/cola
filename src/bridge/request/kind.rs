@@ -299,6 +299,7 @@ pub trait RequestKind: Send + Sync {
         // reply/cancel through the directory, and a retryable refusal must keep
         // the card instead of replacing it.
         scope: crate::backend::types::RequestScope,
+        deadline: tokio::time::Instant,
     ) -> Option<CardActionResult>;
 }
 
@@ -486,6 +487,7 @@ impl RequestKind for PermissionKind {
         host: &Option<String>,
         clicked: Option<&str>,
         _scope: crate::backend::types::RequestScope,
+        _deadline: tokio::time::Instant,
     ) -> Option<CardActionResult> {
         let display_label = match value.get("perm_label").and_then(|v| v.as_str()) {
             Some(label) if !label.is_empty() => label,
@@ -1457,6 +1459,7 @@ impl RequestKind for QuestionKind {
         host: &Option<String>,
         clicked: Option<&str>,
         scope: crate::backend::types::RequestScope,
+        _deadline: tokio::time::Instant,
     ) -> Option<CardActionResult> {
         let click = QuestionClick {
             session_id,

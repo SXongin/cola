@@ -33,6 +33,7 @@ use tokio::sync::Mutex;
 
 use crate::bridge::card_handles::CardHandles;
 pub(crate) mod card_map;
+mod fresh;
 use crate::bridge::core::{CoverTitle, SESSION_INFO_TIMEOUT, SETTLING_CLAIM_TTL, SessionListCache};
 use crate::bridge::message_pins::MessagePins;
 use crate::bridge::reminder::ReminderState;
@@ -3141,10 +3142,6 @@ impl FlowHandles {
     /// collect: the superseded session stays mapped and switchable, and the
     /// next Turn in the thread collects its card — the Turn's supersede collect
     /// reads every mapped session.
-    pub(crate) async fn activate(&self, entry: SessionEntry) -> crate::error::Result<()> {
-        self.activate_collecting(entry, false).await
-    }
-
     /// Promote `entry` as its thread's Active Session for an adoption,
     /// takeover or re-activation (#1474), collecting displaced waiting cards
     /// with the same rules as [`Self::activate`]. The store resolves the
@@ -3242,38 +3239,6 @@ impl FlowHandles {
         }
         self.sessions.invalidate_cache().await;
         Ok(Some((entries, pendings)))
-    }
-
-    /// Create a brand-new session on the current server and make it the
-    /// thread's Active Session through [`Self::activate`] (so a session it
-    /// displaces is collected: a 404 recreate can leave another mapped session
-    /// active until this activation takes over). The per-session overrides
-    /// reset to defaults, but the topic's creation messages
-    /// (`topic_anchor`/`topic_root`, ADR-0023) are Feishu message ids — not
-    /// session state — and survive so the quote-injection guard keeps working
-    /// after the recreate.
-    pub(crate) async fn create_fresh_session(
-        &self,
-        thread_key: &ThreadKey,
-        directory: String,
-        topic_anchor: Option<String>,
-        topic_root: Option<String>,
-    ) -> crate::error::Result<String> {
-        let mut input = self.backend.new_session_input(Some(&directory));
-        input.origin = crate::config::ThreadOrigin::ColaCreated;
-        input.origin_thread = Some(thread_key.clone());
-        let session = self
-            .create_session_for_thread(thread_key, &directory, &input)
-            .await?;
-        let mut entry = SessionEntry::new(thread_key.clone(), session.id.clone(), directory);
-        entry.origin = crate::config::ThreadOrigin::ColaCreated;
-        // A session cola creates gets the configured Auto-Accept default
-        // (#513): this path has no Pending Session to carry it.
-        entry.auto_accept = self.sessions.default_auto_accept();
-        entry.topic_anchor = topic_anchor;
-        entry.topic_root = topic_root;
-        self.activate(entry).await?;
-        Ok(session.id)
     }
 }
 
