@@ -40,6 +40,10 @@ fn main() {
     let mut new_session_title: Option<String> = None;
     let mut title_overrides: HashMap<String, String> = HashMap::new();
     let mut updated_at_overrides: HashMap<String, String> = HashMap::new();
+    let mut config_options: Vec<String> = Vec::new();
+    let mut config_modes: Option<String> = None;
+    let mut config_set_result: Option<String> = None;
+    let mut config_update_on_set: Option<String> = None;
     let mut session_prefix = "fake-session".to_string();
     let mut fixed_session_id: Option<String> = None;
     let mut hang_on_method: Option<String> = None;
@@ -157,6 +161,14 @@ fn main() {
                 delete_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
             }
             "--new-session-title" => new_session_title = arguments.next(),
+            "--config-option" => {
+                if let Some(option) = arguments.next() {
+                    config_options.push(option);
+                }
+            }
+            "--config-modes" => config_modes = arguments.next(),
+            "--config-set-result" => config_set_result = arguments.next(),
+            "--config-update-on-set" => config_update_on_set = arguments.next(),
             "--session-id-prefix" => {
                 session_prefix = arguments.next().unwrap_or_else(|| "fake-session".to_string());
             }
@@ -287,6 +299,15 @@ fn main() {
         .map(|capability| format!("\"{}\":{{}}", escape(capability)))
         .collect::<Vec<_>>()
         .join(",");
+    let config_options_json = if config_options.is_empty() {
+        String::new()
+    } else {
+        format!(",\"configOptions\":[{}]", config_options.join(","))
+    };
+    let config_modes_json = config_modes
+        .as_ref()
+        .map(|modes| format!(",\"modes\":{modes}"))
+        .unwrap_or_default();
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut pending_prompts: Vec<(String, String)> = Vec::new();
@@ -676,7 +697,7 @@ fn main() {
                 escape(&cwd)
             ));
             format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"{}\"}}}}",
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"{}\"{config_options_json}{config_modes_json}}}}}",
                 escape(&session_id)
             )
         } else if method == "session/list" {
@@ -746,7 +767,40 @@ fn main() {
                     return;
                 }
             }
-            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}")
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{{}{}}}}}",
+                config_options_json.trim_start_matches(','),
+                config_modes_json.trim_start_matches(',')
+            )
+        } else if method == "session/resume" {
+            let load = if config_options_json.is_empty() && config_modes_json.is_empty() {
+                String::new()
+            } else {
+                format!("{config_options_json}{config_modes_json}")
+            };
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{{}}}}}",
+                load.trim_start_matches(',')
+            )
+        } else if method == "session/set_config_option" {
+            if let Some(update) = &config_update_on_set {
+                let sid = string_field(line, "sessionId").unwrap_or_default();
+                let frame = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"{}\",\"update\":{{\"sessionUpdate\":\"config_option_update\",\"configOptions\":{update}}}}}}}",
+                    escape(&sid)
+                );
+                if writeln!(stdout, "{frame}").is_err() || stdout.flush().is_err() {
+                    return;
+                }
+            }
+            let result = if let Some(result) = &config_set_result {
+                format!("{{\"configOptions\":{result}}}")
+            } else if !config_options.is_empty() {
+                format!("{{\"configOptions\":[{}]}}", config_options.join(","))
+            } else {
+                "{}".to_string()
+            };
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}")
         } else if method == "session/prompt" {
             let session_id = string_field(line, "sessionId").unwrap_or_default();
             updated_at_overrides.insert(

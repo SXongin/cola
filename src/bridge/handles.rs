@@ -2037,14 +2037,14 @@ impl SessionsHandle {
         };
         let session_id = settings.session_id.clone();
         if let Some(session_id) = session_id.as_deref()
-            && backend.keeps_session_selection()
+            && backend.switches_agent_on_pick()
         {
             match &agent {
                 Some(picked) => backend.switch_session_agent(session_id, picked).await?,
                 None => {
-                    let Some(default) =
-                        crate::backend::types::AgentInfo::default_agent(&backend.list_agents().await)
-                    else {
+                    let Some(default) = crate::backend::types::AgentInfo::default_agent(
+                        &backend.list_agents_for_session(Some(session_id)).await,
+                    ) else {
                         return Ok(PickOutcome::NoDefaultAgent);
                     };
                     backend.switch_session_agent(session_id, &default).await?;

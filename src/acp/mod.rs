@@ -5,6 +5,7 @@
 pub(crate) mod client;
 mod command;
 mod compaction;
+mod config_options;
 mod elicitation;
 mod error;
 mod host;

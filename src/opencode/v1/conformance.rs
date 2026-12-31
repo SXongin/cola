@@ -31,6 +31,11 @@ pub(crate) fn case() -> SessionCase {
             usage: crate::backend::UsageMode::PerTurn,
             questions: crate::backend::QuestionMode::Session,
             modes: true,
+
+            models: true,
+
+            settings: false,
+
             diffs: false,
             mcp: false,
         },

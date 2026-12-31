@@ -79,14 +79,21 @@ pub(crate) const PICKER_LEVEL_PROVIDER: &str = "provider";
 /// naming can turn a model pick into navigation.
 pub(crate) const PICKER_LEVEL_MODEL: &str = "model";
 
+/// The callback `level` prefix for a Session Config Option pick; the suffix is
+/// the option id the bridge writes through `Backend::set_session_config_option`.
+pub(crate) const PICKER_LEVEL_CONFIG_OPTION_PREFIX: &str = "config_option:";
+
 /// The callback `level` a scope's option buttons carry. The surface states what
 /// a pick does ([`crate::backend::types::PickKind`]); the card maps it to the
 /// wire tag the bridge branches on, so a scope id never doubles as a command.
-fn scope_level(scope: &crate::backend::types::ModelScope) -> &str {
+fn scope_level(scope: &crate::backend::types::ModelScope) -> String {
     use crate::backend::types::PickKind;
     match scope.pick {
-        PickKind::DrillDown => PICKER_LEVEL_PROVIDER,
-        PickKind::Model => PICKER_LEVEL_MODEL,
+        PickKind::DrillDown => PICKER_LEVEL_PROVIDER.to_string(),
+        PickKind::Model => PICKER_LEVEL_MODEL.to_string(),
+        PickKind::ConfigOption => {
+            format!("{PICKER_LEVEL_CONFIG_OPTION_PREFIX}{}", scope.id)
+        }
     }
 }
 
@@ -95,11 +102,14 @@ fn scope_level(scope: &crate::backend::types::ModelScope) -> &str {
 fn option_level(
     scope: &crate::backend::types::ModelScope,
     option: &crate::backend::types::ModelOption,
-) -> &'static str {
+) -> String {
     use crate::backend::types::PickKind;
     match option.pick.unwrap_or(scope.pick) {
-        PickKind::DrillDown => PICKER_LEVEL_PROVIDER,
-        PickKind::Model => PICKER_LEVEL_MODEL,
+        PickKind::DrillDown => PICKER_LEVEL_PROVIDER.to_string(),
+        PickKind::Model => PICKER_LEVEL_MODEL.to_string(),
+        PickKind::ConfigOption => {
+            format!("{PICKER_LEVEL_CONFIG_OPTION_PREFIX}{}", scope.id)
+        }
     }
 }
 
@@ -358,7 +368,7 @@ fn scope_cards(
             &intro,
             thread_key,
             "model",
-            Some(scope_level(scope)),
+            Some(scope_level(scope).as_str()),
             back,
             None,
             &[],
@@ -382,7 +392,7 @@ fn scope_cards(
         &intro,
         thread_key,
         "model",
-        Some(scope_level(scope)),
+        Some(scope_level(scope).as_str()),
         back,
         None,
         &options,
@@ -433,7 +443,7 @@ fn combined_surface_card(
                     thread_key,
                     "model",
                     &picker_option(option),
-                    Some(option_level(scope, option)),
+                    Some(option_level(scope, option).as_str()),
                     &[],
                 ));
             }
@@ -574,7 +584,7 @@ fn grouped_picker_card(
             thread_key,
             "model",
             &picker_option(option),
-            Some(option_level(scope, option)),
+            Some(option_level(scope, option).as_str()),
             &[],
         ));
     }

@@ -21,6 +21,7 @@ pub(crate) mod quote;
 pub(crate) mod restart;
 pub(crate) mod sanitize;
 pub(crate) mod session;
+pub(crate) mod settings;
 pub(crate) mod shell;
 pub(crate) mod skill;
 pub(crate) mod terminal;

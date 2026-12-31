@@ -685,10 +685,15 @@ pub(crate) async fn agent_card(
             )),
         );
     };
-    let agents = handles.flow.backend.list_agents().await;
+    let session_id = settings.session_id.as_deref();
+    let agents = handles.flow.backend.list_agents_for_session(session_id).await;
     let default = server_default_agent(&agents);
-    let card =
-        super::picker::build_agent_card(thread_key, &agents, settings.agent.as_deref(), default.as_deref());
+    let backend_agent = match session_id {
+        Some(session_id) => handles.flow.backend.session_agent(session_id).await,
+        None => None,
+    };
+    let override_agent = backend_agent.as_deref().or(settings.agent.as_deref());
+    let card = super::picker::build_agent_card(thread_key, &agents, override_agent, default.as_deref());
     (Some(card), None)
 }
 
@@ -702,6 +707,71 @@ pub(crate) async fn send_agent_card(
     let (card, error) = agent_card(handles, thread_key).await;
     if let Some(c) = card {
         handles.flow.platform.reply_card(message_id, &c).await?;
+    } else {
+        handles
+            .flow
+            .platform
+            .reply_text(message_id, &error.unwrap_or_default())
+            .await?;
+    }
+    Ok(())
+}
+
+/// Resolve the active Session's generic Session Config Options and render the
+/// `/settings` card, or a clear refusal when no Session or no surface exists.
+pub(crate) async fn settings_card_data(
+    handles: &CommandHandles,
+    thread_key: &ThreadKey,
+) -> (Option<Value>, Option<String>) {
+    let Some(settings) = handles.flow.sessions.session_settings(thread_key).await else {
+        return (
+            None,
+            Some(format!(
+                "{}还没有会话，先用 `/new` 或 `/dir` 创建。",
+                feishu_side_label(thread_key)
+            )),
+        );
+    };
+    let Some(session_id) = settings.session_id.as_deref() else {
+        return (
+            None,
+            Some("⚠️ `/settings` 仅适用于当前活动的会话（Active Session）。".to_string()),
+        );
+    };
+    let directory = (!settings.directory.is_empty()).then_some(settings.directory.as_str());
+    match handles
+        .flow
+        .backend
+        .session_config_options(session_id, directory)
+        .await
+    {
+        Ok(Some(options)) if !super::settings::settings_options(&options).is_empty() => (
+            Some(super::settings::build_settings_card(
+                thread_key, session_id, &options,
+            )),
+            None,
+        ),
+        Ok(_) => (
+            None,
+            Some(crate::bridge::command::capability_unavailable(
+                handles,
+                "不提供会话设置",
+                "/settings",
+            )),
+        ),
+        Err(error) => (None, Some(format!("⚠️ 读取会话设置失败：{error}"))),
+    }
+}
+
+/// Send the `/settings` card, or the refusal text.
+pub(crate) async fn send_settings_card(
+    handles: &CommandHandles,
+    thread_key: &ThreadKey,
+    message_id: &str,
+) -> Result<()> {
+    let (card, error) = settings_card_data(handles, thread_key).await;
+    if let Some(card) = card {
+        handles.flow.platform.reply_card(message_id, &card).await?;
     } else {
         handles
             .flow

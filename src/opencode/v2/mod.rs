@@ -461,6 +461,11 @@ impl GenerationStrategy for V2Strategy {
             usage: crate::backend::UsageMode::PerTurn,
             questions: crate::backend::QuestionMode::SessionAndLocation,
             modes: true,
+
+            models: true,
+
+            settings: false,
+
             diffs: true,
             mcp: true,
         }

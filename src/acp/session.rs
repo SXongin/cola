@@ -19,7 +19,9 @@ use crate::bridge::sidecar::{self, VersionedRead};
 use crate::state::ClientScoped;
 use crate::state_format::STATE_FORMAT_VERSION;
 
-use crate::backend::types::{SessionInfo, SessionStatus, SessionTime};
+use crate::backend::types::{
+    SessionConfigOption, SessionConfigOptionValue, SessionInfo, SessionStatus, SessionTime,
+};
 use crate::backend::{
     ContentBlock, FinishReason, MessageError, MessageId, MessageRole, MessageTime, Part, ReasoningPart,
     SessionTranscript, StepFinish, TextPart, TodoList, TokenUsage, ToolCall, TranscriptMessage,
@@ -29,6 +31,9 @@ use crate::error::{BridgeError, Result as BridgeResult};
 use super::compaction::{
     append_summary_chunk, apply_compaction_update as apply_compaction_patch, decode_compaction_update,
     in_progress_compaction, summary_chunk_text,
+};
+use super::config_options::{
+    AcpLegacyModes, apply_current_value, update_config_options, update_current_mode,
 };
 use super::plan::PlanBook;
 use super::tool::{apply_tool_update, decode_tool_call};
@@ -243,6 +248,13 @@ pub(crate) struct AcpSessionStore {
     state: Mutex<StoreState>,
     path: Option<PathBuf>,
     client_id: String,
+}
+
+#[derive(Default)]
+pub(crate) struct ObservedConfigCapabilities {
+    pub(crate) models: bool,
+    pub(crate) modes: bool,
+    pub(crate) settings: bool,
 }
 
 #[derive(Default)]
@@ -950,6 +962,27 @@ impl AcpSessionStore {
             tracing::debug!(session = %neutral, "ignoring ACP update for an abandoned session");
             return;
         }
+        if kind == "config_option_update" {
+            if let Some(options) = update_config_options(params) {
+                session.config_options = Some(options);
+                session.touch_updated();
+            }
+            return;
+        }
+        if kind == "current_mode_update" {
+            if let Some(mode_id) = update_current_mode(params) {
+                if let Some(modes) = session.legacy_modes.as_mut() {
+                    modes.current_mode_id = mode_id.clone();
+                }
+                if let Some(options) = session.config_options.as_mut()
+                    && let Some(option) = options.iter_mut().find(|option| option.is_mode())
+                {
+                    option.current_value = SessionConfigOptionValue::Select(mode_id);
+                }
+                session.touch_updated();
+            }
+            return;
+        }
         if session.discard_updates
             || session
                 .active_turn
@@ -1270,6 +1303,130 @@ impl AcpSessionStore {
         })
     }
 
+    /// Replace the complete config-option list only for the live generation.
+    pub(crate) fn replace_config_options_for_generation(
+        &self,
+        session_id: &str,
+        generation: u64,
+        options: Vec<SessionConfigOption>,
+    ) -> bool {
+        let mut state = self.state.lock().expect("acp sessions");
+        let Some(session) = state.sessions.get_mut(session_id) else {
+            return false;
+        };
+        if session.generation != generation || session.lost.is_some() || session.abandoned {
+            return false;
+        }
+        session.config_options = Some(options);
+        session.touch_updated();
+        true
+    }
+
+    pub(crate) fn set_initial_config_options(
+        &self,
+        session_id: &str,
+        options: Option<Vec<SessionConfigOption>>,
+    ) {
+        let mut state = self.state.lock().expect("acp sessions");
+        if let Some(session) = state.sessions.get_mut(session_id) {
+            session.config_options = options;
+        }
+    }
+
+    pub(crate) fn set_legacy_modes(&self, session_id: &str, modes: Option<AcpLegacyModes>) {
+        let mut state = self.state.lock().expect("acp sessions");
+        if let Some(session) = state.sessions.get_mut(session_id)
+            && modes.is_some()
+        {
+            session.legacy_modes = modes;
+        }
+    }
+
+    pub(crate) fn apply_config_value(
+        &self,
+        session_id: &str,
+        option_id: &str,
+        value: &SessionConfigOptionValue,
+    ) -> bool {
+        let mut state = self.state.lock().expect("acp sessions");
+        let Some(session) = state.sessions.get_mut(session_id) else {
+            return false;
+        };
+        let updated = session
+            .config_options
+            .as_mut()
+            .is_some_and(|options| apply_current_value(options, option_id, value));
+        if updated {
+            session.touch_updated();
+        }
+        updated
+    }
+
+    pub(crate) fn apply_legacy_mode_current(&self, session_id: &str, mode_id: &str) -> bool {
+        let mut state = self.state.lock().expect("acp sessions");
+        let Some(session) = state.sessions.get_mut(session_id) else {
+            return false;
+        };
+        let mut updated = false;
+        if let Some(modes) = session.legacy_modes.as_mut()
+            && modes.available_modes.iter().any(|mode| mode.id == mode_id)
+        {
+            modes.current_mode_id = mode_id.to_string();
+            updated = true;
+        }
+        if let Some(options) = session.config_options.as_mut()
+            && let Some(option) = options.iter_mut().find(|option| option.is_mode())
+        {
+            option.current_value = SessionConfigOptionValue::Select(mode_id.to_string());
+            updated = true;
+        }
+        if updated {
+            session.touch_updated();
+        }
+        updated
+    }
+
+    pub(crate) fn config_options(&self, session_id: &str) -> Option<Vec<SessionConfigOption>> {
+        self.state
+            .lock()
+            .expect("acp sessions")
+            .sessions
+            .get(session_id)
+            .and_then(|session| session.config_options.clone())
+    }
+
+    pub(crate) fn legacy_modes(&self, session_id: &str) -> Option<AcpLegacyModes> {
+        self.state
+            .lock()
+            .expect("acp sessions")
+            .sessions
+            .get(session_id)
+            .and_then(|session| session.legacy_modes.clone())
+    }
+
+    /// Which optional config-option surfaces any known Session exposes.
+    pub(crate) fn observed_config_capabilities(&self) -> ObservedConfigCapabilities {
+        let state = self.state.lock().expect("acp sessions");
+        let mut observed = ObservedConfigCapabilities::default();
+        for session in state.sessions.values().filter(|session| session.lost.is_none()) {
+            if let Some(options) = &session.config_options {
+                for option in options {
+                    observed.models |= option.is_model();
+                    observed.modes |= option.is_mode();
+                    observed.settings |= option.belongs_to_settings();
+                }
+            }
+            if session
+                .legacy_modes
+                .as_ref()
+                .is_some_and(|modes| !modes.available_modes.is_empty())
+            {
+                observed.modes = true;
+            }
+        }
+        observed
+    }
+
     pub(crate) fn session_info(&self, session_id: &str) -> Option<SessionInfo> {
         let state = self.state.lock().expect("acp sessions");
         state.sessions.get(session_id).map(|session| SessionInfo {
@@ -1318,6 +1475,11 @@ struct AcpSession {
     /// session context, optional cost). Session-scoped: a child Session never
     /// sums into its ancestor.
     usage: Option<TokenUsage>,
+    /// The Complete Session Config Option state from `session/new`/`load`/
+    /// `resume`, `config_option_update` or a set response.
+    config_options: Option<Vec<SessionConfigOption>>,
+    /// The legacy `modes` state, used only when no mode config option exists.
+    legacy_modes: Option<AcpLegacyModes>,
 }
 
 impl AcpSession {
@@ -1349,6 +1511,8 @@ impl AcpSession {
             todo_lists: HashMap::new(),
             plan_anchor: None,
             usage: None,
+            config_options: None,
+            legacy_modes: None,
         }
     }
 
@@ -1380,6 +1544,8 @@ impl AcpSession {
             todo_lists: HashMap::new(),
             plan_anchor: None,
             usage: None,
+            config_options: None,
+            legacy_modes: None,
         }
     }
 
@@ -1412,6 +1578,8 @@ impl AcpSession {
             todo_lists: HashMap::new(),
             plan_anchor: None,
             usage: None,
+            config_options: None,
+            legacy_modes: None,
         }
     }
 

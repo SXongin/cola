@@ -1,0 +1,965 @@
+//! Session Config Options and legacy modes: ACP wire seam, Backend seam and
+//! bridge/card tests (ADR-0147 ticket #1597).
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use crate::acp::client::AcpClient;
+use crate::backend::Backend;
+use crate::backend::types::ModelSurfaceQuery;
+use crate::backend::types::{
+    CreateSessionInput, Location, SessionConfigOptionKind, SessionConfigOptionValue, SessionStatus,
+};
+use crate::bridge::handler::App;
+use crate::bridge::test_support::{
+    HostCardAction, RecordingPlatform, card_buttons, card_text, seed_session, send_command, test_config,
+};
+use crate::state::StateLayout;
+
+use super::agent::{FakeAcpAgent, config_with_args, update};
+use super::wait_until;
+
+fn arg(value: &str) -> String {
+    value.to_string()
+}
+
+fn select_option(id: &str, name: &str, category: &str, current: &str, choices: Value) -> String {
+    json!({
+        "id": id,
+        "name": name,
+        "description": format!("{name} description"),
+        "category": category,
+        "type": "select",
+        "currentValue": current,
+        "options": choices,
+    })
+    .to_string()
+}
+
+fn grouped_option(id: &str, name: &str, category: &str, current: &str) -> String {
+    json!({
+        "id": id,
+        "name": name,
+        "description": format!("{name} description"),
+        "category": category,
+        "type": "select",
+        "currentValue": current,
+        "options": [
+            {
+                "group": "standard",
+                "name": "Standard",
+                "description": "Standard choices",
+                "options": [
+                    { "value": "low", "name": "Low", "description": "Quick" },
+                    { "value": "high", "name": "High" }
+                ]
+            },
+            {
+                "group": "extended",
+                "name": "Extended",
+                "options": [{ "value": "max", "name": "Max" }]
+            }
+        ],
+    })
+    .to_string()
+}
+
+fn boolean_option(id: &str, name: &str, category: &str, current: bool) -> String {
+    json!({
+        "id": id,
+        "name": name,
+        "description": format!("{name} description"),
+        "category": category,
+        "type": "boolean",
+        "currentValue": current,
+    })
+    .to_string()
+}
+
+fn choices(pairs: &[(&str, &str)]) -> Value {
+    Value::Array(
+        pairs
+            .iter()
+            .map(|(value, name)| json!({ "value": value, "name": name }))
+            .collect(),
+    )
+}
+
+async fn create_session(client: &AcpClient, directory: &str) -> String {
+    client
+        .create_session(&CreateSessionInput {
+            id: None,
+            agent: None,
+            model: None,
+            location: Some(Location {
+                directory: directory.to_string(),
+            }),
+            origin: crate::config::ThreadOrigin::Unknown,
+        })
+        .await
+        .expect("create_session")
+        .id
+}
+
+fn config_args(options: &[String]) -> Vec<String> {
+    let mut args = Vec::new();
+    for option in options {
+        args.push(arg("--config-option"));
+        args.push(option.clone());
+    }
+    args
+}
+
+async fn wait_idle(client: &AcpClient, session_id: &str) {
+    wait_until("session idle", || async {
+        (client.session_status(session_id, None).await.ok().flatten() == Some(SessionStatus::Idle))
+            .then_some(())
+    })
+    .await;
+}
+
+async fn wait_backend_idle(app: &Arc<App>, session_id: &str) {
+    wait_until("session idle", || async {
+        (Backend::session_status(&*app.client, session_id, None)
+            .await
+            .ok()
+            .flatten()
+            == Some(SessionStatus::Idle))
+        .then_some(())
+    })
+    .await;
+}
+
+fn request_count(fake: &FakeAcpAgent, method: &str) -> usize {
+    fake.requests()
+        .into_iter()
+        .filter(|(seen, _)| seen == method)
+        .count()
+}
+
+#[tokio::test]
+async fn session_config_options_expose_select_grouped_boolean_and_capabilities() {
+    let fake = FakeAcpAgent::new();
+    let options = vec![
+        select_option(
+            "speed",
+            "Speed",
+            "other",
+            "fast",
+            choices(&[("fast", "Fast"), ("balanced", "Balanced")]),
+        ),
+        grouped_option("reasoning", "Reasoning", "thought_level", "high"),
+        boolean_option("auto_approve", "Auto approve", "other", true),
+    ];
+    let args = config_args(&options);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+
+    let state = client
+        .session_config_options(&session_id, Some(&directory))
+        .await
+        .expect("config options read")
+        .expect("ACP advertises config options");
+    assert_eq!(state.len(), 3, "agent order is preserved: {state:?}");
+    assert_eq!(state[0].id, "speed");
+    assert_eq!(state[0].name, "Speed");
+    assert_eq!(state[0].description.as_deref(), Some("Speed description"));
+    assert_eq!(state[0].category.as_deref(), Some("other"));
+    assert_eq!(state[0].kind, SessionConfigOptionKind::Select);
+    assert_eq!(
+        state[0].current_value,
+        SessionConfigOptionValue::Select("fast".to_string())
+    );
+    assert_eq!(state[0].options.len(), 2);
+    assert_eq!(state[0].options[1].name, "Balanced");
+
+    assert_eq!(state[1].kind, SessionConfigOptionKind::GroupedSelect);
+    assert_eq!(state[1].groups.len(), 2);
+    assert_eq!(state[1].groups[0].name, "Standard");
+    assert_eq!(
+        state[1].groups[0].description.as_deref(),
+        Some("Standard choices")
+    );
+    assert_eq!(state[1].choices().len(), 3);
+    assert_eq!(state[1].choices()[2].value, "max");
+
+    assert_eq!(state[2].kind, SessionConfigOptionKind::Boolean);
+    assert_eq!(state[2].current_value, SessionConfigOptionValue::Bool(true));
+
+    let capabilities = client.capabilities();
+    assert!(capabilities.settings);
+    assert!(!capabilities.models);
+    assert!(!capabilities.modes);
+}
+
+#[tokio::test]
+async fn session_without_config_options_answers_not_applicable() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+
+    assert_eq!(
+        client
+            .session_config_options(&session_id, Some(&directory))
+            .await
+            .expect("no-options read"),
+        None
+    );
+    let capabilities = client.capabilities();
+    assert!(!capabilities.settings);
+    assert!(!capabilities.models);
+    assert!(!capabilities.modes);
+}
+
+#[tokio::test]
+async fn config_option_update_replaces_complete_option_state() {
+    let fake = FakeAcpAgent::new();
+    let options = vec![
+        select_option(
+            "speed",
+            "Speed",
+            "other",
+            "fast",
+            choices(&[("fast", "Fast"), ("balanced", "Balanced")]),
+        ),
+        boolean_option("auto_approve", "Auto approve", "other", true),
+    ];
+    let updated = Value::Array(vec![
+        json!({
+            "id": "reasoning",
+            "name": "Reasoning",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "max",
+            "options": [{ "value": "max", "name": "Max" }]
+        }),
+        json!({
+            "id": "auto_approve",
+            "name": "Auto approve",
+            "category": "other",
+            "type": "boolean",
+            "currentValue": false
+        }),
+    ]);
+    let mut args = config_args(&options);
+    args.push(arg("--prompt-update"));
+    args.push(update(json!({
+        "sessionUpdate": "config_option_update",
+        "configOptions": updated,
+    })));
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    client
+        .prompt(
+            &session_id,
+            "hi",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_config_update"),
+        )
+        .await
+        .expect("prompt");
+    wait_idle(&client, &session_id).await;
+
+    let state = client
+        .session_config_options(&session_id, Some(&directory))
+        .await
+        .expect("read after update")
+        .expect("options remain");
+    assert_eq!(state.len(), 2, "the update is a complete replacement: {state:?}");
+    assert_eq!(state[0].id, "reasoning");
+    assert_eq!(
+        state[0].current_value,
+        SessionConfigOptionValue::Select("max".to_string())
+    );
+    assert_eq!(state[1].id, "auto_approve");
+    assert_eq!(state[1].current_value, SessionConfigOptionValue::Bool(false));
+    assert!(
+        state.iter().all(|option| option.id != "speed"),
+        "an omitted option is removed: {state:?}"
+    );
+}
+
+#[tokio::test]
+async fn set_config_option_writes_select_and_boolean_and_applies_the_response() {
+    let fake = FakeAcpAgent::new();
+    let options = vec![
+        select_option(
+            "speed",
+            "Speed",
+            "other",
+            "fast",
+            choices(&[("fast", "Fast"), ("balanced", "Balanced")]),
+        ),
+        boolean_option("auto_approve", "Auto approve", "other", true),
+    ];
+    let after = Value::Array(vec![
+        json!({
+            "id": "speed",
+            "name": "Speed",
+            "category": "other",
+            "type": "select",
+            "currentValue": "balanced",
+            "options": [
+                { "value": "fast", "name": "Fast" },
+                { "value": "balanced", "name": "Balanced" }
+            ]
+        }),
+        json!({
+            "id": "auto_approve",
+            "name": "Auto approve",
+            "category": "other",
+            "type": "boolean",
+            "currentValue": false
+        }),
+    ]);
+    let mut args = config_args(&options);
+    args.push(arg("--config-set-result"));
+    args.push(after.to_string());
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+
+    let updated = client
+        .set_session_config_option(
+            &session_id,
+            "speed",
+            &SessionConfigOptionValue::Select("balanced".to_string()),
+            Some(&directory),
+        )
+        .await
+        .expect("select write")
+        .expect("options returned");
+    assert_eq!(
+        updated[0].current_value,
+        SessionConfigOptionValue::Select("balanced".into())
+    );
+
+    let updated = client
+        .set_session_config_option(
+            &session_id,
+            "auto_approve",
+            &SessionConfigOptionValue::Bool(false),
+            Some(&directory),
+        )
+        .await
+        .expect("boolean write")
+        .expect("options returned");
+    assert_eq!(updated[1].current_value, SessionConfigOptionValue::Bool(false));
+
+    let requests: Vec<Value> = fake
+        .requests()
+        .into_iter()
+        .filter(|(method, _)| method == "session/set_config_option")
+        .map(|(_, request)| request)
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0]["params"]["sessionId"],
+        request_wire_id(&requests[0], &session_id)
+    );
+    assert_eq!(requests[0]["params"]["configId"], "speed");
+    assert_eq!(requests[0]["params"]["value"], "balanced");
+    assert!(requests[0]["params"].get("type").is_none());
+    assert_eq!(requests[1]["params"]["configId"], "auto_approve");
+    assert_eq!(requests[1]["params"]["type"], "boolean");
+    assert_eq!(requests[1]["params"]["value"], false);
+}
+
+fn request_wire_id(request: &Value, session_id: &str) -> String {
+    request["params"]["sessionId"]
+        .as_str()
+        .unwrap_or(session_id)
+        .to_string()
+}
+
+#[tokio::test]
+async fn dependent_option_update_on_set_replaces_choices_and_current_value() {
+    let fake = FakeAcpAgent::new();
+    let options = vec![
+        select_option(
+            "model",
+            "Model",
+            "model",
+            "model-a",
+            choices(&[("model-a", "Model A"), ("model-b", "Model B")]),
+        ),
+        select_option(
+            "reasoning",
+            "Reasoning",
+            "thought_level",
+            "low",
+            choices(&[("low", "Low"), ("high", "High")]),
+        ),
+    ];
+    let updated = Value::Array(vec![
+        json!({
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "model-b",
+            "options": [
+                { "value": "model-a", "name": "Model A" },
+                { "value": "model-b", "name": "Model B" }
+            ]
+        }),
+        json!({
+            "id": "reasoning",
+            "name": "Reasoning",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "ultra",
+            "options": [
+                { "value": "ultra", "name": "Ultra" },
+                { "value": "max", "name": "Max" }
+            ]
+        }),
+    ]);
+    let mut args = config_args(&options);
+    args.push(arg("--config-set-result"));
+    args.push(updated.to_string());
+    args.push(arg("--config-update-on-set"));
+    args.push(updated.to_string());
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+
+    let updated = client
+        .set_session_config_option(
+            &session_id,
+            "model",
+            &SessionConfigOptionValue::Select("model-b".to_string()),
+            Some(&directory),
+        )
+        .await
+        .expect("model option write")
+        .expect("updated options");
+    let reasoning = updated
+        .iter()
+        .find(|option| option.id == "reasoning")
+        .expect("dependent option present");
+    assert_eq!(
+        reasoning.current_value,
+        SessionConfigOptionValue::Select("ultra".to_string())
+    );
+    assert_eq!(
+        reasoning
+            .options
+            .iter()
+            .map(|choice| choice.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ultra", "max"],
+        "the dependent option's choices are replaced"
+    );
+}
+
+#[tokio::test]
+async fn legacy_modes_feed_agent_selection_and_pick_writes_set_mode() {
+    let fake = FakeAcpAgent::new();
+    let modes = json!({
+        "currentModeId": "code",
+        "availableModes": [
+            { "id": "code", "name": "Code" },
+            { "id": "architect", "name": "Architect", "description": "Plan first" }
+        ],
+    });
+    let args = vec![arg("--config-modes"), modes.to_string()];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+
+    let agents = client.list_agents_for_session(Some(&session_id)).await;
+    assert_eq!(
+        agents.iter().map(|agent| agent.name.as_str()).collect::<Vec<_>>(),
+        vec!["Code", "Architect"]
+    );
+    assert_eq!(agents[1].description.as_deref(), Some("Plan first"));
+    assert_eq!(client.session_agent(&session_id).await.as_deref(), Some("Code"));
+    assert!(client.capabilities().modes);
+
+    client
+        .switch_session_agent(&session_id, "Architect")
+        .await
+        .expect("legacy mode switch");
+    let request = fake
+        .requests()
+        .into_iter()
+        .find(|(method, _)| method == "session/set_mode")
+        .map(|(_, request)| request)
+        .expect("session/set_mode wire call");
+    assert_eq!(request["params"]["modeId"], "architect");
+    assert_eq!(
+        client.session_agent(&session_id).await.as_deref(),
+        Some("Architect")
+    );
+    assert_eq!(request_count(&fake, "session/set_config_option"), 0);
+}
+
+#[tokio::test]
+async fn mode_config_option_feeds_agent_selection_and_pick_writes_config_option() {
+    let fake = FakeAcpAgent::new();
+    let options = vec![select_option(
+        "mode",
+        "Mode",
+        "mode",
+        "code",
+        choices(&[("code", "Code"), ("architect", "Architect")]),
+    )];
+    let after = Value::Array(vec![json!({
+        "id": "mode",
+        "name": "Mode",
+        "category": "mode",
+        "type": "select",
+        "currentValue": "architect",
+        "options": [
+            { "value": "code", "name": "Code" },
+            { "value": "architect", "name": "Architect" }
+        ]
+    })]);
+    let mut args = config_args(&options);
+    args.push(arg("--config-set-result"));
+    args.push(after.to_string());
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+
+    let agents = client.list_agents_for_session(Some(&session_id)).await;
+    assert_eq!(
+        agents.iter().map(|agent| agent.name.as_str()).collect::<Vec<_>>(),
+        vec!["Code", "Architect"]
+    );
+    assert!(client.capabilities().modes);
+    assert!(!client.capabilities().models);
+    client
+        .switch_session_agent(&session_id, "Architect")
+        .await
+        .expect("mode option switch");
+    let request = fake
+        .requests()
+        .into_iter()
+        .find(|(method, _)| method == "session/set_config_option")
+        .map(|(_, request)| request)
+        .expect("session/set_config_option wire call");
+    assert_eq!(request["params"]["configId"], "mode");
+    assert_eq!(request["params"]["value"], "architect");
+    assert_eq!(request_count(&fake, "session/set_mode"), 0);
+    assert_eq!(
+        client.session_agent(&session_id).await.as_deref(),
+        Some("Architect")
+    );
+}
+
+#[tokio::test]
+async fn model_category_option_feeds_model_surface_without_provider_tree() {
+    let fake = FakeAcpAgent::new();
+    let options = vec![select_option(
+        "model",
+        "Model",
+        "model",
+        "claude-sonnet",
+        choices(&[("claude-sonnet", "Claude Sonnet"), ("openai/gpt-5", "GPT-5")]),
+    )];
+    let args = config_args(&options);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+
+    assert!(client.capabilities().models);
+    assert!(!client.capabilities().settings);
+    let surface = client
+        .model_surface(ModelSurfaceQuery {
+            session_id: Some(&session_id),
+            directory: Some(&directory),
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(
+        surface.current.as_ref().map(|current| current.label.as_str()),
+        Some("Claude Sonnet")
+    );
+    assert_eq!(surface.scopes.len(), 1, "one flat scope, no provider tree");
+    let scope = &surface.scopes[0];
+    assert_eq!(scope.id, "model");
+    assert_eq!(scope.pick, crate::backend::types::PickKind::ConfigOption);
+    assert_eq!(
+        scope
+            .options
+            .iter()
+            .map(|option| option.callback_value())
+            .collect::<Vec<_>>(),
+        vec!["claude-sonnet", "openai/gpt-5"]
+    );
+    assert_eq!(scope.options[1].display_label(), "GPT-5");
+}
+
+fn config_bridge_args() -> Vec<String> {
+    let options = vec![
+        select_option(
+            "speed",
+            "Speed",
+            "other",
+            "fast",
+            choices(&[("fast", "Fast"), ("balanced", "Balanced")]),
+        ),
+        grouped_option("reasoning", "Reasoning", "thought_level", "high"),
+        boolean_option("auto_approve", "Auto approve", "other", true),
+    ];
+    config_args(&options)
+}
+
+async fn acp_bridge_app(args: &[String]) -> (FakeAcpAgent, Arc<App>, Arc<RecordingPlatform>, String, String) {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project = project.to_string_lossy().into_owned();
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, args)));
+    let session = client
+        .create_session(&CreateSessionInput {
+            id: None,
+            agent: None,
+            model: None,
+            location: Some(Location {
+                directory: project.clone(),
+            }),
+            origin: crate::config::ThreadOrigin::Unknown,
+        })
+        .await
+        .expect("ACP session/new");
+    let session_id = session.id;
+    let cfg = test_config(&fake.dir().join("sessions.json"));
+    let layout = StateLayout::from_config(&cfg);
+    let platform = Arc::new(RecordingPlatform::new());
+    let platform_dyn: Arc<dyn crate::feishu::Platform> = Arc::clone(&platform) as _;
+    let app = Arc::new(
+        App::with_layout(
+            cfg,
+            layout,
+            fake.dir().join("cola.toml"),
+            Arc::clone(&client) as Arc<dyn Backend>,
+            platform_dyn,
+        )
+        .expect("ACP bridge app"),
+    );
+    seed_session(&app, &session_id, &project).await;
+    (fake, app, platform, session_id, project)
+}
+
+#[tokio::test]
+async fn settings_card_renders_agent_order_labels_descriptions_and_writes_selection() {
+    let args = config_bridge_args();
+    let (fake, app, platform, session_id, _project) = acp_bridge_app(&args).await;
+    send_command(&app, "/settings", "msg_settings").await;
+    let calls = platform.calls.lock().await.clone();
+    let card = calls
+        .iter()
+        .find_map(|call| match call {
+            crate::bridge::test_support::PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
+            _ => None,
+        })
+        .expect("settings card");
+    let header = crate::bridge::test_support::card_header(&card);
+    assert_eq!(header, "⚙️ 会话设置");
+    let text = card_text(&card);
+    assert!(
+        text.contains(&session_id),
+        "the card names the active Session: {text}"
+    );
+    let speed = text.find("Speed").expect("Speed option");
+    let reasoning = text.find("Reasoning").expect("Reasoning option");
+    let auto_approve = text.find("Auto approve").expect("boolean option");
+    assert!(
+        speed < reasoning && reasoning < auto_approve,
+        "agent order: {text}"
+    );
+    for expected in [
+        "Speed description",
+        "Reasoning description",
+        "Auto approve description",
+        "Standard",
+        "Standard choices",
+        "Extended",
+        "Fast",
+        "Balanced",
+        "Low",
+        "High",
+        "Max",
+        "开启",
+        "关闭",
+    ] {
+        assert!(
+            text.contains(expected),
+            "missing {expected:?} in /settings card: {text}"
+        );
+    }
+
+    let pick = card_buttons(&card)
+        .into_iter()
+        .find(|button| button["value"]["option_id"] == "speed" && button["value"]["value"] == "balanced")
+        .expect("speed pick button");
+    assert_eq!(
+        crate::bridge::test_support::value_keys(&pick["value"]),
+        [
+            "action",
+            "chat_id",
+            "op",
+            "option_id",
+            "session_id",
+            "thread_id",
+            "value"
+        ]
+    );
+    assert_eq!(pick["value"]["action"], "settings");
+    assert_eq!(pick["value"]["op"], "select");
+    assert_eq!(pick["value"]["session_id"], session_id);
+    let ack = app
+        .host_action(pick["value"].clone())
+        .await
+        .expect("settings click ack");
+    assert!(
+        ack.card.is_some(),
+        "the click replaces the card with the updated state"
+    );
+    let request = fake
+        .requests()
+        .into_iter()
+        .find(|(method, _)| method == "session/set_config_option")
+        .map(|(_, request)| request)
+        .expect("session/set_config_option wire call");
+    assert_eq!(request["params"]["configId"], "speed");
+    assert_eq!(request["params"]["value"], "balanced");
+
+    let boolean_pick = card_buttons(&card)
+        .into_iter()
+        .find(|button| button["value"]["option_id"] == "auto_approve" && button["value"]["value"] == false)
+        .expect("boolean false button");
+    app.host_action(boolean_pick["value"].clone())
+        .await
+        .expect("boolean click ack");
+    wait_until("boolean config option wire write", || async {
+        (fake
+            .requests()
+            .into_iter()
+            .filter(|(method, _)| method == "session/set_config_option")
+            .count()
+            >= 2)
+            .then_some(())
+    })
+    .await;
+    let boolean_request = fake
+        .requests()
+        .into_iter()
+        .filter(|(method, _)| method == "session/set_config_option")
+        .map(|(_, request)| request)
+        .nth(1)
+        .expect("second config option write");
+    assert_eq!(boolean_request["params"]["configId"], "auto_approve");
+    assert_eq!(boolean_request["params"]["type"], "boolean");
+    assert_eq!(boolean_request["params"]["value"], false);
+}
+
+#[tokio::test]
+async fn settings_card_reflects_config_option_update() {
+    let updated = Value::Array(vec![json!({
+        "id": "speed",
+        "name": "Speed",
+        "description": "Updated speed",
+        "category": "other",
+        "type": "select",
+        "currentValue": "slow",
+        "options": [
+            { "value": "fast", "name": "Fast" },
+            { "value": "slow", "name": "Slow" }
+        ]
+    })]);
+    let mut args = config_bridge_args();
+    args.push(arg("--prompt-update"));
+    args.push(update(json!({
+        "sessionUpdate": "config_option_update",
+        "configOptions": updated,
+    })));
+    let (_fake, app, platform, session_id, _project) = acp_bridge_app(&args).await;
+    app.client
+        .prompt(
+            &session_id,
+            "hi",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_settings_update"),
+        )
+        .await
+        .expect("prompt");
+    wait_backend_idle(&app, &session_id).await;
+    send_command(&app, "/settings", "msg_settings_after_update").await;
+    let calls = platform.calls.lock().await.clone();
+    let card = calls
+        .iter()
+        .rev()
+        .find_map(|call| match call {
+            crate::bridge::test_support::PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
+            _ => None,
+        })
+        .expect("settings card after update");
+    let text = card_text(&card);
+    assert!(text.contains("Updated speed"), "{text}");
+    assert!(
+        text.contains("Slow"),
+        "the updated current choice renders: {text}"
+    );
+    assert!(
+        !text.contains("Reasoning") && !text.contains("Auto approve"),
+        "the complete replacement removes old options: {text}"
+    );
+}
+
+#[tokio::test]
+async fn model_and_agent_picks_write_their_acp_config_options() {
+    let options = vec![
+        select_option(
+            "model",
+            "Model",
+            "model",
+            "claude-sonnet",
+            choices(&[("claude-sonnet", "Claude Sonnet"), ("openai/gpt-5", "GPT-5")]),
+        ),
+        select_option(
+            "mode",
+            "Mode",
+            "mode",
+            "code",
+            choices(&[("code", "Code"), ("architect", "Architect")]),
+        ),
+    ];
+    let args = config_args(&options);
+    let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+
+    send_command(&app, "/model", "msg_model_card").await;
+    let calls = platform.calls.lock().await.clone();
+    let model_card = calls
+        .iter()
+        .rev()
+        .find_map(|call| match call {
+            crate::bridge::test_support::PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
+            _ => None,
+        })
+        .expect("model card");
+    assert!(card_text(&model_card).contains("Claude Sonnet"));
+    let model_pick = card_buttons(&model_card)
+        .into_iter()
+        .find(|button| button["value"]["action"] == "model" && button["value"]["value"] == "openai/gpt-5")
+        .expect("model option button");
+    app.host_action(model_pick["value"].clone())
+        .await
+        .expect("model pick ack");
+    wait_until("model config option write", || async {
+        fake.requests()
+            .into_iter()
+            .any(|(method, request)| {
+                method == "session/set_config_option"
+                    && request["params"]["configId"] == "model"
+                    && request["params"]["value"] == "openai/gpt-5"
+            })
+            .then_some(())
+    })
+    .await;
+
+    send_command(&app, "/agent", "msg_agent_card").await;
+    let calls = platform.calls.lock().await.clone();
+    let agent_card = calls
+        .iter()
+        .rev()
+        .find_map(|call| match call {
+            crate::bridge::test_support::PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
+            _ => None,
+        })
+        .expect("agent card");
+    assert!(card_text(&agent_card).contains("Architect"));
+    let agent_pick = card_buttons(&agent_card)
+        .into_iter()
+        .find(|button| button["value"]["action"] == "agent" && button["value"]["value"] == "Architect")
+        .expect("agent option button");
+    app.host_action(agent_pick["value"].clone())
+        .await
+        .expect("agent pick ack");
+    wait_until("mode config option write", || async {
+        fake.requests()
+            .into_iter()
+            .any(|(method, request)| {
+                method == "session/set_config_option"
+                    && request["params"]["configId"] == "mode"
+                    && request["params"]["value"] == "architect"
+            })
+            .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn help_lists_settings_and_missing_categories_leave_surfaces_absent() {
+    let fake = FakeAcpAgent::new();
+    let (app, platform, _session_id) = {
+        let project = fake.dir().join("project");
+        std::fs::create_dir_all(&project).expect("project dir");
+        let project = project.to_string_lossy().into_owned();
+        let client = Arc::new(AcpClient::new(fake.config(&[])));
+        let session = client
+            .create_session(&CreateSessionInput {
+                id: None,
+                agent: None,
+                model: None,
+                location: Some(Location {
+                    directory: project.clone(),
+                }),
+                origin: crate::config::ThreadOrigin::Unknown,
+            })
+            .await
+            .expect("session");
+        let cfg = test_config(&fake.dir().join("sessions.json"));
+        let layout = StateLayout::from_config(&cfg);
+        let platform = Arc::new(RecordingPlatform::new());
+        let platform_dyn: Arc<dyn crate::feishu::Platform> = Arc::clone(&platform) as _;
+        let app = Arc::new(
+            App::with_layout(
+                cfg,
+                layout,
+                fake.dir().join("cola.toml"),
+                Arc::clone(&client) as Arc<dyn Backend>,
+                platform_dyn,
+            )
+            .expect("app"),
+        );
+        seed_session(&app, &session.id, &project).await;
+        (app, platform, session.id)
+    };
+    send_command(&app, "/help", "msg_help").await;
+    let calls = platform.calls.lock().await.clone();
+    let help_card = calls
+        .iter()
+        .rev()
+        .find_map(|call| match call {
+            crate::bridge::test_support::PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
+            _ => None,
+        })
+        .expect("help card");
+    assert!(card_text(&help_card).contains("/settings"));
+
+    for command in ["/model", "/agent", "/settings"] {
+        let before = platform.texts().await.len();
+        send_command(&app, command, &format!("msg_{}", command.trim_start_matches('/'))).await;
+        let texts = platform.texts().await;
+        assert!(
+            texts[before..].iter().any(|text| text.contains("不可用")),
+            "{command} on an optionless ACP agent reports unavailable: {texts:?}"
+        );
+    }
+}

@@ -40,6 +40,14 @@ pub(crate) struct ThreadSettingsUpdateCall {
     pub directory: Option<String>,
 }
 
+/// One `set_session_config_option` call recorded by the mock.
+pub(crate) type SetConfigOptionCall = (
+    String,
+    String,
+    crate::backend::types::SessionConfigOptionValue,
+    Option<String>,
+);
+
 /// Serves scripted parts/permissions instead of a live OpenCode server.
 /// One `(session_id, directory)` pair recorded from `recover_pending_requests`.
 pub type RecoverPendingCall = (String, Option<String>);
@@ -623,6 +631,17 @@ pub struct MockBackend {
         Arc<tokio::sync::Mutex<std::collections::HashMap<String, crate::backend::types::ThreadSettings>>>,
     /// The next N `thread_settings` calls hang forever.
     pub hang_thread_settings: Arc<std::sync::atomic::AtomicUsize>,
+    /// Per-session generic Session Config Options served by
+    /// `session_config_options`; a missing key answers `None` (not applicable).
+    pub session_config_options: Arc<
+        tokio::sync::Mutex<
+            std::collections::HashMap<String, Vec<crate::backend::types::SessionConfigOption>>,
+        >,
+    >,
+    /// Every `set_session_config_option` call, in order.
+    pub set_config_option_calls: Arc<tokio::sync::Mutex<Vec<SetConfigOptionCall>>>,
+    /// When set, `set_session_config_option` fails with this message.
+    pub fail_set_config_option: Arc<tokio::sync::Mutex<Option<String>>>,
     /// Optional delayed (still successful) Thread Settings read/update, for a
     /// click-ack bound test.
     pub thread_settings_delay: Arc<std::sync::Mutex<Option<std::time::Duration>>>,
@@ -934,6 +953,9 @@ impl MockBackend {
             hang_session_capabilities: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             thread_settings: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             hang_thread_settings: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            session_config_options: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            set_config_option_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            fail_set_config_option: Arc::new(tokio::sync::Mutex::new(None)),
             thread_settings_delay: Arc::new(std::sync::Mutex::new(None)),
             thread_settings_read_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             thread_settings_update_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -1294,6 +1316,20 @@ impl MockBackend {
     /// Scenario: `list_agents` serves `agents`.
     pub(crate) fn with_agents(&mut self, agents: Vec<crate::backend::types::AgentInfo>) -> &mut Self {
         self.agents = agents;
+        self
+    }
+
+    /// Scenario: the Session exposes these generic Session Config Options
+    /// (`/settings` and the Session Card summary).
+    pub(crate) fn with_session_config_options(
+        &mut self,
+        session_id: &str,
+        options: Vec<crate::backend::types::SessionConfigOption>,
+    ) -> &mut Self {
+        self.session_config_options
+            .try_lock()
+            .expect("with_session_config_options before the app is built")
+            .insert(session_id.to_string(), options);
         self
     }
 

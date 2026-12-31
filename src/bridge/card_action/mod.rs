@@ -51,6 +51,7 @@ mod perm;
 mod question;
 mod restart_runtime;
 mod resume;
+mod settings;
 mod skill;
 mod sub;
 mod switch;
@@ -80,6 +81,10 @@ pub(crate) enum Gate {
     Diffs,
     /// The Backend can select an agent (`/agent`) with a per-session override.
     Modes,
+    /// The Backend exposes a Model Surface (`/model`).
+    Models,
+    /// The Backend exposes generic Session Config Options (`/settings`).
+    Settings,
 }
 
 impl Gate {
@@ -88,6 +93,8 @@ impl Gate {
             Self::Always => true,
             Self::Diffs => core.flow_handles().backend.capabilities().diffs,
             Self::Modes => core.flow_handles().backend.capabilities().modes,
+            Self::Models => core.flow_handles().backend.capabilities().models,
+            Self::Settings => core.flow_handles().backend.capabilities().settings,
         }
     }
 }
@@ -272,8 +279,14 @@ pub(crate) const VERBS: &[Entry] = &[
     Entry {
         action: "model",
         op: None,
-        gate: Gate::Always,
+        gate: Gate::Models,
         run: model::run,
+    },
+    Entry {
+        action: crate::feishu::card::settings::SETTINGS_ACTION,
+        op: None,
+        gate: Gate::Settings,
+        run: settings::run,
     },
     Entry {
         action: crate::feishu::card::thread_settings::MODE_ACTION,

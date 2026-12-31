@@ -10,6 +10,7 @@ use serde_json::json;
 
 mod agent;
 mod bridge;
+mod config;
 mod elicitation;
 mod host;
 mod permissions;
@@ -101,9 +102,8 @@ async fn initialize_sends_protocol_version_client_info_and_staged_capabilities()
         params["clientInfo"]["version"],
         json!(crate::version::release_version())
     );
-    // ADR-0147 Update (2026-12-30, #1593): capabilities are staged with the
-    // handlers this build implements; fs/terminal and plan/compaction land
-    // here.
+    // ADR-0147 Update (2026-12-31, #1597): the staged declaration adds the
+    // boolean Session Config Option capability to plan/compaction.
     let caps = &params["clientCapabilities"];
     assert_eq!(
         caps,
@@ -111,7 +111,7 @@ async fn initialize_sends_protocol_version_client_info_and_staged_capabilities()
             "fs": { "readTextFile": true, "writeTextFile": true },
             "terminal": true,
             "plan": {},
-            "session": { "compaction": {} },
+            "session": { "compaction": {}, "configOptions": { "boolean": true } },
             "elicitation": { "form": {}, "url": {} },
         })
     );
