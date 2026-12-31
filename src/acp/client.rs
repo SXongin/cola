@@ -57,8 +57,7 @@ mod initialize;
 mod restore;
 mod subagent;
 
-#[allow(unused_imports)]
-pub(crate) use initialize::{AcpAgentInfo, AcpInitialize};
+pub(crate) use initialize::AcpInitialize;
 use initialize::{acp_capabilities, initialize_exchange, parse_initialize};
 
 pub(crate) use super::timeouts::AcpTimeouts;
@@ -1056,7 +1055,7 @@ impl Backend for AcpClient {
                 .as_deref()
                 .and_then(|raw| raw.parse::<jiff::Timestamp>().ok())
                 .map(|timestamp| timestamp.as_millisecond());
-            let neutral = self.sessions.upsert_listed(
+            let Some(neutral) = self.sessions.upsert_listed(
                 ListedAcpSession {
                     wire_id: session_id,
                     cwd,
@@ -1064,7 +1063,10 @@ impl Backend for AcpClient {
                     updated_ms,
                 },
                 generation,
-            )?;
+            )?
+            else {
+                continue;
+            };
             let normalized = self
                 .sessions
                 .session_info(&neutral)
@@ -1683,7 +1685,7 @@ impl Backend for AcpClient {
     }
 
     async fn child_evidence(&self, child_id: &str) -> BridgeResult<ChildEvidence> {
-        Ok(self.child_evidence_for_connection(child_id).await)
+        self.child_evidence_for_connection(child_id).await
     }
 
     fn compact_supported(&self) -> bool {

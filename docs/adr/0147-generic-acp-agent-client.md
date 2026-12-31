@@ -830,3 +830,22 @@ facts without adding a subagent card:
   (`transcript`, `session_status`, `session_info` with its `parent_id`) work
   without loading or resuming the child, and `release_idle_session` never
   closes one.
+
+## Update (2027-01-01, ticket #1600 review): load replay isolation, child cleanup and persistence
+
+- Parent `config_option_update` / `current_mode_update` during `session/load`
+  replay still apply; the historical-state gate covers child `subagent_update`
+  state and capabilities only.
+- `session/load` resets retained child transcripts, config, usage, plans and
+  todos before replaying associations, so replayed child messages/tools never
+  duplicate previous-generation content. Failed load, parent delete/detach,
+  parent loss and generation cleanup drop child routes; failed load/delete/
+  detach also drop child sessions, while connection-loss display keeps the
+  child record unconfirmed.
+- Child `idle` with an `error` payload maps to Failed (not Completed); a
+  malformed or unrecognized present state maps to Unknown rather than keeping
+  the previous live state.
+- Persisted ACP children retain their `parent_id` relation; `session/list`
+  never lists, persists or adopts a child wire id as a top-level Session, and a
+  restored child stays child-restricted (no prompt/load/resume).
+  `Backend::child_evidence` errors for an unknown or non-child session.

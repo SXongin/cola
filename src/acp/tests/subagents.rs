@@ -5,10 +5,12 @@
 use serde_json::{Value, json};
 
 use crate::acp::client::AcpClient;
+use crate::acp::session::{AcpSessionStore, ListedAcpSession};
 use crate::backend::types::{
-    CreateSessionInput, Location, ParentFilter, PermissionDecision, SessionListQuery, SessionStatus,
+    CreateSessionInput, Location, ParentFilter, PermissionDecision, SessionConfigOptionValue,
+    SessionListQuery, SessionStatus,
 };
-use crate::backend::{AgentCapabilities, Backend, ChildAgentMode, ChildEvidence, RunStatus};
+use crate::backend::{AgentCapabilities, Backend, ChildAgentMode, ChildEvidence, Part, RunStatus, TokenCost};
 use crate::config::ThreadOrigin;
 
 use super::agent::{FakeAcpAgent, config_with_args, update};
@@ -230,6 +232,10 @@ async fn child_state_idle_with_stop_reasons_maps_to_terminal_run_statuses() {
             json!({ "state": "idle", "stopReason": "error" }),
             RunStatus::Failed,
         ),
+        (
+            json!({ "state": "idle", "error": { "message": "boom" } }),
+            RunStatus::Failed,
+        ),
     ];
     for (state, expected) in cases {
         let args = state_args(state);
@@ -327,6 +333,10 @@ async fn child_cancel_is_sent_only_with_cancel_capability_and_restricted_methods
     assert!(client.update_session_title("child_1", "x").await.is_err());
     assert!(client.delete_session("child_1").await.is_err());
     assert!(!client.release_idle_session("child_1").await.unwrap());
+    assert!(
+        client.child_evidence("not_a_child").await.is_err(),
+        "child_evidence errors for an unknown child"
+    );
     let close_count = fake
         .requests()
         .into_iter()
@@ -549,4 +559,527 @@ async fn child_permission_request_carries_child_session_id_and_selects_the_agent
         json!({ "outcome": "selected", "optionId": "allow-once" }),
         "{responses:?}"
     );
+}
+
+fn store_update(store: &AcpSessionStore, wire: &str, update: Value) {
+    store.apply_update(1, &json!({ "sessionId": wire, "update": update }));
+}
+
+fn store_update_gen(store: &AcpSessionStore, generation: u64, wire: &str, update: Value) {
+    store.apply_update(generation, &json!({ "sessionId": wire, "update": update }));
+}
+
+fn announce_child(store: &AcpSessionStore, generation: u64, child: &str, state: Value) {
+    store_update_gen(
+        store,
+        generation,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": child,
+            "title": "Worker",
+            "state": state,
+        }),
+    );
+}
+
+fn announce_running_child(store: &AcpSessionStore, generation: u64, child: &str) {
+    announce_child(store, generation, child, json!({ "state": "running" }));
+}
+
+#[test]
+fn load_replay_applies_parent_config_and_mode_while_child_state_stays_historical() {
+    let store = AcpSessionStore::new();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    store.begin_load(&parent, 2);
+    store_update_gen(
+        &store,
+        2,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": [{
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "ask",
+                "options": [
+                    { "value": "ask", "name": "Ask" },
+                    { "value": "plan", "name": "Plan" }
+                ]
+            }]
+        }),
+    );
+    let options = store
+        .config_options(&parent)
+        .expect("parent config options after replay");
+    assert_eq!(options.len(), 1);
+    assert!(matches!(
+        options[0].current_value,
+        SessionConfigOptionValue::Select(ref value) if value == "ask"
+    ));
+    store_update_gen(
+        &store,
+        2,
+        "parent-wire",
+        json!({ "sessionUpdate": "current_mode_update", "currentModeId": "plan" }),
+    );
+    let options = store
+        .config_options(&parent)
+        .expect("parent config options after mode update");
+    assert!(
+        matches!(
+            options[0].current_value,
+            SessionConfigOptionValue::Select(ref value) if value == "plan"
+        ),
+        "current_mode_update applies to the loading parent: {:?}",
+        options[0].current_value
+    );
+    assert!(store.observed_config_capabilities().modes);
+
+    announce_child(&store, 2, "child_hist", json!({ "state": "running" }));
+    store_update_gen(
+        &store,
+        2,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child_hist",
+            "capabilities": { "cancel": {} },
+            "state": { "state": "running" }
+        }),
+    );
+    let transcript = store
+        .transcript_with_terminal_live(&parent, Some(2), &|_| None)
+        .expect("parent transcript");
+    let run = &transcript.runs[0];
+    assert_eq!(
+        run.status,
+        RunStatus::Unknown,
+        "historical load replay never confirms a child running"
+    );
+    assert!(matches!(
+        store.child_evidence("child_hist", Some(2)),
+        Ok(ChildEvidence::Unfinished)
+    ));
+    assert!(
+        !store.child_cancel_target("child_hist").expect("child").2,
+        "historical replay never grants cancel"
+    );
+}
+
+#[test]
+fn load_replay_clears_retained_child_transcript_and_stale_usage() {
+    let store = AcpSessionStore::new();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_1");
+    store_update(
+        &store,
+        "child_1",
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "old hello" }
+        }),
+    );
+    store_update(
+        &store,
+        "child_1",
+        json!({
+            "sessionUpdate": "usage_update",
+            "used": 111,
+            "size": 1_000,
+            "cost": { "amount": 1.5, "currency": "USD" }
+        }),
+    );
+
+    store.begin_load(&parent, 2);
+    assert!(
+        store
+            .transcript_with_terminal("child_1", &|_| None)
+            .expect("child transcript")
+            .messages
+            .is_empty(),
+        "load replay resets the retained child transcript"
+    );
+    announce_running_child(&store, 2, "child_1");
+    store_update_gen(
+        &store,
+        2,
+        "child_1",
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "new hello" }
+        }),
+    );
+    store_update_gen(
+        &store,
+        2,
+        "child_1",
+        json!({
+            "sessionUpdate": "usage_update",
+            "used": 222,
+            "size": 1_000,
+            "cost": { "amount": 2.0, "currency": "USD" }
+        }),
+    );
+    store.finish_load(&parent, 2);
+
+    let child = store
+        .transcript_with_terminal("child_1", &|_| None)
+        .expect("replayed child transcript");
+    let texts: Vec<String> = child
+        .messages
+        .iter()
+        .flat_map(|message| &message.parts)
+        .filter_map(|part| match part {
+            Part::Text(text) => Some(text.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["new hello".to_string()],
+        "no duplicated retained child text"
+    );
+    let tokens = child
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| message.tokens.clone())
+        .expect("replayed child usage");
+    assert_eq!(tokens.total, 222);
+    assert_eq!(
+        tokens.cost,
+        Some(TokenCost {
+            amount: 2.0,
+            currency: "USD".to_string(),
+        })
+    );
+}
+
+#[test]
+fn failed_load_and_parent_delete_or_detach_remove_child_routes() {
+    let store = AcpSessionStore::new();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_1");
+    assert!(store.neutral_for_wire(1, "child_1").is_some());
+    store.begin_load(&parent, 2);
+    store_update_gen(
+        &store,
+        2,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child_1",
+            "state": { "state": "running" }
+        }),
+    );
+    assert!(store.neutral_for_wire(2, "child_1").is_some());
+    store.fail_load(&parent, 2);
+    assert!(
+        store.neutral_for_wire(2, "child_1").is_none(),
+        "failed load removes the replayed child route"
+    );
+    assert!(!store.contains("child_1"));
+    assert!(
+        store.child_evidence("child_1", Some(2)).is_err(),
+        "failed load leaves no readable child"
+    );
+
+    // Parent delete removes children and routes, and rollback restores both.
+    let store = AcpSessionStore::new();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_1");
+    let removed = store.prepare_remove(&parent).expect("prepare delete");
+    assert!(store.neutral_for_wire(1, "child_1").is_none());
+    assert!(!store.contains("child_1"));
+    store.restore_removed(removed).expect("restore delete rollback");
+    assert!(store.neutral_for_wire(1, "child_1").is_some());
+    let removed = store.prepare_remove(&parent).expect("prepare delete again");
+    assert!(store.neutral_for_wire(1, "child_1").is_none());
+    assert!(!store.contains("child_1"));
+    drop(removed);
+
+    // Parent detach cleans child routes/sessions too.
+    let store = AcpSessionStore::new();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_1");
+    store.mark_detached(&parent, 1);
+    assert!(store.neutral_for_wire(1, "child_1").is_none());
+    assert!(!store.contains("child_1"));
+
+    // Generation cleanup removes the generation's child routes but keeps the
+    // child record for connection-loss display.
+    let store = AcpSessionStore::new();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_1");
+    store.mark_generation_disconnected(1);
+    assert!(store.neutral_for_wire(1, "child_1").is_none());
+    assert!(store.contains("child_1"));
+    let transcript = store
+        .transcript_with_terminal_live(&parent, None, &|_| None)
+        .expect("parent transcript");
+    assert_eq!(transcript.runs[0].status, RunStatus::Unknown);
+    assert_eq!(
+        store.child_evidence("child_1", None).unwrap(),
+        ChildEvidence::Unfinished
+    );
+}
+
+#[test]
+fn malformed_child_state_and_idle_error_are_not_completed() {
+    let store = AcpSessionStore::new();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_1");
+    store_update_gen(
+        &store,
+        1,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child_1",
+            "state": {}
+        }),
+    );
+    let transcript = store
+        .transcript_with_terminal_live(&parent, Some(1), &|_| None)
+        .unwrap();
+    assert_eq!(transcript.runs[0].status, RunStatus::Unknown);
+
+    store_update_gen(
+        &store,
+        1,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child_1",
+            "state": { "state": "idle", "error": { "message": "boom" } }
+        }),
+    );
+    let transcript = store
+        .transcript_with_terminal_live(&parent, Some(1), &|_| None)
+        .unwrap();
+    assert_eq!(
+        transcript.runs[0].status,
+        RunStatus::Failed,
+        "idle with error is failed, not completed"
+    );
+    assert!(matches!(
+        store.child_evidence("child_1", Some(1)).unwrap(),
+        ChildEvidence::Terminal { .. }
+    ));
+}
+
+#[test]
+fn child_usage_cost_never_sums_into_parent_transcript() {
+    let store = AcpSessionStore::new();
+    let _parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    store_update(
+        &store,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "parent" }
+        }),
+    );
+    store_update(
+        &store,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "usage_update",
+            "used": 100,
+            "size": 1_000,
+            "cost": { "amount": 1.0, "currency": "USD" }
+        }),
+    );
+    announce_running_child(&store, 1, "child_1");
+    store_update(
+        &store,
+        "child_1",
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "child" }
+        }),
+    );
+    store_update(
+        &store,
+        "child_1",
+        json!({
+            "sessionUpdate": "usage_update",
+            "used": 300,
+            "size": 2_000,
+            "cost": { "amount": 2.5, "currency": "USD" }
+        }),
+    );
+    let parent_transcript = store.transcript_with_terminal("parent-wire", &|_| None).unwrap();
+    let parent_tokens = parent_transcript
+        .messages
+        .iter()
+        .find_map(|message| message.tokens.clone())
+        .expect("parent usage");
+    assert_eq!(parent_tokens.total, 100);
+    assert_eq!(
+        parent_tokens.cost,
+        Some(TokenCost {
+            amount: 1.0,
+            currency: "USD".to_string(),
+        }),
+        "child cost never sums into the ancestor"
+    );
+}
+
+#[test]
+fn upsert_listed_never_lists_or_persists_a_child_as_top_level() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("acp_sessions.json");
+    let store = AcpSessionStore::open(path.clone(), "acp").expect("open store");
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_1");
+    let listed = store
+        .upsert_listed(
+            ListedAcpSession {
+                wire_id: "child_1".into(),
+                cwd: "/work".into(),
+                title: Some("Worker".into()),
+                updated_ms: Some(10),
+            },
+            1,
+        )
+        .expect("upsert child row");
+    assert!(listed.is_none(), "a child wire id is never listed top-level");
+    let info = store.session_info("child_1").expect("child session");
+    assert_eq!(info.parent_id.as_deref(), Some(parent.as_str()));
+    let persisted = std::fs::read_to_string(&path).expect("persisted metadata");
+    assert!(
+        persisted.contains("\"parent_id\":\"parent-wire\""),
+        "child relation persists with its parent: {persisted}"
+    );
+    drop(store);
+
+    let reopened = AcpSessionStore::open(path, "acp").expect("reopen store");
+    assert!(reopened.is_child("child_1"), "child stays a child after restart");
+    let listed = reopened
+        .upsert_listed(
+            ListedAcpSession {
+                wire_id: "child_1".into(),
+                cwd: "/work".into(),
+                title: Some("Worker".into()),
+                updated_ms: Some(11),
+            },
+            2,
+        )
+        .expect("upsert child row after restart");
+    assert!(listed.is_none());
+}
+
+#[tokio::test]
+async fn listed_child_is_filtered_and_not_prompted_or_loaded_after_restart() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    let child_dir = fake.dir().join("child-tree");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&child_dir).unwrap();
+    let project_s = project.to_string_lossy().into_owned();
+    let child_s = child_dir.to_string_lossy().into_owned();
+    let child_row = json!({
+        "sessionId": "child_1",
+        "cwd": child_s,
+        "title": "Worker"
+    })
+    .to_string();
+    let args = vec![
+        "--fixed-session-id".to_string(),
+        "parent-wire".to_string(),
+        "--session-capability".to_string(),
+        "list".to_string(),
+        "--listed-session".to_string(),
+        child_row,
+        "--prompt-update".to_string(),
+        announcement("child_1", &child_s, &[]),
+    ];
+    let session_file = fake.dir().join("acp_sessions.json");
+    let client = AcpClient::with_sessions_file(
+        config_with_args(&fake, &args),
+        crate::codex::Authorship::in_memory(),
+        session_file.clone(),
+        "acp",
+    )
+    .expect("persistent client");
+    let parent = create_session(&client, &project_s).await;
+    assert_eq!(parent, "parent-wire");
+    run_prompt(&client, &parent).await;
+    let listed = client
+        .list_sessions(SessionListQuery {
+            parent: ParentFilter::Any,
+            directory: None,
+            limit: None,
+        })
+        .await
+        .expect("list sessions");
+    assert!(
+        listed.sessions.iter().all(|row| row.id != "child_1"),
+        "listed child is filtered: {:?}",
+        listed.sessions
+    );
+    drop(client);
+
+    let restarted = AcpClient::with_sessions_file(
+        config_with_args(&fake, &args),
+        crate::codex::Authorship::in_memory(),
+        session_file,
+        "acp",
+    )
+    .expect("restarted client");
+    let listed = restarted
+        .list_sessions(SessionListQuery {
+            parent: ParentFilter::Any,
+            directory: None,
+            limit: None,
+        })
+        .await
+        .expect("restarted list sessions");
+    assert!(
+        listed.sessions.iter().all(|row| row.id != "child_1"),
+        "child is never resurrected top-level after restart: {:?}",
+        listed.sessions
+    );
+    assert!(restarted.sessions.is_child("child_1"));
+    assert!(
+        restarted
+            .prompt("child_1", "no", &[], &[], None, None, None, None)
+            .await
+            .is_err()
+    );
+    assert!(restarted.transcript("child_1").await.is_ok());
+    let forbidden: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .filter(|(method, request)| {
+            request["params"]["sessionId"] == json!("child_1")
+                && matches!(
+                    method.as_str(),
+                    "session/prompt" | "session/load" | "session/resume"
+                )
+        })
+        .collect();
+    assert!(forbidden.is_empty(), "no wire call for child: {forbidden:?}");
 }

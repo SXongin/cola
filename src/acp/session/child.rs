@@ -1,6 +1,6 @@
 //! ACP subagent child session state and neutral Agent Run projection (#1600).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -10,9 +10,10 @@ use crate::backend::{
     AgentRun, ChildEvidence, MessageId, MessageRole, MessageTime, Part, Phase, RunActivity, RunStatus,
     SessionTranscript, TextPart, TranscriptMessage,
 };
+use crate::error::{BridgeError, Result as BridgeResult};
 
 use super::super::plan::PlanBook;
-use super::{AcpSession, AcpSessionStore, StoreState, allocate_neutral};
+use super::{AcpSession, AcpSessionStore, PersistedAcpSession, StoreState, allocate_neutral};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum ChildWorkState {
@@ -85,24 +86,10 @@ pub(super) fn session_loading(state: &StoreState, session_id: &str) -> bool {
     false
 }
 
-fn is_ancestor(state: &StoreState, ancestor: &str, current: &str) -> bool {
-    let mut current = current.to_string();
-    for _ in 0..32 {
-        let Some(session) = state.sessions.get(&current) else {
-            return false;
-        };
-        let Some(child) = &session.child else {
-            return false;
-        };
-        if child.parent_id == ancestor {
-            return true;
-        }
-        current = child.parent_id.clone();
+fn idle_run_status(stop_reason: Option<&str>, has_error: bool) -> RunStatus {
+    if has_error {
+        return RunStatus::Failed;
     }
-    false
-}
-
-fn idle_run_status(stop_reason: Option<&str>) -> RunStatus {
     match stop_reason {
         Some("cancelled") => RunStatus::Cancelled,
         Some("error") | Some("refusal") => RunStatus::Failed,
@@ -111,13 +98,14 @@ fn idle_run_status(stop_reason: Option<&str>) -> RunStatus {
     }
 }
 
-fn parse_child_state(value: &Value) -> Option<ChildWorkState> {
-    let object = value.as_object()?;
-    let state = object.get("state").and_then(Value::as_str)?;
-    if state.is_empty() {
-        return None;
-    }
-    Some(match state {
+fn parse_child_state(value: &Value) -> ChildWorkState {
+    let Some(object) = value.as_object() else {
+        return ChildWorkState::Unknown;
+    };
+    let Some(state) = object.get("state").and_then(Value::as_str) else {
+        return ChildWorkState::Unknown;
+    };
+    match state {
         "running" => ChildWorkState::Running,
         "requires_action" => ChildWorkState::RequiresAction,
         "idle" => ChildWorkState::Idle {
@@ -127,9 +115,8 @@ fn parse_child_state(value: &Value) -> Option<ChildWorkState> {
                 .map(str::to_string),
             error: object.get("error").cloned().filter(|error| !error.is_null()),
         },
-        "unknown" => ChildWorkState::Unknown,
         _ => ChildWorkState::Unknown,
-    })
+    }
 }
 
 fn parse_child_capabilities(value: &Value) -> bool {
@@ -171,7 +158,9 @@ fn child_run_status(child: &ChildSession, connected: bool) -> RunStatus {
     match &child.state {
         ChildWorkState::Unconfirmed | ChildWorkState::Unknown => RunStatus::Unknown,
         ChildWorkState::Running | ChildWorkState::RequiresAction => RunStatus::Running,
-        ChildWorkState::Idle { stop_reason, .. } => idle_run_status(stop_reason.as_deref()),
+        ChildWorkState::Idle { stop_reason, error } => {
+            idle_run_status(stop_reason.as_deref(), error.is_some())
+        }
     }
 }
 
@@ -185,6 +174,23 @@ fn child_run_label(child: &ChildSession, title: Option<&str>, child_id: &str) ->
         return line.to_string();
     }
     child_id.to_string()
+}
+
+impl ChildSession {
+    pub(super) fn restored(parent_id: String, announced_at: i64) -> Self {
+        Self {
+            parent_id,
+            description: None,
+            cancel: false,
+            state: ChildWorkState::Unconfirmed,
+            state_at: None,
+            run_started_at: None,
+            announced_at,
+            announced_seq: 0,
+            cwd_override: None,
+            additional_dirs_override: None,
+        }
+    }
 }
 
 impl AcpSessionStore {
@@ -226,6 +232,21 @@ impl AcpSessionStore {
 
     pub(crate) fn mark_generation_disconnected(&self, generation: u64) {
         let mut state = self.state.lock().expect("acp sessions");
+        let child_routes: Vec<(u64, String)> = state
+            .routes
+            .iter()
+            .filter(|((route_generation, _), neutral)| {
+                *route_generation == generation
+                    && state
+                        .sessions
+                        .get(*neutral)
+                        .is_some_and(|session| session.child.is_some())
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in child_routes {
+            state.routes.remove(&key);
+        }
         let stamp = advance_clock(&mut state);
         for session in state.sessions.values_mut() {
             if session.generation != generation {
@@ -295,26 +316,39 @@ impl AcpSessionStore {
         &self,
         child_id: &str,
         live_generation: Option<u64>,
-    ) -> Option<ChildEvidence> {
+    ) -> BridgeResult<ChildEvidence> {
         let state = self.state.lock().expect("acp sessions");
-        let session = state.sessions.get(child_id)?;
-        let child = session.child.as_ref()?;
+        let session = state
+            .sessions
+            .get(child_id)
+            .ok_or_else(|| BridgeError::SessionNotFound(child_id.to_string()))?;
+        let child = session.child.as_ref().ok_or_else(|| BridgeError::Client {
+            client: "acp",
+            detail: format!("ACP session `{child_id}` is not a child session"),
+        })?;
         let connected = live_generation == Some(session.generation);
-        if let ChildWorkState::Idle { stop_reason, .. } = &child.state {
-            let status = idle_run_status(stop_reason.as_deref());
+        if !connected
+            && matches!(
+                child.state,
+                ChildWorkState::Running | ChildWorkState::RequiresAction
+            )
+        {
+            return Ok(ChildEvidence::Unfinished);
+        }
+        if let ChildWorkState::Idle { stop_reason, error } = &child.state {
+            let status = idle_run_status(stop_reason.as_deref(), error.is_some());
             if status.is_terminal() {
                 let completed_at = child
                     .state_at
                     .or(child.run_started_at)
                     .unwrap_or(child.announced_at);
-                return Some(ChildEvidence::Terminal {
+                return Ok(ChildEvidence::Terminal {
                     completed_at,
                     started_at: child.run_started_at.or(Some(completed_at)),
                 });
             }
         }
-        let _ = connected;
-        Some(ChildEvidence::Unfinished)
+        Ok(ChildEvidence::Unfinished)
     }
 
     /// Register or patch one child association announced on its immediate
@@ -324,30 +358,31 @@ impl AcpSessionStore {
     /// cycles are refused.
     pub(super) fn handle_subagent_update(
         state: &mut StoreState,
+        client_id: &str,
         parent_neutral: &str,
         generation: u64,
         update: &Value,
-    ) {
+    ) -> bool {
         let Some(child_wire) = update
             .get("sessionId")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
         else {
-            return;
+            return false;
         };
         let Some(parent_wire) = state
             .sessions
             .get(parent_neutral)
             .map(|session| session.wire_id.clone())
         else {
-            return;
+            return false;
         };
         if child_wire == parent_wire {
-            return;
+            return false;
         }
         let historical = session_loading(state, parent_neutral);
         let Some(child_id) = resolve_child(state, parent_neutral, generation, child_wire) else {
-            return;
+            return false;
         };
         let stamp = advance_clock(state);
         let old_generation = state.sessions.get(&child_id).map(|session| session.generation);
@@ -362,10 +397,11 @@ impl AcpSessionStore {
                 .insert((generation, child_wire.to_string()), child_id.clone());
         }
         let Some(session) = state.sessions.get_mut(&child_id) else {
-            return;
+            return false;
         };
         if session.generation != generation {
             session.generation = generation;
+            session.lost = None;
             if let Some(child) = session.child.as_mut() {
                 child.cancel = false;
                 if matches!(
@@ -380,6 +416,25 @@ impl AcpSessionStore {
         apply_child_patch(session, update, historical, stamp);
         session.updated_ms = session.updated_ms.max(stamp);
         session.last_time_ms = session.last_time_ms.max(stamp);
+        let Some(effective_cwd) = effective_workspace(state, &child_id).map(|(cwd, _)| cwd) else {
+            return false;
+        };
+        let Some(session) = state.sessions.get_mut(&child_id) else {
+            return false;
+        };
+        session.cwd = effective_cwd;
+        let fresh = PersistedAcpSession::from_session(session);
+        let changed = state.persisted.get(client_id, &child_id).is_none_or(|old| {
+            old.wire_id != fresh.wire_id
+                || old.cwd != fresh.cwd
+                || old.title != fresh.title
+                || old.parent_id != fresh.parent_id
+                || old.created_ms != fresh.created_ms
+        });
+        if changed {
+            state.persisted.insert(client_id, &child_id, fresh);
+        }
+        changed
     }
 }
 
@@ -398,9 +453,6 @@ fn resolve_child(
         let session = state.sessions.get(&existing)?;
         let child = session.child.as_ref()?;
         if child.parent_id != parent_neutral {
-            return None;
-        }
-        if existing == parent_neutral || is_ancestor(state, &existing, parent_neutral) {
             return None;
         }
         return Some(existing);
@@ -457,14 +509,15 @@ fn apply_child_patch(session: &mut AcpSession, update: &Value, historical: bool,
             other => parse_child_capabilities(other),
         };
     }
-    if let Some(state_value) = update.get("state") {
-        if !historical && !state_value.is_null() {
-            if let Some(next) = parse_child_state(state_value) {
-                apply_child_state(child, next, stamp);
-            }
-        } else if !historical && state_value.is_null() {
+    if let Some(state_value) = update.get("state")
+        && !historical
+    {
+        if state_value.is_null() {
             child.state = ChildWorkState::Unconfirmed;
             child.state_at = Some(stamp);
+        } else {
+            let next = parse_child_state(state_value);
+            apply_child_state(child, next, stamp);
         }
     }
     if let Some(cwd) = update.get("cwd") {
@@ -487,6 +540,60 @@ fn apply_child_patch(session: &mut AcpSession, update: &Value, historical: bool,
             ),
             _ => child.additional_dirs_override.clone(),
         };
+    }
+}
+
+pub(super) fn descendant_ids(state: &StoreState, parent_id: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut queue = vec![parent_id.to_string()];
+    let mut visited: HashSet<String> = HashSet::from([parent_id.to_string()]);
+    while let Some(current) = queue.pop() {
+        for (id, session) in &state.sessions {
+            let Some(child) = session.child.as_ref() else {
+                continue;
+            };
+            if child.parent_id != current || !visited.insert(id.clone()) {
+                continue;
+            }
+            ids.push(id.clone());
+            queue.push(id.clone());
+        }
+    }
+    ids
+}
+
+pub(super) fn discard_descendants(state: &mut StoreState, parent_id: &str) {
+    let ids: HashSet<String> = descendant_ids(state, parent_id).into_iter().collect();
+    if ids.is_empty() {
+        return;
+    }
+    state.sessions.retain(|id, _| !ids.contains(id));
+    state.routes.retain(|_, neutral| !ids.contains(neutral));
+}
+
+pub(super) fn reset_children_for_load(state: &mut StoreState, parent_id: &str) {
+    let ids = descendant_ids(state, parent_id);
+    if ids.is_empty() {
+        return;
+    }
+    let stamp = advance_clock(state);
+    for id in ids {
+        let Some(session) = state.sessions.get_mut(&id) else {
+            continue;
+        };
+        session.reset_transcript();
+        session.config_options = None;
+        session.legacy_modes = None;
+        session.status = SessionStatus::Idle;
+        session.active_turn = None;
+        session.cancel_tx = None;
+        session.discard_updates = false;
+        if let Some(child) = session.child.as_mut() {
+            child.state = ChildWorkState::Unconfirmed;
+            child.state_at = Some(stamp);
+            child.run_started_at = None;
+            child.cancel = false;
+        }
     }
 }
 

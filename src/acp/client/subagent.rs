@@ -62,7 +62,7 @@ impl AcpClient {
         outcome
     }
 
-    pub(super) async fn child_evidence_for_connection(&self, child_id: &str) -> ChildEvidence {
+    pub(super) async fn child_evidence_for_connection(&self, child_id: &str) -> BridgeResult<ChildEvidence> {
         let live_generation = {
             let slot = self.attached.lock().await;
             match slot.as_ref() {
@@ -70,8 +70,6 @@ impl AcpClient {
                 _ => None,
             }
         };
-        self.sessions
-            .child_evidence(child_id, live_generation)
-            .unwrap_or(ChildEvidence::Unfinished)
+        self.sessions.child_evidence(child_id, live_generation)
     }
 }
