@@ -182,7 +182,7 @@ impl PersistedAcpSession {
 
 pub(crate) struct RemovedAcpSession {
     sessions: Vec<AcpSession>,
-    record: Option<PersistedAcpSession>,
+    records: Vec<(String, Option<PersistedAcpSession>)>,
     routes: Vec<((u64, String), String)>,
 }
 
@@ -655,7 +655,7 @@ impl AcpSessionStore {
 
     pub(crate) fn fail_load(&self, session_id: &str, generation: u64) {
         let mut state = self.state.lock().expect("acp sessions");
-        discard_descendants(&mut state, session_id);
+        let descendants_removed = discard_descendants(&mut state, &self.client_id, session_id);
         if let Some(session) = state.sessions.get_mut(session_id)
             && session.generation == generation
         {
@@ -670,6 +670,9 @@ impl AcpSessionStore {
         state.routes.retain(|(route_generation, _), neutral| {
             !(*route_generation == generation && neutral == session_id)
         });
+        if descendants_removed && let Err(error) = self.persist_records(&state.persisted) {
+            tracing::warn!("could not persist ACP child records after failed load: {error}");
+        }
     }
 
     pub(crate) fn mark_detached(&self, session_id: &str, generation: u64) {
@@ -684,7 +687,7 @@ impl AcpSessionStore {
         if !route_bound {
             return;
         }
-        discard_descendants(&mut state, session_id);
+        let descendants_removed = discard_descendants(&mut state, &self.client_id, session_id);
         let Some(session) = state.sessions.get_mut(session_id) else {
             return;
         };
@@ -697,6 +700,9 @@ impl AcpSessionStore {
         state.routes.retain(|(route_generation, _), neutral| {
             !(*route_generation == generation && neutral == session_id)
         });
+        if descendants_removed && let Err(error) = self.persist_records(&state.persisted) {
+            tracing::warn!("could not persist ACP child records after detach: {error}");
+        }
     }
 
     pub(crate) fn closeable_wire(&self, session_id: &str, generation: u64) -> Option<String> {
@@ -752,19 +758,24 @@ impl AcpSessionStore {
 
     pub(crate) fn prepare_remove(&self, session_id: &str) -> BridgeResult<RemovedAcpSession> {
         let mut state = self.state.lock().expect("acp sessions");
-        let Some(session) = state.sessions.get(session_id) else {
+        if !state.sessions.contains_key(session_id) {
             return Err(missing_session_record_error(session_id));
-        };
-        let record = state
-            .persisted
-            .get(&self.client_id, session_id)
-            .cloned()
-            .unwrap_or_else(|| PersistedAcpSession::from_session(session));
+        }
         let mut ids = vec![session_id.to_string()];
         ids.extend(descendant_ids(&state, session_id));
         let id_set: HashSet<String> = ids.iter().cloned().collect();
         let mut persisted = state.persisted.clone();
-        persisted.remove(&self.client_id, session_id);
+        let mut records = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let record = persisted
+                .get(&self.client_id, id)
+                .cloned()
+                .or_else(|| state.sessions.get(id).map(PersistedAcpSession::from_session));
+            if record.is_some() {
+                persisted.remove(&self.client_id, id);
+            }
+            records.push((id.clone(), record));
+        }
         self.persist_records(&persisted)?;
         let routes: Vec<((u64, String), String)> = state
             .routes
@@ -784,7 +795,7 @@ impl AcpSessionStore {
         state.persisted = persisted;
         Ok(RemovedAcpSession {
             sessions,
-            record: Some(record),
+            records,
             routes,
         })
     }
@@ -792,11 +803,10 @@ impl AcpSessionStore {
     pub(crate) fn restore_removed(&self, removed: RemovedAcpSession) -> BridgeResult<()> {
         let mut state = self.state.lock().expect("acp sessions");
         let mut persisted = state.persisted.clone();
-        let Some(parent_id) = removed.sessions.first().map(|session| session.id.clone()) else {
-            return Ok(());
-        };
-        if let Some(record) = removed.record {
-            persisted.insert(&self.client_id, &parent_id, record);
+        for (id, record) in &removed.records {
+            if let Some(record) = record {
+                persisted.insert(&self.client_id, id, record.clone());
+            }
         }
         let persist_result = self.persist_records(&persisted);
         for session in removed.sessions {
@@ -821,9 +831,7 @@ impl AcpSessionStore {
             .cloned()
             .unwrap_or_else(|| PersistedAcpSession::from_session(session));
         record.lost = Some(detail.to_string());
-        let mut persisted = state.persisted.clone();
-        persisted.insert(&self.client_id, session_id, record);
-        discard_descendants(&mut state, session_id);
+        discard_descendants(&mut state, &self.client_id, session_id);
         if let Some(session) = state.sessions.get_mut(session_id) {
             session.lost = Some(detail.to_string());
             session.generation = 0;
@@ -835,7 +843,7 @@ impl AcpSessionStore {
             session.discard_updates = true;
         }
         state.routes.retain(|_, neutral| neutral != session_id);
-        state.persisted = persisted;
+        state.persisted.insert(&self.client_id, session_id, record);
         self.persist_records(&state.persisted)
     }
 

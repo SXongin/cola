@@ -562,13 +562,17 @@ pub(super) fn descendant_ids(state: &StoreState, parent_id: &str) -> Vec<String>
     ids
 }
 
-pub(super) fn discard_descendants(state: &mut StoreState, parent_id: &str) {
+pub(super) fn discard_descendants(state: &mut StoreState, client_id: &str, parent_id: &str) -> bool {
     let ids: HashSet<String> = descendant_ids(state, parent_id).into_iter().collect();
     if ids.is_empty() {
-        return;
+        return false;
     }
     state.sessions.retain(|id, _| !ids.contains(id));
     state.routes.retain(|_, neutral| !ids.contains(neutral));
+    for id in &ids {
+        state.persisted.remove(client_id, id);
+    }
+    true
 }
 
 pub(super) fn reset_children_for_load(state: &mut StoreState, parent_id: &str) {
