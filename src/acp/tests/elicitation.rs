@@ -692,6 +692,187 @@ async fn large_integer_bounds_compare_exactly_above_f64_precision() {
 }
 
 #[tokio::test]
+async fn exclusive_numeric_bounds_validate_answers() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "排他边界",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "number_min": { "type": "number", "exclusiveMinimum": 0 },
+                "number_max": { "type": "number", "exclusiveMaximum": 1 },
+                "combined": {
+                    "type": "number",
+                    "minimum": 0,
+                    "exclusiveMinimum": 0,
+                    "maximum": 10,
+                    "exclusiveMaximum": 10
+                },
+                "legacy_num": { "type": "number", "minimum": 0, "exclusiveMinimum": true },
+                "int_min": { "type": "integer", "exclusiveMinimum": 0 },
+                "int_frac": {
+                    "type": "integer",
+                    "exclusiveMinimum": -2.5,
+                    "exclusiveMaximum": 1.5
+                },
+                "int_large": {
+                    "type": "integer",
+                    "exclusiveMinimum": 9_007_199_254_740_992_i64,
+                    "exclusiveMaximum": 9_007_199_254_740_994_i64
+                },
+                "legacy_int": { "type": "integer", "maximum": 1, "exclusiveMaximum": true }
+            }
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project_text).await;
+    trigger(&client, &session, "msg_exclusive_bounds").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    let request_id = &pending[0].id;
+    let directory = Some(project_text.as_str());
+    let valid_answers = || {
+        vec![
+            answer("number_min", FormValue::Number(0.5)),
+            answer("number_max", FormValue::Number(0.5)),
+            answer("combined", FormValue::Number(5.0)),
+            answer("legacy_num", FormValue::Number(0.5)),
+            answer("int_min", FormValue::Integer(1)),
+            answer("int_frac", FormValue::Integer(-2)),
+            answer("int_large", FormValue::Integer(9_007_199_254_740_993)),
+            answer("legacy_int", FormValue::Integer(0)),
+        ]
+    };
+    for (label, index, bad) in [
+        ("number exclusive minimum boundary", 0, FormValue::Number(0.0)),
+        ("number exclusive maximum boundary", 1, FormValue::Number(1.0)),
+        ("number combined exclusive minimum", 2, FormValue::Number(0.0)),
+        ("number combined exclusive maximum", 2, FormValue::Number(10.0)),
+        ("draft-4 number exclusive minimum", 3, FormValue::Number(0.0)),
+        ("integer exclusive minimum boundary", 4, FormValue::Integer(0)),
+        ("fractional integer exclusive minimum", 5, FormValue::Integer(-3)),
+        ("fractional integer exclusive maximum", 5, FormValue::Integer(2)),
+        (
+            "large integer exclusive minimum",
+            6,
+            FormValue::Integer(9_007_199_254_740_992),
+        ),
+        (
+            "large integer exclusive maximum",
+            6,
+            FormValue::Integer(9_007_199_254_740_994),
+        ),
+        ("draft-4 integer exclusive maximum", 7, FormValue::Integer(1)),
+    ] {
+        let mut invalid = valid_answers();
+        invalid[index].value = Some(bad);
+        let error = client
+            .reply_question(&session, request_id, &invalid, directory)
+            .await
+            .expect_err("exclusive bound rejects its boundary value");
+        let text = error.to_string();
+        assert!(
+            text.contains("exclusive minimum") || text.contains("exclusive maximum"),
+            "{label}: {text}"
+        );
+    }
+    assert_eq!(
+        client.list_questions(None).await.expect("list").len(),
+        1,
+        "rejected exclusive-bound answers leave the elicitation pending"
+    );
+    client
+        .reply_question(&session, request_id, &valid_answers(), directory)
+        .await
+        .expect("in-range exclusive-bound answers are accepted");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({
+            "action": "accept",
+            "content": {
+                "number_min": 0.5,
+                "number_max": 0.5,
+                "combined": 5.0,
+                "legacy_num": 0.5,
+                "int_min": 1,
+                "int_frac": -2,
+                "int_large": 9_007_199_254_740_993_i64,
+                "legacy_int": 0
+            }
+        }),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
+async fn exclusive_numeric_bounds_validate_defaults_when_blank() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "排他默认",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "number_min": { "type": "number", "exclusiveMinimum": 0, "default": 0.5 },
+                "number_max": { "type": "number", "exclusiveMaximum": 1, "default": 0.5 },
+                "int_frac": {
+                    "type": "integer",
+                    "exclusiveMinimum": -2.5,
+                    "exclusiveMaximum": 1.5,
+                    "default": -2
+                },
+                "int_large": {
+                    "type": "integer",
+                    "exclusiveMinimum": 9_007_199_254_740_992_i64,
+                    "exclusiveMaximum": 9_007_199_254_740_994_i64,
+                    "default": 9_007_199_254_740_993_i64
+                },
+                "legacy_num": {
+                    "type": "number",
+                    "minimum": 0,
+                    "exclusiveMinimum": true,
+                    "default": 0.5
+                }
+            }
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project_text).await;
+    trigger(&client, &session, "msg_exclusive_defaults").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    client
+        .reply_question(&session, &pending[0].id, &[], Some(&project_text))
+        .await
+        .expect("exclusive-bound defaults are valid");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({
+            "action": "accept",
+            "content": {
+                "number_min": 0.5,
+                "number_max": 0.5,
+                "int_frac": -2,
+                "int_large": 9_007_199_254_740_993_i64,
+                "legacy_num": 0.5
+            }
+        }),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
 async fn form_elicitation_decline_and_cancel_reply_matching_actions() {
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join("project");
@@ -2749,6 +2930,99 @@ async fn malformed_elicitation_requests_refused_with_invalid_params() {
                         "type": "integer",
                         "maximum": 9_007_199_254_740_992_i64,
                         "default": 9_007_199_254_740_993_i64
+                    }
+                }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "non-numeric exclusiveMinimum",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "amount": { "type": "number", "exclusiveMinimum": "0" } }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "draft-4 exclusiveMaximum without maximum",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "count": { "type": "integer", "exclusiveMaximum": true } }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "conflicting number exclusive bounds",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "amount": { "type": "number", "exclusiveMinimum": 5, "exclusiveMaximum": 5 }
+                }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "conflicting integer exclusive bounds",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "count": { "type": "integer", "exclusiveMinimum": 1, "exclusiveMaximum": 2 }
+                }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "number default on exclusive minimum boundary",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "amount": { "type": "number", "exclusiveMinimum": 0, "default": 0 } }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "number default on exclusive maximum boundary",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "amount": { "type": "number", "exclusiveMaximum": 1, "default": 1 } }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "integer default on exclusive minimum boundary",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "count": { "type": "integer", "exclusiveMinimum": 0, "default": 0 } }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "integer default outside fractional exclusive minimum",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "count": { "type": "integer", "exclusiveMinimum": -2.5, "default": -3 }
+                }
+            }
+        }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "large integer default on exclusive maximum boundary",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "count": {
+                        "type": "integer",
+                        "exclusiveMaximum": 9_007_199_254_740_992_i64,
+                        "default": 9_007_199_254_740_992_i64
                     }
                 }
             }
