@@ -963,3 +963,16 @@ live session, ambiguous duplicate candidates, and route collisions reject the
 announcement before any session, route, persisted record, or known-child state
 mutates. A rolled-back promotion removes the newly added known-child wire
 marker so the restored top-level session remains listable in the same process.
+
+## Update (2027-01-01, ticket #1600 gate R3): recipient-routed session messages
+
+`session_message` and `session_message_chunk` updates carrying a
+`recipientSessionId` are routed by recipient when the outer session is their
+parent: a recipient matching a live generation-current direct child moves the
+message into that child's transcript and never appends it to the parent. A
+message whose recipient is the sender's parent stays on the child sender; a
+recipient equal to the outer wire stays outer. Unknown, malformed, lost,
+ambiguous, or non-child recipients are ignored fail-closed rather than leaking
+into the parent transcript. A `session_message_chunk` without a recipient
+routes to a unique direct child already holding its `messageId` when the outer
+transcript does not, covering recipient-inherited chunks.

@@ -153,7 +153,7 @@ async fn subagent_update_registers_child_and_routes_child_updates_to_child_trans
             .messages
             .iter()
             .any(|message| message.text().contains("investigate it")),
-        "parent-to-child session_message routes to the child: {:?}",
+        "child-scoped parent-to-child session_message routes to the child: {:?}",
         child.messages
     );
     assert!(
@@ -2799,5 +2799,212 @@ fn promotion_rejects_multiple_non_child_sessions_sharing_wire_id() {
         transcript.runs.is_empty(),
         "no ambiguous candidate is promoted: {:?}",
         transcript.runs
+    );
+}
+
+#[tokio::test]
+async fn parent_emitted_messages_route_to_child_recipient_without_parent_leak() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    let child_dir = fake.dir().join("child");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&child_dir).unwrap();
+    let project_s = project.to_string_lossy().into_owned();
+    let child_s = child_dir.to_string_lossy().into_owned();
+    let args = vec![
+        "--fixed-session-id".to_string(),
+        "parent-wire".to_string(),
+        "--prompt-update".to_string(),
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child_1",
+            "title": "Recipient child",
+            "cwd": child_s,
+            "capabilities": { "cancel": {} },
+            "state": { "state": "running" }
+        })
+        .to_string(),
+        "--prompt-update".to_string(),
+        json!({
+            "sessionUpdate": "session_message",
+            "messageId": "msg_parent_to_child",
+            "senderSessionId": "parent-wire",
+            "recipientSessionId": "child_1",
+            "content": [{ "type": "text", "text": "from parent" }]
+        })
+        .to_string(),
+        "--prompt-update".to_string(),
+        json!({
+            "sessionUpdate": "session_message_chunk",
+            "messageId": "msg_parent_to_child",
+            "senderSessionId": "parent-wire",
+            "recipientSessionId": "child_1",
+            "content": { "type": "text", "text": " plus chunk" }
+        })
+        .to_string(),
+        "--prompt-update".to_string(),
+        json!({
+            "sessionUpdate": "session_message_chunk",
+            "messageId": "msg_parent_to_child",
+            "content": { "type": "text", "text": " tail" }
+        })
+        .to_string(),
+        "--prompt-update".to_string(),
+        json!({
+            "sessionUpdate": "session_message",
+            "messageId": "msg_wrong_recipient",
+            "senderSessionId": "parent-wire",
+            "recipientSessionId": "unknown-session",
+            "content": [{ "type": "text", "text": "wrong recipient must not leak" }]
+        })
+        .to_string(),
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let parent = create_session(&client, &project_s).await;
+    assert_eq!(parent, "parent-wire");
+    run_prompt(&client, &parent).await;
+
+    let parent_transcript = client.transcript(&parent).await.unwrap();
+    assert_eq!(parent_transcript.runs.len(), 1);
+    let run = &parent_transcript.runs[0];
+    assert_eq!(run.run_id, "child_1");
+    assert_eq!(run.child_id.as_deref(), Some("child_1"));
+    assert_eq!(run.status, RunStatus::Running);
+    assert!(
+        run.activity.is_some(),
+        "routed parent-to-child traffic keeps the child run active: {run:?}"
+    );
+    for leaked in [
+        "from parent",
+        "plus chunk",
+        "tail",
+        "wrong recipient must not leak",
+    ] {
+        assert!(
+            !parent_transcript
+                .messages
+                .iter()
+                .any(|message| message.text().contains(leaked)),
+            "parent-emitted message {leaked:?} must not append to the parent: {:?}",
+            parent_transcript.messages
+        );
+    }
+
+    let child_transcript = client.transcript("child_1").await.unwrap();
+    assert!(
+        child_transcript
+            .messages
+            .iter()
+            .any(|message| message.text() == "from parent plus chunk tail"),
+        "parent-emitted message and recipient-routed/inherited chunks belong to the child: {:?}",
+        child_transcript.messages
+    );
+    assert!(
+        !child_transcript
+            .messages
+            .iter()
+            .any(|message| message.text().contains("wrong recipient must not leak")),
+        "an unknown recipient leaks into no transcript: {:?}",
+        child_transcript.messages
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn child_terminal_requests_use_child_root_set_and_confirm_outside_cwd() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    let child_dir = fake.dir().join("child-tree");
+    let extra_dir = fake.dir().join("extra-tree");
+    let outside = fake.dir().join("outside-tree");
+    for dir in [&project, &child_dir, &extra_dir, &outside] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let project_s = project.to_string_lossy().into_owned();
+    let child_s = child_dir.to_string_lossy().into_owned();
+    let extra_s = extra_dir.to_string_lossy().into_owned();
+    let terminal_create = |cwd: &str| {
+        client_request(
+            "terminal/create",
+            child_session_params(json!({
+                "command": "printf",
+                "args": ["%s", "child-terminal"],
+                "cwd": cwd
+            })),
+        )
+    };
+    let args = vec![
+        "--session-capability".to_string(),
+        "list".to_string(),
+        "--client-request-trigger".to_string(),
+        "session/list".to_string(),
+        "--client-request-session".to_string(),
+        "child_1".to_string(),
+        "--client-request".to_string(),
+        terminal_create(&child_s),
+        "--client-request".to_string(),
+        terminal_create(&extra_s),
+        "--client-request".to_string(),
+        terminal_create(&outside.to_string_lossy()),
+        "--client-request".to_string(),
+        terminal_create(&outside.to_string_lossy()),
+        "--prompt-update".to_string(),
+        announcement("child_1", &child_s, &[&extra_s]),
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let parent = create_session(&client, &project_s).await;
+    run_prompt(&client, &parent).await;
+    client
+        .list_sessions(SessionListQuery {
+            parent: ParentFilter::Any,
+            directory: None,
+            limit: None,
+        })
+        .await
+        .expect("list sessions");
+
+    let allowed = fake.wait_for_client_responses(2).await;
+    for (index, response) in allowed.iter().enumerate() {
+        assert!(
+            response["result"]["terminalId"].as_str().is_some(),
+            "child-root and additional-directory terminal {index} runs without confirmation: {response:?}"
+        );
+    }
+
+    let pending = wait_until("out-of-root child terminal confirmation", || async {
+        let list = client.list_permissions(Some(&project_s)).await.unwrap();
+        (!list.is_empty()).then_some(list)
+    })
+    .await;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].session_id.as_deref(), Some("child_1"));
+    assert_eq!(pending[0].decision, PermissionDecision::Explicit);
+    let first_id = pending[0].request_id.clone();
+    client
+        .reply_permission("child_1", &first_id, "reject", None)
+        .await
+        .expect("reject outside child cwd");
+    let rejected = fake.wait_for_client_responses(3).await;
+    assert!(
+        rejected[2].get("error").is_some(),
+        "rejected out-of-root child terminal fails: {rejected:?}"
+    );
+
+    let pending = wait_until("second out-of-root child terminal confirmation", || async {
+        let list = client.list_permissions(Some(&project_s)).await.unwrap();
+        list.into_iter()
+            .find(|request| request.request_id != first_id)
+            .map(|request| vec![request])
+    })
+    .await;
+    assert_eq!(pending[0].session_id.as_deref(), Some("child_1"));
+    client
+        .reply_permission("child_1", &pending[0].request_id, "once", None)
+        .await
+        .expect("approve outside child cwd");
+    let approved = fake.wait_for_client_responses(4).await;
+    assert!(
+        approved[3]["result"]["terminalId"].as_str().is_some(),
+        "approved outside child cwd creates a terminal: {approved:?}"
     );
 }
