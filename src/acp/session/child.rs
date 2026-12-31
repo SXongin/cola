@@ -457,6 +457,58 @@ impl AcpSessionStore {
         Ok(ChildEvidence::Unfinished)
     }
 
+    fn reset_parent_after_failed_load(
+        state: &mut StoreState,
+        session_id: &str,
+        generation: u64,
+        descendant_set: &HashSet<String>,
+    ) {
+        state.routes.retain(|(route_generation, _), neutral| {
+            !(*route_generation == generation && neutral == session_id) && !descendant_set.contains(neutral)
+        });
+        Self::clear_children_state(state, session_id);
+        if let Some(session) = state.sessions.get_mut(session_id) {
+            session.loading = false;
+            session.reset_transcript();
+            session.generation = 0;
+            session.status = SessionStatus::Idle;
+            session.active_turn = None;
+            session.cancel_tx = None;
+            session.restored = true;
+        }
+    }
+
+    fn reset_parent_after_failed_detach(
+        state: &mut StoreState,
+        session_id: &str,
+        generation: u64,
+        descendant_set: &HashSet<String>,
+    ) {
+        state.routes.retain(|(route_generation, _), neutral| {
+            !(*route_generation == generation && neutral == session_id) && !descendant_set.contains(neutral)
+        });
+        Self::clear_children_state(state, session_id);
+        if let Some(session) = state.sessions.get_mut(session_id) {
+            session.generation = 0;
+            session.status = SessionStatus::Idle;
+            session.loading = false;
+            session.active_turn = None;
+            session.cancel_tx = None;
+            session.active_assistant = None;
+            session.active_external_user = None;
+        }
+    }
+
+    fn clear_known_child_wires(state: &mut StoreState, descendants: &[String]) {
+        let wires: Vec<String> = descendants
+            .iter()
+            .filter_map(|id| state.sessions.get(id).map(|session| session.wire_id.clone()))
+            .collect();
+        for wire in wires {
+            state.known_child_wires.remove(&wire);
+        }
+    }
+
     pub(crate) fn fail_load(&self, session_id: &str, generation: u64) -> BridgeResult<()> {
         let mut state = self.state.lock().expect("acp sessions");
         let generation_matches = state
@@ -475,10 +527,14 @@ impl AcpSessionStore {
         for id in &descendant_set {
             persisted.remove(&self.client_id, id);
         }
-        if !descendant_set.is_empty() {
-            self.persist_records(&persisted)?;
+        if !descendant_set.is_empty()
+            && let Err(error) = self.persist_records(&persisted)
+        {
+            Self::reset_parent_after_failed_load(&mut state, session_id, generation, &descendant_set);
+            return Err(error);
         }
         if !descendant_set.is_empty() {
+            Self::clear_known_child_wires(&mut state, &descendants);
             state.sessions.retain(|id, _| !descendant_set.contains(id));
             state
                 .routes
@@ -518,10 +574,14 @@ impl AcpSessionStore {
         for id in &descendant_set {
             persisted.remove(&self.client_id, id);
         }
-        if !descendant_set.is_empty() {
-            self.persist_records(&persisted)?;
+        if !descendant_set.is_empty()
+            && let Err(error) = self.persist_records(&persisted)
+        {
+            Self::reset_parent_after_failed_detach(&mut state, session_id, generation, &descendant_set);
+            return Err(error);
         }
         if !descendant_set.is_empty() {
+            Self::clear_known_child_wires(&mut state, &descendants);
             state.sessions.retain(|id, _| !descendant_set.contains(id));
             state
                 .routes
@@ -580,6 +640,11 @@ impl AcpSessionStore {
         state
             .routes
             .retain(|_, neutral| !id_set.contains(neutral.as_str()));
+        for session in &sessions {
+            if session.child.is_some() {
+                state.known_child_wires.remove(&session.wire_id);
+            }
+        }
         state.persisted = persisted;
         Ok(RemovedAcpSession {
             sessions,
@@ -599,6 +664,9 @@ impl AcpSessionStore {
         self.persist_records(&persisted)?;
         for session in removed.sessions {
             let id = session.id.clone();
+            if session.child.is_some() {
+                state.known_child_wires.insert(session.wire_id.clone());
+            }
             state.sessions.insert(id, session);
         }
         for (key, neutral) in removed.routes {
@@ -628,6 +696,7 @@ impl AcpSessionStore {
         persisted.insert(&self.client_id, session_id, record);
         self.persist_records(&persisted)?;
         if !descendant_set.is_empty() {
+            Self::clear_known_child_wires(&mut state, &descendants);
             state.sessions.retain(|id, _| !descendant_set.contains(id));
             state
                 .routes
@@ -677,11 +746,11 @@ impl AcpSessionStore {
         if child_wire == parent_wire {
             return no_child_update();
         }
-        state.known_child_wires.insert(child_wire.to_string());
         let historical = session_loading(state, parent_neutral);
         let Some((child_id, created)) = resolve_child(state, parent_neutral, generation, child_wire) else {
             return no_child_update();
         };
+        state.known_child_wires.insert(child_wire.to_string());
         let stamp = advance_clock(state);
         let old_generation = state.sessions.get(&child_id).map(|session| session.generation);
         let old_persisted = state.persisted.get(client_id, &child_id).cloned();

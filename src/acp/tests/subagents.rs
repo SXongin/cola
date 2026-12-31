@@ -10,7 +10,9 @@ use crate::backend::types::{
     CreateSessionInput, Location, ParentFilter, PermissionDecision, SessionConfigOptionValue,
     SessionListQuery, SessionStatus,
 };
-use crate::backend::{AgentCapabilities, Backend, ChildAgentMode, ChildEvidence, Part, RunStatus, TokenCost};
+use crate::backend::{
+    AgentCapabilities, Backend, ChildAgentMode, ChildEvidence, Part, RunStatus, ServerLifecycle, TokenCost,
+};
 use crate::config::ThreadOrigin;
 
 use super::agent::{FakeAcpAgent, config_with_args, update};
@@ -1307,9 +1309,19 @@ fn injected_persist_failure_keeps_failed_load_and_detach_transactional() {
         error.to_string().contains("injected persistence failure"),
         "{error}"
     );
+    assert_eq!(
+        store.generation(&parent),
+        Some(0),
+        "failed cleanup rolls the parent out of its transient live generation"
+    );
+    assert!(store.is_restored(&parent));
     assert!(
-        store.neutral_for_wire(2, "child_1").is_some(),
-        "failed cleanup leaves child untouched in memory"
+        store.neutral_for_wire(2, "parent-wire").is_none(),
+        "failed cleanup removes the parent route so restore retries"
+    );
+    assert!(
+        store.neutral_for_wire(2, "child_1").is_none(),
+        "failed cleanup removes child routes"
     );
     assert!(store.contains("child_1"));
     drop(store);
@@ -1322,7 +1334,8 @@ fn injected_persist_failure_keeps_failed_load_and_detach_transactional() {
     );
     drop(reopened);
 
-    // detach persist failure surfaces error and leaves memory/disk unchanged.
+    // detach persist failure surfaces error and leaves memory/disk unchanged,
+    // but the locally closed session must no longer look live.
     let (_dir, path, store) = open_sidecar();
     let parent = store
         .insert("parent-wire".into(), "/work".into(), 1, 1)
@@ -1336,9 +1349,10 @@ fn injected_persist_failure_keeps_failed_load_and_detach_transactional() {
         error.to_string().contains("injected persistence failure"),
         "{error}"
     );
-    assert!(store.neutral_for_wire(1, "child_1").is_some());
+    assert_eq!(store.generation(&parent), Some(0));
+    assert!(store.neutral_for_wire(1, "parent-wire").is_none());
+    assert!(store.neutral_for_wire(1, "child_1").is_none());
     assert!(store.contains("child_1"));
-    assert_eq!(store.generation(&parent), Some(1));
     drop(store);
     let reopened = AcpSessionStore::open(path, "acp").expect("reopen after detach failure");
     assert_eq!(
@@ -1403,4 +1417,236 @@ fn stale_generation_fail_load_does_not_delete_live_children() {
     assert!(store.contains("child_live"));
     assert!(store.neutral_for_wire(2, "child_live").is_some());
     assert_eq!(store.generation(&parent), Some(2));
+}
+
+#[test]
+fn same_process_child_cleanup_releases_wire_id_for_top_level_reuse() {
+    // delete parent
+    let store = AcpSessionStore::new();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_1");
+    let removed = store.prepare_remove(&parent).expect("delete parent");
+    drop(removed);
+    let adopted = store
+        .upsert_listed(
+            ListedAcpSession {
+                wire_id: "child_1".into(),
+                cwd: "/work".into(),
+                title: Some("Top level after delete".into()),
+                updated_ms: Some(10),
+            },
+            1,
+        )
+        .expect("list after delete")
+        .expect("delete clears known-child restriction");
+    assert_eq!(store.session_info(&adopted).unwrap().parent_id, None);
+
+    // detach
+    let store = AcpSessionStore::new();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_1");
+    store.mark_detached(&parent, 1).expect("detach");
+    assert!(
+        store
+            .upsert_listed(
+                ListedAcpSession {
+                    wire_id: "child_1".into(),
+                    cwd: "/work".into(),
+                    title: None,
+                    updated_ms: Some(11),
+                },
+                1,
+            )
+            .expect("list after detach")
+            .is_some(),
+        "detach clears known-child restriction"
+    );
+
+    // failed load cleanup
+    let store = AcpSessionStore::new();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_1");
+    store.begin_load(&parent, 2);
+    store.fail_load(&parent, 2).expect("failed load cleanup");
+    assert!(
+        store
+            .upsert_listed(
+                ListedAcpSession {
+                    wire_id: "child_1".into(),
+                    cwd: "/work".into(),
+                    title: None,
+                    updated_ms: Some(12),
+                },
+                2,
+            )
+            .expect("list after failed load")
+            .is_some(),
+        "failed load cleanup clears known-child restriction"
+    );
+
+    // parent loss
+    let store = AcpSessionStore::new();
+    let parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    announce_running_child(&store, 1, "child_1");
+    store.mark_lost(&parent, "lost").expect("mark lost");
+    assert!(
+        store
+            .upsert_listed(
+                ListedAcpSession {
+                    wire_id: "child_1".into(),
+                    cwd: "/work".into(),
+                    title: None,
+                    updated_ms: Some(13),
+                },
+                1,
+            )
+            .expect("list after loss")
+            .is_some(),
+        "loss cleanup clears known-child restriction"
+    );
+}
+
+#[test]
+fn stray_subagent_update_colliding_with_top_level_session_does_not_poison_listing() {
+    let store = AcpSessionStore::new();
+    let _parent = store
+        .insert("parent-wire".into(), "/work".into(), 1, 1)
+        .expect("insert parent");
+    let victim = store
+        .insert("victim-wire".into(), "/victim".into(), 1, 1)
+        .expect("insert top-level victim");
+    store_update_gen(
+        &store,
+        1,
+        "parent-wire",
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "victim-wire",
+            "state": { "state": "running" }
+        }),
+    );
+    let listed = store
+        .upsert_listed(
+            ListedAcpSession {
+                wire_id: "victim-wire".into(),
+                cwd: "/victim".into(),
+                title: Some("Still top level".into()),
+                updated_ms: Some(20),
+            },
+            1,
+        )
+        .expect("list top-level colliding wire id")
+        .expect("stray child update does not poison an existing top-level session");
+    assert_eq!(listed, victim);
+    assert_eq!(store.session_info(&victim).unwrap().parent_id, None);
+}
+
+#[tokio::test]
+async fn failed_load_persist_failure_is_not_live_and_retries_load_before_prompt() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    let child_dir = fake.dir().join("child");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&child_dir).unwrap();
+    let project_s = project.to_string_lossy().into_owned();
+    let child_s = child_dir.to_string_lossy().into_owned();
+    let args = vec![
+        "--load-session".to_string(),
+        "--fail-method".to_string(),
+        "session/load".to_string(),
+        "--fail-method-times".to_string(),
+        "1".to_string(),
+        "--prompt-update".to_string(),
+        announcement("child_1", &child_s, &[]),
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let parent = create_session(&client, &project_s).await;
+    run_prompt(&client, &parent).await;
+    assert_eq!(
+        fake.requests()
+            .into_iter()
+            .filter(|(method, _)| method == "session/prompt")
+            .count(),
+        1
+    );
+    assert_eq!(
+        client.restart_server().await.expect("restart"),
+        crate::backend::RestartOutcome::Restarted
+    );
+    client.sessions.set_persist_failure(true);
+    let error = client
+        .transcript(&parent)
+        .await
+        .expect_err("failed load with persist failure surfaces error");
+    let message = error.to_string();
+    assert!(message.contains("session/load failed"), "{message}");
+    assert!(
+        message.contains("injected persistence failure"),
+        "cleanup failure is surfaced: {message}"
+    );
+    assert_eq!(
+        client.sessions.generation(&parent),
+        Some(0),
+        "parent is rolled out of the transient loading generation"
+    );
+    assert!(client.sessions.is_restored(&parent));
+    assert!(client.sessions.neutral_for_wire(2, "parent-wire").is_none());
+    assert_eq!(
+        fake.requests()
+            .into_iter()
+            .filter(|(method, _)| method == "session/prompt")
+            .count(),
+        1,
+        "no session/prompt is sent for a never-loaded session"
+    );
+
+    client.sessions.set_persist_failure(false);
+    client
+        .prompt(
+            &parent,
+            "after recovery",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_after_recovery"),
+        )
+        .await
+        .expect("prompt retries session/load first");
+    wait_until("recovered child running", || async {
+        client
+            .transcript(&parent)
+            .await
+            .ok()
+            .and_then(|transcript| transcript.runs.into_iter().next())
+            .is_some_and(|run| run.status == RunStatus::Running)
+            .then_some(())
+    })
+    .await;
+    let methods: Vec<String> = fake.requests().into_iter().map(|(method, _)| method).collect();
+    let loads: Vec<usize> = methods
+        .iter()
+        .enumerate()
+        .filter_map(|(index, method)| (method == "session/load").then_some(index))
+        .collect();
+    let prompts: Vec<usize> = methods
+        .iter()
+        .enumerate()
+        .filter_map(|(index, method)| (method == "session/prompt").then_some(index))
+        .collect();
+    assert_eq!(loads.len(), 2, "failed load is retried: {methods:?}");
+    assert_eq!(prompts.len(), 2, "prompt only after restore: {methods:?}");
+    assert!(
+        loads[1] < prompts[1],
+        "the retried session/load precedes the post-recovery prompt: {methods:?}"
+    );
 }
