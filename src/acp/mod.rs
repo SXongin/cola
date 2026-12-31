@@ -2,6 +2,7 @@
 //! one lazily spawned ACP v1 agent process per active client, JSON-RPC over
 //! stdio, and process-level diagnostics/restart.
 
+pub(crate) mod auth;
 pub(crate) mod client;
 mod command;
 mod compaction;
@@ -12,6 +13,7 @@ mod host;
 mod listed;
 mod paths;
 mod plan;
+mod prompt;
 mod request;
 mod safe_fs;
 mod session;

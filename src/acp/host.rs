@@ -17,6 +17,7 @@ use crate::backend::types::{
 };
 use crate::error::BridgeError;
 
+use super::auth::AcpAuth;
 use super::elicitation::{self, ElicitationKind, ElicitationScope, FormSchema};
 use super::paths::RootSet;
 use super::session::AcpSessionStore;
@@ -64,13 +65,24 @@ enum ElicitationRoute {
         scope: RequestScope,
         session_id: Option<String>,
         wire_session_id: Option<String>,
+        directory: Option<String>,
     },
+}
+
+struct RoutedElicitation {
+    parsed: elicitation::ParsedElicitation,
+    scope: RequestScope,
+    session_id: Option<String>,
+    wire_session_id: Option<String>,
+    directory: Option<String>,
 }
 
 struct PendingElicitation {
     request: QuestionRequest,
     form: Option<FormSchema>,
     elicitation_id: Option<String>,
+    directory: Option<String>,
+    auth_request_id: Option<String>,
     responder: oneshot::Sender<ElicitationAnswer>,
     delivery: ResponseDelivery,
 }
@@ -219,6 +231,7 @@ pub(crate) struct AcpHost {
     /// Chat that started the operation. Shared with the client's request
     /// starts.
     request_origins: RequestOrigins,
+    auth: Arc<AcpAuth>,
     terminals: HostTerminals,
     /// Optional test seam: pauses one permission step deterministically —
     /// either a reply/close after the pending entry is removed and before its
@@ -230,14 +243,21 @@ pub(crate) struct AcpHost {
 impl AcpHost {
     #[allow(dead_code)]
     pub(crate) fn with_nonce(sessions: Arc<AcpSessionStore>, generation: u64, nonce: &str) -> Self {
-        Self::with_nonce_and_origins(sessions, generation, nonce, Default::default())
+        Self::with_nonce_and_origins_and_auth(
+            sessions,
+            generation,
+            nonce,
+            Default::default(),
+            Arc::new(AcpAuth::new(nonce, generation)),
+        )
     }
 
-    pub(crate) fn with_nonce_and_origins(
+    pub(crate) fn with_nonce_and_origins_and_auth(
         sessions: Arc<AcpSessionStore>,
         generation: u64,
         nonce: &str,
         request_origins: RequestOrigins,
+        auth: Arc<AcpAuth>,
     ) -> Self {
         Self {
             sessions,
@@ -249,6 +269,7 @@ impl AcpHost {
             next_elicitation: AtomicU64::new(0),
             elicitations: Mutex::new(Elicitations::default()),
             request_origins,
+            auth,
             terminals: HostTerminals::new(generation),
             permission_gate: Mutex::new(None),
         }
@@ -320,6 +341,7 @@ impl AcpHost {
                         scope: RequestScope::Session,
                         session_id: Some(neutral),
                         wire_session_id: Some(wire_id),
+                        directory: None,
                     }),
                     None => Err(RpcError::invalid_params(format!(
                         "unknown ACP session `{wire_id}`"
@@ -327,16 +349,41 @@ impl AcpHost {
                 }
             }
             ElicitationScope::Request(request_id) => {
-                let neutral = arrival.origin_session.clone().or_else(|| {
-                    request_id
-                        .as_deref()
-                        .and_then(|id| self.request_origins.lookup(id))
-                });
-                Ok(ElicitationRoute::Resolved {
-                    scope: RequestScope::Request,
-                    session_id: neutral,
-                    wire_session_id: None,
-                })
+                let origin = request_id
+                    .as_deref()
+                    .and_then(|id| self.request_origins.lookup_origin(id));
+                let neutral = arrival
+                    .origin_session
+                    .clone()
+                    .filter(|session| !session.is_empty())
+                    .or_else(|| origin.as_ref().and_then(|info| info.session_id.clone()));
+                let directory = arrival
+                    .origin_directory
+                    .clone()
+                    .filter(|directory| !directory.is_empty())
+                    .or_else(|| origin.as_ref().and_then(|info| info.directory.clone()));
+                if let Some(neutral) = neutral {
+                    Ok(ElicitationRoute::Resolved {
+                        scope: RequestScope::Request,
+                        session_id: Some(neutral),
+                        wire_session_id: None,
+                        directory,
+                    })
+                } else if let Some(directory) = directory {
+                    Ok(ElicitationRoute::Resolved {
+                        scope: RequestScope::Directory,
+                        session_id: None,
+                        wire_session_id: None,
+                        directory: Some(directory),
+                    })
+                } else {
+                    Ok(ElicitationRoute::Resolved {
+                        scope: RequestScope::Request,
+                        session_id: None,
+                        wire_session_id: None,
+                        directory: None,
+                    })
+                }
             }
         }
     }
@@ -347,15 +394,7 @@ impl AcpHost {
         &self,
         params: &Value,
         arrival: &RequestArrival,
-    ) -> Result<
-        (
-            elicitation::ParsedElicitation,
-            RequestScope,
-            Option<String>,
-            Option<String>,
-        ),
-        StartedElicitation,
-    > {
+    ) -> Result<RoutedElicitation, StartedElicitation> {
         if self.elicitations.lock().expect("acp elicitations").closed {
             self.release_url_arrival(arrival);
             return Err(StartedElicitation::Immediate(Err(RpcError::failed(
@@ -369,23 +408,85 @@ impl AcpHost {
                 return Err(StartedElicitation::Immediate(Err(error)));
             }
         };
-        let (scope, session_id, wire_session_id) = match self.route_elicitation(parsed.scope.clone(), arrival)
+        if let ElicitationKind::Url { url, .. } = &parsed.mode
+            && let Some(auth_request_id) = arrival.origin_auth_request_id.as_deref()
         {
-            Ok(ElicitationRoute::Cancelled) => {
+            if crate::acp::auth::is_loopback_url(url) {
                 self.release_url_arrival(arrival);
+                self.auth
+                    .record_loopback(auth_request_id, url.clone(), Some(parsed.message.clone()));
                 return Err(StartedElicitation::Immediate(Ok(json!({ "action": "cancel" }))));
             }
-            Ok(ElicitationRoute::Resolved {
-                scope,
-                session_id,
-                wire_session_id,
-            }) => (scope, session_id, wire_session_id),
-            Err(error) => {
-                self.release_url_arrival(arrival);
-                return Err(StartedElicitation::Immediate(Err(error)));
+            self.auth.record_url_instructions(
+                auth_request_id,
+                Some(parsed.message.clone()),
+                Some(url.clone()),
+            );
+        }
+        let (scope, session_id, wire_session_id, directory) =
+            match self.route_elicitation(parsed.scope.clone(), arrival) {
+                Ok(ElicitationRoute::Cancelled) => {
+                    self.release_url_arrival(arrival);
+                    return Err(StartedElicitation::Immediate(Ok(json!({ "action": "cancel" }))));
+                }
+                Ok(ElicitationRoute::Resolved {
+                    scope,
+                    session_id,
+                    wire_session_id,
+                    directory,
+                }) => (scope, session_id, wire_session_id, directory),
+                Err(error) => {
+                    self.release_url_arrival(arrival);
+                    return Err(StartedElicitation::Immediate(Err(error)));
+                }
+            };
+        Ok(RoutedElicitation {
+            parsed,
+            scope,
+            session_id,
+            wire_session_id,
+            directory,
+        })
+    }
+
+    fn build_elicitation_request(
+        &self,
+        routed: RoutedElicitation,
+        request_id: String,
+    ) -> (QuestionRequest, Option<FormSchema>, Option<String>) {
+        let RoutedElicitation {
+            parsed,
+            scope,
+            session_id,
+            directory: _,
+            wire_session_id: _,
+        } = routed;
+        let (questions, form, url, elicitation_id, uncollectable) = match parsed.mode {
+            ElicitationKind::Form(schema) => {
+                let questions = schema.fields.iter().map(|field| field.info.clone()).collect();
+                (questions, Some(schema), None, None, None)
+            }
+            ElicitationKind::Url { elicitation_id, url } => {
+                (Vec::new(), None, Some(url), Some(elicitation_id), None)
             }
         };
-        Ok((parsed, scope, session_id, wire_session_id))
+        let request = if scope == RequestScope::Directory {
+            QuestionRequest::directory_scoped(request_id, parsed.message, questions, url, uncollectable)
+        } else {
+            QuestionRequest {
+                id: request_id,
+                session_id: session_id.unwrap_or_default(),
+                title: parsed.message,
+                questions,
+                uncollectable,
+                scope,
+                server: None,
+                message: None,
+                url,
+                supports_cancel: true,
+            }
+        };
+        (request, form, elicitation_id)
     }
 
     fn validate_url_card(
@@ -420,34 +521,16 @@ impl AcpHost {
         arrival: &RequestArrival,
         delivery: ResponseDelivery,
     ) -> StartedElicitation {
-        let (parsed, scope, session_id, wire_session_id) =
-            match self.validate_and_route_elicitation(params, arrival) {
-                Ok(routed) => routed,
-                Err(started) => return started,
-            };
-        let (questions, form, url, elicitation_id, uncollectable) = match parsed.mode {
-            ElicitationKind::Form(schema) => {
-                let questions = schema.fields.iter().map(|field| field.info.clone()).collect();
-                (questions, Some(schema), None, None, None)
-            }
-            ElicitationKind::Url { elicitation_id, url } => {
-                (Vec::new(), None, Some(url), Some(elicitation_id), None)
-            }
+        let routed = match self.validate_and_route_elicitation(params, arrival) {
+            Ok(routed) => routed,
+            Err(started) => return started,
         };
+        let session_id = routed.session_id.clone();
+        let wire_session_id = routed.wire_session_id.clone();
+        let directory = routed.directory.clone();
         let sequence = self.next_elicitation.fetch_add(1, Ordering::SeqCst) + 1;
         let request_id = format!("acp-elicitation-{}-{}-{sequence}", self.nonce, self.generation);
-        let request = QuestionRequest {
-            id: request_id.clone(),
-            session_id: session_id.clone().unwrap_or_default(),
-            title: parsed.message,
-            questions,
-            uncollectable,
-            scope,
-            server: None,
-            message: None,
-            url,
-            supports_cancel: true,
-        };
+        let (request, form, elicitation_id) = self.build_elicitation_request(routed, request_id.clone());
         if let Err(started) = self.validate_url_card(&request, session_id.as_deref(), arrival) {
             return started;
         }
@@ -509,6 +592,8 @@ impl AcpHost {
                         request,
                         form,
                         elicitation_id,
+                        directory,
+                        auth_request_id: arrival.origin_auth_request_id.clone(),
                         responder: reply,
                         delivery: delivery.take().expect("elicitation delivery available"),
                     },
@@ -528,22 +613,28 @@ impl AcpHost {
     /// through any listed directory so the Host main conversation can receive
     /// it).
     pub(crate) fn list_questions(&self, directory: Option<&str>) -> Vec<QuestionRequest> {
-        let requests: Vec<QuestionRequest> = self
+        let pending: Vec<(QuestionRequest, Option<String>)> = self
             .elicitations
             .lock()
             .expect("acp elicitations")
             .pending
             .values()
-            .map(|pending| pending.request.clone())
+            .map(|pending| (pending.request.clone(), pending.directory.clone()))
             .collect();
         let Some(directory) = directory else {
-            return requests;
+            return pending.into_iter().map(|(request, _)| request).collect();
         };
-        requests
+        pending
             .into_iter()
-            .filter(|request| {
+            .filter(|(request, pending_directory)| {
                 if request.session_id.is_empty() {
-                    request.scope == RequestScope::Request
+                    if request.is_directory() {
+                        pending_directory
+                            .as_deref()
+                            .is_some_and(|pending_dir| directories_match(pending_dir, directory))
+                    } else {
+                        request.scope == RequestScope::Request
+                    }
                 } else {
                     match self.sessions.session_info(&request.session_id) {
                         Some(info) => directories_match(&info.directory, directory),
@@ -554,7 +645,38 @@ impl AcpHost {
                     }
                 }
             })
+            .map(|(request, _)| request)
             .collect()
+    }
+
+    /// Cancel every pending elicitation tied to one `authenticate` request
+    /// (best effort), replying ACP's `cancel` action.
+    pub(crate) async fn cancel_auth_elicitations(&self, auth_request_id: &str) -> usize {
+        let drained: Vec<(String, PendingElicitation)> = {
+            let mut state = self.elicitations.lock().expect("acp elicitations");
+            let ids: Vec<String> = state
+                .pending
+                .iter()
+                .filter(|(_, pending)| pending.auth_request_id.as_deref() == Some(auth_request_id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut drained = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(pending) = state.pending.remove(&id) {
+                    if let Some(elicitation_id) = &pending.elicitation_id {
+                        state.outstanding_urls.remove(elicitation_id);
+                    }
+                    drained.push((id, pending));
+                }
+            }
+            drained
+        };
+        let count = drained.len();
+        for (request_id, pending) in drained {
+            let _ = pending.responder.send(ElicitationAnswer::Cancel);
+            let _ = await_elicitation_delivery(&request_id, pending.delivery).await;
+        }
+        count
     }
 
     pub(crate) async fn reply_question(
@@ -803,10 +925,12 @@ impl AcpHost {
                 Some(Value::Number(id)) => Some(id.to_string()),
                 _ => None,
             };
-            let origin_session = request_id.and_then(|id| self.request_origins.lookup(&id));
+            let origin = request_id.and_then(|id| self.request_origins.lookup_origin(&id));
             return RequestArrival {
                 epoch: self.cancel_clock.load(Ordering::SeqCst),
-                origin_session,
+                origin_session: origin.as_ref().and_then(|info| info.session_id.clone()),
+                origin_directory: origin.as_ref().and_then(|info| info.directory.clone()),
+                origin_auth_request_id: origin.and_then(|info| info.auth_request_id),
                 url_arrival,
             };
         }
@@ -816,6 +940,8 @@ impl AcpHost {
         RequestArrival {
             epoch: self.cancel_clock.load(Ordering::SeqCst),
             origin_session: None,
+            origin_directory: None,
+            origin_auth_request_id: None,
             url_arrival: None,
         }
     }
@@ -1738,7 +1864,7 @@ fn parse_permission_options(value: Option<&Value>) -> Result<Vec<PermissionOptio
     Ok(options)
 }
 
-fn directories_match(left: &str, right: &str) -> bool {
+pub(crate) fn directories_match(left: &str, right: &str) -> bool {
     if crate::bridge::session::same_directory(left, right) {
         return true;
     }

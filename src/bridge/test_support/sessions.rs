@@ -218,6 +218,9 @@ async fn seed_inline_request(
             )
             .await;
         }
+        PendingRequest::Auth(a) => {
+            let _ = a;
+        }
     }
 }
 

@@ -2478,6 +2478,9 @@ pub(crate) struct RequestsHandle {
     /// Question flow: owns `sent_cards` + the question kind's request/partial
     /// state, polls pending questions, and handles the "question" card action.
     pub(crate) question: Arc<RequestFlow>,
+    /// Auth flow: polls ACP pending auth surfaces and handles the "auth" card
+    /// action (ADR-0147, #1598).
+    pub(crate) auth: Arc<RequestFlow>,
     /// request ids already answered on the permission/question cards. Guards
     /// against double-click races.
     pub(crate) answered_requests: Arc<Mutex<HashSet<String>>>,
@@ -2497,6 +2500,7 @@ impl RequestsHandle {
         match kind {
             InteractionKind::Permission => &self.permission,
             InteractionKind::Question => &self.question,
+            InteractionKind::Auth => &self.auth,
         }
     }
 

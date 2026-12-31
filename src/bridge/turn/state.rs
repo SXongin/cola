@@ -5773,6 +5773,7 @@ pub(super) fn block_of_kind(
     match kind {
         InteractionKind::Permission => matches!(block, InteractionBlock::Permission(_)),
         InteractionKind::Question => matches!(block, InteractionBlock::Question(_)),
+        InteractionKind::Auth => false,
     }
 }
 

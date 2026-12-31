@@ -762,6 +762,7 @@ async fn hung_prompt_times_out_to_failure_card() {
             request: Duration::from_millis(500),
             prompt: Duration::from_millis(80),
             cancel_grace: Duration::from_millis(500),
+            auth: std::time::Duration::from_secs(5),
         },
     )
     .await;
@@ -831,6 +832,7 @@ async fn slash_stop_renders_stopped_card_promptly_when_agent_ignores_cancel() {
             request: Duration::from_millis(500),
             prompt: Duration::from_secs(5),
             cancel_grace: Duration::from_secs(2),
+            auth: std::time::Duration::from_secs(5),
         },
     )
     .await;

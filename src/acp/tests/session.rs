@@ -901,6 +901,7 @@ async fn create_session_times_out_against_live_hung_agent() {
         request: Duration::from_millis(80),
         prompt: Duration::from_millis(80),
         cancel_grace: Duration::from_millis(100),
+        auth: std::time::Duration::from_secs(5),
     });
     let directory = fake.dir().to_string_lossy().into_owned();
     let started = Instant::now();
@@ -940,6 +941,7 @@ async fn prompt_waiter_times_out_and_fails_the_turn_visibly() {
         request: Duration::from_millis(500),
         prompt: Duration::from_millis(80),
         cancel_grace: Duration::from_millis(300),
+        auth: std::time::Duration::from_secs(5),
     });
     let directory = fake.dir().to_string_lossy().into_owned();
     let session_id = create_session(&client, &directory).await;
@@ -1085,6 +1087,7 @@ async fn abandoned_timeout_session_does_not_disturb_shared_process_turns() {
         request: Duration::from_millis(500),
         prompt: Duration::from_millis(80),
         cancel_grace: Duration::from_millis(300),
+        auth: std::time::Duration::from_secs(5),
     });
     let directory = fake.dir().to_string_lossy().into_owned();
     let session_a = create_session(&client, &directory).await;
@@ -1214,6 +1217,7 @@ async fn prompt_timeout_cancels_quarantines_and_ignores_late_updates() {
         request: Duration::from_millis(500),
         prompt: Duration::from_millis(80),
         cancel_grace: Duration::from_millis(500),
+        auth: std::time::Duration::from_secs(5),
     });
     let directory = fake.dir().to_string_lossy().into_owned();
     let session_id = create_session(&client, &directory).await;
@@ -1370,6 +1374,7 @@ async fn stalled_agent_queue_admission_and_stop_notify_are_bounded() {
         request: Duration::from_millis(80),
         prompt: Duration::from_secs(5),
         cancel_grace: Duration::from_millis(100),
+        auth: std::time::Duration::from_secs(5),
     });
     let directory = fake.dir().to_string_lossy().into_owned();
     let session_id = create_session(&client, &directory).await;
@@ -1554,6 +1559,7 @@ async fn stop_marks_turn_cancelled_promptly_and_abandons_when_agent_ignores_canc
         request: Duration::from_millis(500),
         prompt: Duration::from_secs(5),
         cancel_grace: Duration::from_millis(500),
+        auth: std::time::Duration::from_secs(5),
     });
     let directory = fake.dir().to_string_lossy().into_owned();
     let session_a = create_session(&client, &directory).await;
@@ -1674,6 +1680,7 @@ async fn stop_settles_cancelled_turn_when_agent_answers_within_grace() {
         request: Duration::from_millis(500),
         prompt: Duration::from_secs(5),
         cancel_grace: Duration::from_millis(500),
+        auth: std::time::Duration::from_secs(5),
     });
     let directory = fake.dir().to_string_lossy().into_owned();
     let session_id = create_session(&client, &directory).await;
@@ -1738,6 +1745,7 @@ async fn delayed_stop_past_prompt_deadline_settles_cancelled_within_grace() {
             request: Duration::from_millis(500),
             prompt: Duration::from_millis(80),
             cancel_grace: Duration::from_millis(600),
+            auth: std::time::Duration::from_secs(5),
         }),
     );
     let directory = fake.dir().to_string_lossy().into_owned();
@@ -1801,6 +1809,7 @@ async fn delayed_stop_past_prompt_deadline_abandons_when_cancel_is_ignored() {
             request: Duration::from_millis(500),
             prompt: Duration::from_millis(80),
             cancel_grace: Duration::from_millis(250),
+            auth: std::time::Duration::from_secs(5),
         }),
     );
     let directory = fake.dir().to_string_lossy().into_owned();

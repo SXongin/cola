@@ -148,22 +148,48 @@ pub(crate) struct RequestArrival {
     /// request-scoped ACP elicitation whose `requestId` maps to an in-flight
     /// client request.
     pub(crate) origin_session: Option<String>,
+    /// The initiating directory for a directory-scoped operation (a
+    /// `session/new` auth flow with no Session yet).
+    pub(crate) origin_directory: Option<String>,
+    /// The auth request id when this outgoing request is an `authenticate`
+    /// call, so a URL elicitation during auth can be intercepted for loopback
+    /// fallback and instructions.
+    pub(crate) origin_auth_request_id: Option<String>,
     /// The exact URL arrival reservation made by this frame, when its
     /// parameters already validate as a URL elicitation.
     pub(crate) url_arrival: Option<UrlArrival>,
 }
 
-/// One outgoing request's initiating-Session attribution, token-scoped across
-/// every process generation sharing the registry.
+/// The initiating context of one outgoing client request, attributed before
+/// the frame reaches the agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OriginInfo {
+    pub(crate) session_id: Option<String>,
+    pub(crate) directory: Option<String>,
+    pub(crate) auth_request_id: Option<String>,
+}
+
+impl OriginInfo {
+    pub(crate) fn session(session_id: &str) -> Self {
+        Self {
+            session_id: (!session_id.is_empty()).then(|| session_id.to_string()),
+            directory: None,
+            auth_request_id: None,
+        }
+    }
+}
+
+/// One outgoing request's initiating attribution, token-scoped across every
+/// process generation sharing the registry.
 #[derive(Debug, Clone)]
 struct RequestOriginEntry {
-    session_id: String,
+    info: OriginInfo,
     token: u64,
 }
 
-/// Shared map of outgoing client-request id → initiating neutral Session plus
-/// the token allocator. The allocator lives here, not on one process, so a
-/// respawn that restarts request ids at 1 can never reuse an older token.
+/// Shared map of outgoing client-request id → initiating context plus the
+/// token allocator. The allocator lives here, not on one process, so a respawn
+/// that restarts request ids at 1 can never reuse an older token.
 #[derive(Default)]
 pub(crate) struct OriginRegistry {
     entries: Mutex<HashMap<String, RequestOriginEntry>>,
@@ -171,14 +197,13 @@ pub(crate) struct OriginRegistry {
 }
 
 impl OriginRegistry {
-    /// Attribute one outgoing request id to its initiating Session and return
-    /// the guard that clears it when that request handle goes away.
-    pub(crate) fn register(self: &Arc<Self>, request_id: u64, session_id: String) -> RequestOrigin {
+    /// Attribute one outgoing request id to its full initiating context.
+    pub(crate) fn register_origin(self: &Arc<Self>, request_id: u64, info: OriginInfo) -> RequestOrigin {
         let token = self.next_token.fetch_add(1, Ordering::SeqCst) + 1;
         self.entries
             .lock()
             .expect("acp request origins")
-            .insert(request_id.to_string(), RequestOriginEntry { session_id, token });
+            .insert(request_id.to_string(), RequestOriginEntry { info, token });
         RequestOrigin {
             origins: Arc::clone(self),
             id: request_id.to_string(),
@@ -186,12 +211,12 @@ impl OriginRegistry {
         }
     }
 
-    pub(crate) fn lookup(&self, request_id: &str) -> Option<String> {
+    pub(crate) fn lookup_origin(&self, request_id: &str) -> Option<OriginInfo> {
         self.entries
             .lock()
             .expect("acp request origins")
             .get(request_id)
-            .map(|entry| entry.session_id.clone())
+            .map(|entry| entry.info.clone())
     }
 }
 
@@ -504,14 +529,21 @@ impl AcpProcess {
         session_id: &str,
         timeout: Duration,
     ) -> Result<AcpRequest> {
-        self.start_request_inner(
-            method,
-            params,
-            None,
-            Some((origins, session_id.to_string())),
-            timeout,
-        )
-        .await
+        self.start_request_with_origin_info(method, params, origins, OriginInfo::session(session_id), timeout)
+            .await
+    }
+
+    /// Queue one JSON-RPC request with full initiating context.
+    pub(crate) async fn start_request_with_origin_info(
+        &self,
+        method: &str,
+        params: Value,
+        origins: RequestOrigins,
+        info: OriginInfo,
+        timeout: Duration,
+    ) -> Result<AcpRequest> {
+        self.start_request_inner(method, params, None, Some((origins, info)), timeout)
+            .await
     }
 
     /// [`Self::start_request_with_origin`] ordered after in-flight permission
@@ -529,7 +561,7 @@ impl AcpProcess {
             method,
             params,
             Some(permissions_session),
-            Some((origins, session_id.to_string())),
+            Some((origins, OriginInfo::session(session_id))),
             timeout,
         )
         .await
@@ -554,11 +586,11 @@ impl AcpProcess {
         method: &str,
         params: Value,
         permissions_session: Option<&str>,
-        origin: Option<(RequestOrigins, String)>,
+        origin: Option<(RequestOrigins, OriginInfo)>,
         timeout: Duration,
     ) -> Result<AcpRequest> {
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
-        let request_origin = origin.map(|(origins, session_id)| origins.register(id, session_id));
+        let request_origin = origin.map(|(origins, info)| origins.register_origin(id, info));
         let (reply, response) = oneshot::channel();
         {
             let mut pending = self.shared.pending.lock().expect("acp pending requests");
@@ -723,7 +755,25 @@ impl AcpProcess {
         origins: RequestOrigins,
         session_id: &str,
     ) -> Result<Value> {
-        self.request_with_timeout_origin(method, params, timeout, Some((origins, session_id.to_string())))
+        self.request_with_timeout_origin(
+            method,
+            params,
+            timeout,
+            Some((origins, OriginInfo::session(session_id))),
+        )
+        .await
+    }
+
+    /// [`Self::request_with_timeout_with_origin`] with full initiating context.
+    pub(crate) async fn request_with_timeout_origin_info(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        origins: RequestOrigins,
+        info: OriginInfo,
+    ) -> Result<Value> {
+        self.request_with_timeout_origin(method, params, timeout, Some((origins, info)))
             .await
     }
 
@@ -732,7 +782,7 @@ impl AcpProcess {
         method: &str,
         params: Value,
         timeout: Duration,
-        origin: Option<(RequestOrigins, String)>,
+        origin: Option<(RequestOrigins, OriginInfo)>,
     ) -> Result<Value> {
         let started = tokio::time::Instant::now();
         let mut request = self

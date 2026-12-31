@@ -14,9 +14,8 @@ use tracing::Instrument;
 use crate::bridge::handler::CardActionResult;
 use crate::bridge::handles::{CardsHandle, FlowHandles, RequestsHandle, SessionsHandle};
 use crate::bridge::pollers::{
-    CardTarget, LocationTarget, QuestionTargetRequest, inline_host_session, mark_stale_cards,
-    resolve_card_target, resolve_inline_host, resolve_location_form_target, resolve_question_target,
-    run_is_over,
+    CardTarget, LocationTarget, inline_host_session, mark_stale_cards, resolve_card_target,
+    resolve_inline_host, resolve_location_form_target, run_is_over,
 };
 use crate::bridge::question::{QuestionState, stale_question_card};
 use crate::bridge::surfaces::{CompanionDelivery, StandaloneSurface, Surfaces};
@@ -1367,6 +1366,7 @@ impl RequestFlow {
     async fn skip_unaddressable(&self, handles: &FlowHandles, req: &PendingRequest, dir: &str) -> bool {
         if req.is_location()
             || req.is_request()
+            || req.is_directory_scoped()
             || handles.backend.is_addressable_session_id(req.session_id())
         {
             return false;
@@ -1424,6 +1424,7 @@ impl RequestFlow {
         match req {
             PendingRequest::Permission(request) => request.request_id = old_id.clone(),
             PendingRequest::Question(request) => request.id = old_id.clone(),
+            PendingRequest::Auth(request) => request.id = old_id.clone(),
         }
         tracing::debug!(
             "{} replayed request {} adopted persisted card id {}",
@@ -1572,20 +1573,27 @@ impl RequestFlow {
         // directory; `GET /permission` / `GET /question` must be scoped with
         // `?directory=` or they only see the server cwd instance. Check every
         // known session directory.
-        let directories = { handles.sessions.store.lock().await.directories() };
+        let directories = {
+            let store = handles.sessions.store.lock().await;
+            crate::bridge::pollers::poll_directories(&store, self.kind.interaction_kind())
+        };
         // A request-scoped elicitation with no mapped Session still needs one
         // unscoped list so it can reach the Host main conversation; keep it
         // while an empty-directory card is tracked so a later mapping cannot
         // strand that card's stale reconciliation.
-        let unscoped_cards = self.kind.interaction_kind() == InteractionKind::Question
+        let kind = self.kind.interaction_kind();
+        let unscoped_cards = matches!(kind, InteractionKind::Question | InteractionKind::Auth)
             && self
                 .sent_cards
                 .lock()
                 .await
                 .values()
                 .any(|card| card.directory.is_empty());
-        let include_unscoped = self.kind.interaction_kind() == InteractionKind::Question
-            && (directories.is_empty() || unscoped_cards);
+        let include_unscoped = match kind {
+            InteractionKind::Question => directories.is_empty() || unscoped_cards,
+            InteractionKind::Auth => true,
+            InteractionKind::Permission => false,
+        };
         let list_dirs = list_scopes(&directories, include_unscoped);
         let mut pending: std::collections::HashSet<String> = std::collections::HashSet::new();
         // (request id, session id) pairs for the liveness record (ADR-0054);
@@ -2342,24 +2350,8 @@ impl RequestFlow {
         // last-resort decline — so the request stays pending and unmarked for
         // the next sweep.
         let walk_timeout_ms = self.list_timeout_ms.load(std::sync::atomic::Ordering::Relaxed);
-        let resolved_target = crate::bridge::bounded_call_quiet(walk_timeout_ms, async {
-            Ok::<_, crate::error::BridgeError>(
-                resolve_question_target(
-                    &handles.sessions,
-                    &handles.cards,
-                    &handles.backend,
-                    &handles.platform,
-                    QuestionTargetRequest {
-                        session_id: req.session_id(),
-                        request_scoped: req.is_request(),
-                        directory: dir,
-                        access_file: &handles.access_file,
-                    },
-                )
-                .await,
-            )
-        })
-        .await;
+        let resolved_target =
+            crate::bridge::pollers::resolve_request_target(handles, req, dir, walk_timeout_ms).await;
         let walk_condition = format!("{} target walk", self.kind.label());
         let Some(resolved_target) = resolved_target else {
             self.target_walk_failures.lock().await.failed(
@@ -2404,7 +2396,7 @@ impl RequestFlow {
         // lands). The liveness check is re-run under the HOST's lock below, so
         // a `/card` read or a follow that committed in this window wins
         // instead of letting the insert land on a card that stopped being live.
-        let force_standalone = req.is_url();
+        let force_standalone = req.is_url() || req.is_auth() || req.is_directory_scoped();
         let resolved_host = resolve_inline_host(
             &handles.cards,
             &handles.backend,

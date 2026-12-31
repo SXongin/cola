@@ -4030,6 +4030,7 @@ async fn prompt_timeout_cancels_pending_elicitation() {
         request: std::time::Duration::from_secs(1),
         prompt: std::time::Duration::from_millis(150),
         cancel_grace: std::time::Duration::from_secs(1),
+        auth: std::time::Duration::from_secs(5),
     });
     let session = create_session(&client, &project.to_string_lossy()).await;
     trigger(&client, &session, "msg_timeout_cancel").await;
@@ -4526,15 +4527,18 @@ async fn delete_request_scoped_elicitation_registers_origin_and_routes() {
 
 #[test]
 fn request_origin_respawn_id_reuse_does_not_clear_new_registration() {
-    use crate::acp::transport::RequestOrigins;
+    use crate::acp::transport::{OriginInfo, RequestOrigins};
     let origins: RequestOrigins = Default::default();
     // Both generations reuse outgoing id 1, as a respawn restarts ids at 1;
     // the registry's shared token allocator gives the second a distinct token.
-    let old = origins.register(1, "ses_old".into());
-    let _new = origins.register(1, "ses_new".into());
+    let old = origins.register_origin(1, OriginInfo::session("ses_old"));
+    let _new = origins.register_origin(1, OriginInfo::session("ses_new"));
     drop(old);
     assert_eq!(
-        origins.lookup("1").as_deref(),
+        origins
+            .lookup_origin("1")
+            .and_then(|info| info.session_id)
+            .as_deref(),
         Some("ses_new"),
         "the old generation's drop must not clear the newer registration"
     );

@@ -4,6 +4,7 @@
 //! [`crate::bridge::test_support`].
 
 pub(crate) mod access;
+pub(crate) mod auth;
 pub(crate) mod autoaccept_default;
 pub(crate) mod background;
 pub(crate) mod capabilities;

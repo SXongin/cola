@@ -6,6 +6,7 @@ use crate::backend::lifecycle::{AttachOutcome, EnsureAttached};
 use crate::bridge::handler::CardActionResult;
 use crate::bridge::handles::{CardsHandle, FlowHandles, SessionsHandle, WaitsHandle};
 use crate::bridge::request::flow::SentCard;
+use crate::bridge::request::kind::{InteractionKind, PendingRequest};
 use crate::bridge::turn::Turn;
 
 /// How often the server-reconcile loop rescans for a changed or newly-appeared
@@ -355,6 +356,25 @@ pub(crate) enum LocationTarget {
     Deferred,
 }
 
+/// Resolve a directory-scoped card's delivery target (auth or directory-scoped
+/// elicitation): the directory's newest mapped Chat/Topic, else a Pending
+/// Session's Chat/Topic (so a `session/new` auth card reaches the Chat that
+/// triggered it). Falls back to the Chat lobby for an unresolved topic.
+pub(crate) async fn resolve_directory_card_target(
+    sessions: &SessionsHandle,
+    platform: &Arc<dyn crate::feishu::Platform>,
+    directory: &str,
+) -> Option<CardTarget> {
+    let thread_key = {
+        let store = sessions.store.lock().await;
+        store.newest_thread_for_directory(directory)?
+    };
+    Some(match target_for_thread(sessions, platform, &thread_key).await {
+        ThreadTarget::ReplyTo(anchor) => CardTarget::ReplyTo(anchor),
+        ThreadTarget::Chat(chat_id) | ThreadTarget::UnresolvedTopic(chat_id) => CardTarget::Chat(chat_id),
+    })
+}
+
 /// Resolve a Location Form's delivery target: the directory's **newest mapped
 /// Session in the SessionStore's activation order** (filtered by directory and
 /// Agent Client — `all_entries()` is client-scoped and newest-first), never a
@@ -645,6 +665,64 @@ pub(crate) async fn mark_stale_cards(
             tracing::info!("Marked stale {} card {} as handled", kind, rid);
         }
     }
+}
+
+/// The directories one request sweep lists: every mapped Session directory,
+/// plus Pending Session directories for the question/auth flows so a
+/// directory-scoped surface can be listed before the Session is mapped.
+pub(crate) fn poll_directories(
+    store: &crate::bridge::session::SessionStore,
+    kind: InteractionKind,
+) -> Vec<String> {
+    let mut directories = store.directories();
+    if matches!(kind, InteractionKind::Auth | InteractionKind::Question) {
+        for directory in store.pending_directories() {
+            if !directories.contains(&directory) {
+                directories.push(directory);
+            }
+        }
+    }
+    directories
+}
+
+/// Resolve one listed request's standalone delivery target (bounded like every
+/// sweep read). A directory-scoped auth/elicitation routes through its
+/// directory's newest mapped or Pending Chat, else the Host main conversation.
+pub(crate) async fn resolve_request_target(
+    handles: &FlowHandles,
+    req: &PendingRequest,
+    dir: &str,
+    timeout_ms: u64,
+) -> Option<Result<Option<CardTarget>, crate::error::BridgeError>> {
+    crate::bridge::bounded_call_quiet(timeout_ms, async {
+        if req.is_directory_scoped() {
+            return Ok::<_, crate::error::BridgeError>(
+                match resolve_directory_card_target(&handles.sessions, &handles.platform, dir).await {
+                    Some(target) => Some(target),
+                    None => {
+                        resolve_host_main_target(&handles.sessions, &handles.platform, &handles.access_file)
+                            .await
+                    }
+                },
+            );
+        }
+        Ok::<_, crate::error::BridgeError>(
+            resolve_question_target(
+                &handles.sessions,
+                &handles.cards,
+                &handles.backend,
+                &handles.platform,
+                QuestionTargetRequest {
+                    session_id: req.session_id(),
+                    request_scoped: req.is_request(),
+                    directory: dir,
+                    access_file: &handles.access_file,
+                },
+            )
+            .await,
+        )
+    })
+    .await
 }
 
 #[cfg(test)]

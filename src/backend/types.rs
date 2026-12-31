@@ -939,6 +939,10 @@ pub enum RequestScope {
     /// the adapter knows it, else `session_id` is empty and the bridge routes
     /// it to the Host's main conversation.
     Request,
+    /// An ACP request-scoped elicitation tied to a directory-scoped operation
+    /// (`session/new` authentication): it has no Session yet and routes to the
+    /// directory's mapped Chat/Topic, never the Host's main conversation.
+    Directory,
 }
 
 /// A pending question (V1) / form (V2) request: the AI asks the user one or
@@ -1024,6 +1028,29 @@ impl QuestionRequest {
         }
     }
 
+    /// Build the neutral request for a directory-scoped ACP elicitation
+    /// (ADR-0147): no Session exists yet, so the owning directory routes it.
+    pub fn directory_scoped(
+        id: impl Into<String>,
+        title: String,
+        questions: Vec<QuestionInfo>,
+        url: Option<String>,
+        uncollectable: Option<UncollectableReason>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            session_id: String::new(),
+            title,
+            questions,
+            uncollectable,
+            scope: RequestScope::Directory,
+            server: None,
+            message: None,
+            url,
+            supports_cancel: true,
+        }
+    }
+
     /// Whether this request belongs to a directory rather than a Session.
     pub fn is_location(&self) -> bool {
         self.scope == RequestScope::Location
@@ -1032,6 +1059,11 @@ impl QuestionRequest {
     /// Whether this request is an ACP request-scoped elicitation.
     pub fn is_request(&self) -> bool {
         self.scope == RequestScope::Request
+    }
+
+    /// Whether this request is a directory-scoped ACP elicitation.
+    pub fn is_directory(&self) -> bool {
+        self.scope == RequestScope::Directory
     }
 
     /// Whether this request is a URL consent surface.
@@ -1058,6 +1090,8 @@ impl QuestionRequest {
         }
     }
 }
+
+pub use crate::backend::auth::{AuthFallback, AuthMethod, AuthMethodKind, AuthRequest};
 
 /// One MCP server's connection state (ADR-0103's `/mcp` pull surface). The
 /// neutral shape carries the wire's states, not its JSON: `needs_auth` in

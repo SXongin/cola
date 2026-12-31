@@ -1640,6 +1640,15 @@ fn client_switch_announcement(
     }
 }
 
+fn spawn_auth_poller(app: Arc<App>) -> tokio::task::JoinHandle<()> {
+    let handles = app.flow_handles();
+    tokio::spawn(async move {
+        if let Err(error) = app.auth.poll_loop(&handles).await {
+            tracing::error!("Auth poller: {}", error);
+        }
+    })
+}
+
 impl App {
     /// The test-suite constructor: the production daemon builds the layout once
     /// and calls [`Self::with_layout`].
@@ -1996,6 +2005,7 @@ impl App {
                 tracing::error!("Question poller: {}", e);
             }
         });
+        let auth_task = spawn_auth_poller(Arc::clone(&self));
         // Notify Feishu when someone posts a message from another shared-store
         // client (e.g. OpenChamber) while cola is idle on that session.
         let external_task = tokio::spawn(async move {
@@ -2025,6 +2035,7 @@ impl App {
                     ws_task,
                     perm_task,
                     question_task,
+                    auth_task,
                     external_task,
                     reconnect_task,
                     control_task
