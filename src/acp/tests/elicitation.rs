@@ -3098,6 +3098,194 @@ async fn large_integer_bounds_card_accept_exact_bound_and_reject_adjacent_values
 }
 
 #[tokio::test]
+async fn secret_format_string_fields_are_answerable_and_validate() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "密码表单",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "password": {
+                    "type": "string",
+                    "title": "密码",
+                    "format": "password"
+                },
+                "token": {
+                    "type": "string",
+                    "title": "令牌",
+                    "format": "secret",
+                    "minLength": 4
+                },
+                "choice": {
+                    "type": "string",
+                    "title": "选择",
+                    "format": "password",
+                    "enum": ["alpha", "beta"]
+                }
+            },
+            "required": ["password"]
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project_text).await;
+    trigger(&client, &session, "msg_secret_form").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    assert_eq!(pending[0].uncollectable, None);
+    assert!(
+        pending[0].questions.iter().all(|field| !field.secret),
+        "ACP password/secret formats remain answerable string fields"
+    );
+    let request_id = &pending[0].id;
+    let directory = Some(project_text.as_str());
+    let missing = client
+        .reply_question(
+            &session,
+            request_id,
+            &[
+                answer("token", FormValue::Text("longtoken".into())),
+                answer("choice", FormValue::Text("alpha".into())),
+            ],
+            directory,
+        )
+        .await
+        .expect_err("required password field is still required");
+    assert!(missing.to_string().contains("required"), "{missing}");
+    let short = client
+        .reply_question(
+            &session,
+            request_id,
+            &[
+                answer("password", FormValue::Text("s3cr3t".into())),
+                answer("token", FormValue::Text("abc".into())),
+                answer("choice", FormValue::Text("alpha".into())),
+            ],
+            directory,
+        )
+        .await
+        .expect_err("secret-format field still enforces minLength");
+    assert!(short.to_string().contains("shorter"), "{short}");
+    let bad_enum = client
+        .reply_question(
+            &session,
+            request_id,
+            &[
+                answer("password", FormValue::Text("s3cr3t".into())),
+                answer("token", FormValue::Text("longtoken".into())),
+                answer("choice", FormValue::Text("gamma".into())),
+            ],
+            directory,
+        )
+        .await
+        .expect_err("password-format enum still validates");
+    assert!(bad_enum.to_string().contains("allowed values"), "{bad_enum}");
+    assert_eq!(
+        client.list_questions(None).await.expect("list").len(),
+        1,
+        "invalid secret-format answers leave the elicitation pending"
+    );
+    client
+        .reply_question(
+            &session,
+            request_id,
+            &[
+                answer("password", FormValue::Text("s3cr3t".into())),
+                answer("token", FormValue::Text("longtoken".into())),
+                answer("choice", FormValue::Text("beta".into())),
+            ],
+            directory,
+        )
+        .await
+        .expect("valid secret-format answers are accepted");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({
+            "action": "accept",
+            "content": {
+                "password": "s3cr3t",
+                "token": "longtoken",
+                "choice": "beta"
+            }
+        }),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
+async fn secret_format_required_card_is_answerable_and_accepts_typed_value() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "输入密码",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "password": {
+                    "type": "string",
+                    "title": "密码",
+                    "format": "password"
+                }
+            },
+            "required": ["password"]
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[("chat_own", &session, &project_text)],
+    )
+    .await;
+    trigger(&client, &session, "msg_secret_card").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    assert_eq!(pending[0].uncollectable, None);
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_own").await;
+    let card = &cards[0];
+    let text = card_text(card);
+    assert!(
+        !text.contains("私密输入"),
+        "a password-format ACP field is not decline-only: {text}"
+    );
+    assert!(
+        card.to_string().contains("\"tag\":\"input\""),
+        "the password field renders an answerable input: {card}"
+    );
+    let submit = custom_answer_submit_callback(card, json!({ "custom_0": "s3cr3t" }));
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("standalone password form record")
+        .message_id
+        .clone();
+    app.host_action_on_message(submit, &message_id)
+        .await
+        .expect("password card submit");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "accept", "content": { "password": "s3cr3t" } }),
+        "the card sends the exact typed password on accept: {responses:?}"
+    );
+    assert!(client.list_questions(None).await.expect("list").is_empty());
+}
+
+#[tokio::test]
 async fn optional_only_form_with_defaults_submits_blank_and_accepts_defaults() {
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join("project");

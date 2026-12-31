@@ -7,9 +7,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::backend::types::{
-    FormAnswer, FormFieldKind, FormValue, QuestionInfo, QuestionOption, UncollectableReason,
-};
+use crate::backend::types::{FormAnswer, FormFieldKind, FormValue, QuestionInfo, QuestionOption};
 
 use super::transport::RpcError;
 
@@ -315,10 +313,6 @@ fn parse_field(name: &str, raw: &Map<String, Value>, required: bool) -> Result<F
         .and_then(Value::as_str)
         .filter(|description| !description.is_empty());
     let question = description.unwrap_or(title).to_string();
-    let secret = raw
-        .get("format")
-        .and_then(Value::as_str)
-        .is_some_and(|format| matches!(format, "password" | "secret"));
 
     let (constraint, options, custom, default_value) = match kind_name {
         "string" => parse_string_field(raw)?,
@@ -353,7 +347,10 @@ fn parse_field(name: &str, raw: &Map<String, Value>, required: bool) -> Result<F
         url: None,
         default_value,
         accept_blank_submit: true,
-        secret,
+        // ACP form elicitations are answered on the owning Chat even when a
+        // string declares `format: "password"` or `"secret"`: keep it as an
+        // ordinary answerable string field rather than decline-only.
+        secret: false,
     };
     Ok(FormField { info, constraint })
 }
@@ -1069,14 +1066,4 @@ pub(crate) fn accept_content(
         }
     }
     Ok(content)
-}
-
-/// The secret marker of a form field; a secret-bearing form is rendered
-/// decline-only on the shared card surface, matching every other elicitation.
-pub(crate) fn secret_uncollectable(schema: &FormSchema) -> Option<UncollectableReason> {
-    schema
-        .fields
-        .iter()
-        .any(|field| field.info.secret)
-        .then_some(UncollectableReason::SecretInput)
 }
