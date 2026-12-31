@@ -702,27 +702,23 @@ async fn settings_card_renders_agent_order_labels_descriptions_and_writes_select
         );
     }
 
-    let pick = card_buttons(&card)
-        .into_iter()
-        .find(|button| button["value"]["option_id"] == "speed" && button["value"]["value"] == "balanced")
-        .expect("speed pick button");
+    let pick =
+        crate::bridge::test_support::card_button_by_label(&card, "Balanced").expect("speed pick button");
     assert_eq!(
         crate::bridge::test_support::value_keys(&pick["value"]),
         [
             "action",
             "chat_id",
+            "choice",
             "op",
-            "option_id",
             "page",
             "page_token",
-            "session_id",
-            "thread_id",
-            "value"
+            "thread_id"
         ]
     );
     assert_eq!(pick["value"]["action"], "settings");
     assert_eq!(pick["value"]["op"], "select");
-    assert_eq!(pick["value"]["session_id"], session_id);
+    assert_eq!(pick["value"]["chat_id"], "chat_1");
     let ack = app
         .host_action(pick["value"].clone())
         .await
@@ -740,10 +736,8 @@ async fn settings_card_renders_agent_order_labels_descriptions_and_writes_select
     assert_eq!(request["params"]["configId"], "speed");
     assert_eq!(request["params"]["value"], "balanced");
 
-    let boolean_pick = card_buttons(&card)
-        .into_iter()
-        .find(|button| button["value"]["option_id"] == "auto_approve" && button["value"]["value"] == false)
-        .expect("boolean false button");
+    let boolean_pick =
+        crate::bridge::test_support::card_button_by_label(&card, "关闭").expect("boolean false button");
     app.host_action(boolean_pick["value"].clone())
         .await
         .expect("boolean click ack");
@@ -1562,9 +1556,7 @@ async fn cold_start_commands_restore_persisted_session_before_absence_check() {
             _ => None,
         })
         .expect("settings card after restore");
-    let pick = card_buttons(&settings_card)
-        .into_iter()
-        .find(|button| button["value"]["option_id"] == "speed" && button["value"]["value"] == "balanced")
+    let pick = crate::bridge::test_support::card_button_by_label(&settings_card, "Balanced")
         .expect("restored settings button")
         .clone();
     let ack = app
@@ -1794,9 +1786,7 @@ async fn slow_settings_set_applies_and_updates_surface_after_callbacks() {
             _ => None,
         })
         .expect("settings card");
-    let pick = card_buttons(&card)
-        .into_iter()
-        .find(|button| button["value"]["option_id"] == "speed" && button["value"]["value"] == "balanced")
+    let pick = crate::bridge::test_support::card_button_by_label(&card, "Balanced")
         .expect("speed balanced button")
         .clone();
     let started = std::time::Instant::now();

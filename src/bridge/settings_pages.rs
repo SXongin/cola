@@ -30,6 +30,7 @@ impl SettingsPageOwner {
 pub(crate) enum PageTokenError {
     Unknown,
     WrongOwner,
+    StaleChoice,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,8 +42,12 @@ pub(crate) enum PageSlot {
 }
 
 struct TrackedPages {
-    owner: SettingsPageOwner,
+    owner: Option<SettingsPageOwner>,
     slots: Vec<PageSlot>,
+    /// Short callback choice key → exact `(option_id, value)` selection. The
+    /// map is replaced on every card rebuild so an old button's key becomes
+    /// stale instead of resolving to a different choice.
+    choices: HashMap<String, (String, crate::backend::types::SessionConfigOptionValue)>,
 }
 
 #[derive(Default)]
@@ -81,11 +86,21 @@ impl SettingsPageStore {
 
     /// Allocate a process-unique random token for one `/settings` page set.
     pub(crate) fn allocate_token(&self) -> String {
-        let state = self.state.lock().expect("settings pages");
+        let mut state = self.state.lock().expect("settings pages");
         loop {
             let candidate = uuid::Uuid::new_v4().simple().to_string();
             let token = candidate[..16].to_string();
             if !state.pages.contains_key(&token) {
+                state.order.push_back(token.clone());
+                state.pages.insert(
+                    token.clone(),
+                    TrackedPages {
+                        owner: None,
+                        slots: Vec::new(),
+                        choices: HashMap::new(),
+                    },
+                );
+                prune(&mut state);
                 return token;
             }
         }
@@ -95,20 +110,74 @@ impl SettingsPageStore {
         let mut state = self.state.lock().expect("settings pages");
         if !state.pages.contains_key(token) {
             state.order.push_back(token.to_string());
+            state.pages.insert(
+                token.to_string(),
+                TrackedPages {
+                    owner: None,
+                    slots: Vec::new(),
+                    choices: HashMap::new(),
+                },
+            );
         }
-        state.pages.insert(
-            token.to_string(),
-            TrackedPages {
-                owner,
-                slots: ids.into_iter().map(PageSlot::Written).collect(),
-            },
-        );
+        if let Some(tracked) = state.pages.get_mut(token) {
+            tracked.owner = Some(owner);
+            tracked.slots = ids.into_iter().map(PageSlot::Written).collect();
+        }
         state.latest_action.entry(token.to_string()).or_insert(0);
         state
             .locks
             .entry(token.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())));
         prune(&mut state);
+    }
+
+    /// Register the exact `(option_id, value)` targets for every choice key on
+    /// the cards just built for `token`, replacing any earlier snapshot.
+    pub(crate) fn set_choices(
+        &self,
+        token: &str,
+        choices: Vec<(String, String, crate::backend::types::SessionConfigOptionValue)>,
+    ) -> bool {
+        let mut state = self.state.lock().expect("settings pages");
+        let Some(tracked) = state.pages.get_mut(token) else {
+            return false;
+        };
+        tracked.choices = choices
+            .into_iter()
+            .map(|(key, option_id, value)| (key, (option_id, value)))
+            .collect();
+        true
+    }
+
+    /// Replace the choice snapshot only while `action_seq` is still the latest
+    /// click on this token; a superseded rebuild cannot clobber newer choices.
+    pub(crate) fn set_choices_if_latest(
+        &self,
+        token: &str,
+        action_seq: u64,
+        choices: Vec<(String, String, crate::backend::types::SessionConfigOptionValue)>,
+    ) -> bool {
+        let mut state = self.state.lock().expect("settings pages");
+        if state.latest_action.get(token) != Some(&action_seq) {
+            return false;
+        }
+        let Some(tracked) = state.pages.get_mut(token) else {
+            return false;
+        };
+        tracked.choices = choices
+            .into_iter()
+            .map(|(key, option_id, value)| (key, (option_id, value)))
+            .collect();
+        true
+    }
+
+    /// Remove an allocated token that never produced a sent page set.
+    pub(crate) fn discard_token(&self, token: &str) {
+        let mut state = self.state.lock().expect("settings pages");
+        state.pages.remove(token);
+        state.latest_action.remove(token);
+        state.locks.remove(token);
+        state.order.retain(|entry| entry != token);
     }
 
     /// Look up a tracked page set only for its owning Chat/Topic and Session.
@@ -121,25 +190,50 @@ impl SettingsPageStore {
         let Some(tracked) = state.pages.get(token) else {
             return Err(PageTokenError::Unknown);
         };
-        if tracked.owner != *owner {
+        let Some(stored_owner) = tracked.owner.as_ref() else {
+            return Err(PageTokenError::Unknown);
+        };
+        if stored_owner != owner {
             return Err(PageTokenError::WrongOwner);
         }
         Ok(tracked.slots.clone())
     }
 
-    /// Mark the start of one click action on an existing, owned page set.
-    pub(crate) fn begin_action(&self, token: &str, owner: &SettingsPageOwner) -> Result<u64, PageTokenError> {
+    /// Resolve a click whose payload carries only the Chat/Topic, token and a
+    /// short choice key. The owning Session, exact option id and exact value
+    /// all come from server-side state; a wrong Chat/Topic is refused and a
+    /// stale/unknown choice key fails closed without starting an action.
+    pub(crate) fn begin_action_click(
+        &self,
+        token: &str,
+        thread_key: &crate::config::ThreadKey,
+        choice_key: &str,
+    ) -> Result<
+        (
+            u64,
+            SettingsPageOwner,
+            String,
+            crate::backend::types::SessionConfigOptionValue,
+        ),
+        PageTokenError,
+    > {
         let mut state = self.state.lock().expect("settings pages");
         let Some(tracked) = state.pages.get(token) else {
             return Err(PageTokenError::Unknown);
         };
-        if tracked.owner != *owner {
+        let Some(owner) = tracked.owner.clone() else {
+            return Err(PageTokenError::Unknown);
+        };
+        if owner.chat_id != thread_key.chat_id || owner.thread_id != thread_key.thread_id {
             return Err(PageTokenError::WrongOwner);
         }
+        let Some((option_id, value)) = tracked.choices.get(choice_key).cloned() else {
+            return Err(PageTokenError::StaleChoice);
+        };
         state.next_action += 1;
         let seq = state.next_action;
         state.latest_action.insert(token.to_string(), seq);
-        Ok(seq)
+        Ok((seq, owner, option_id, value))
     }
 
     pub(crate) fn is_latest_action(&self, token: &str, seq: u64) -> bool {

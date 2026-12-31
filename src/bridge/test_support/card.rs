@@ -94,6 +94,19 @@ pub(crate) fn card_buttons(card: &serde_json::Value) -> Vec<&serde_json::Value> 
     card_tags(card, ElementTag::Button)
 }
 
+/// The first button whose visible label is `label`, or starts with
+/// `"{label} — "` when a description was appended to the label.
+pub(crate) fn card_button_by_label<'a>(
+    card: &'a serde_json::Value,
+    label: &str,
+) -> Option<&'a serde_json::Value> {
+    card_buttons(card).into_iter().find(|button| {
+        button["text"]["content"]
+            .as_str()
+            .is_some_and(|content| content == label || content.starts_with(&format!("{label} — ")))
+    })
+}
+
 /// A button payload's keys, sorted: the wire contract a click carries,
 /// independent of the JSON object's key order. Characterization tests pin this
 /// set so a card-surface change cannot add or drop a routing key unnoticed.

@@ -797,11 +797,11 @@ pub(crate) async fn settings_card_data(
         .session_config_options(session_id, directory)
         .await
     {
-        Ok(Some(options)) if !super::settings::settings_options(&options).is_empty() => (
-            super::settings::build_settings_cards(thread_key, session_id, &options, page_token),
-            None,
-            Some(session_id.to_string()),
-        ),
+        Ok(Some(options)) if !super::settings::settings_options(&options).is_empty() => {
+            let built = super::settings::build_settings_cards(thread_key, session_id, &options, page_token);
+            handles.settings_pages.set_choices(page_token, built.choices);
+            (built.cards, None, Some(session_id.to_string()))
+        }
         Ok(_) => (
             Vec::new(),
             Some(crate::bridge::command::capability_unavailable(
@@ -824,6 +824,7 @@ pub(crate) async fn send_settings_card(
     let page_token = handles.settings_pages.allocate_token();
     let (cards, error, session_id) = settings_card_data(handles, thread_key, &page_token).await;
     if cards.is_empty() {
+        handles.settings_pages.discard_token(&page_token);
         handles
             .flow
             .platform
