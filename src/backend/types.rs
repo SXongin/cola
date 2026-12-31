@@ -693,14 +693,71 @@ pub fn build_form_answers(questions: &[QuestionInfo], answers: &[Option<Vec<Stri
         .collect()
 }
 
-/// `i64::MIN` as an f64 (`-2^63`): the inclusive lower bound for narrowing a
-/// whole f64 into [`FormValue::Integer`].
-const INTEGER_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
-/// The exclusive upper bound for that narrowing: `2^63` (one past `i64::MAX`),
-/// the first f64 beyond the i64 range. A plain `<= i64::MAX as f64` would admit
-/// `2^63` itself (both round to the same f64), which `as i64` saturates rather
-/// than represents.
-const INTEGER_LIMIT_F64: f64 = 9_223_372_036_854_775_808.0;
+/// Parse one card-entered integer exactly without passing through `f64`.
+/// Supports optional sign, whole decimal text (`3.0`), and scientific notation
+/// with an integral result, rejecting fractional or out-of-`i64` values.
+fn parse_card_integer(text: &str) -> Option<i64> {
+    if text.is_empty() {
+        return None;
+    }
+    let (negative, rest) = match text.as_bytes()[0] {
+        b'-' => (true, &text[1..]),
+        b'+' => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let (mantissa, exponent) = match rest.find(['e', 'E']) {
+        Some(index) => {
+            let exponent = rest[index + 1..].parse::<i64>().ok()?;
+            (&rest[..index], exponent)
+        }
+        None => (rest, 0),
+    };
+    let (integer_part, fraction_part) = match mantissa.split_once('.') {
+        Some((integer, fraction)) if !fraction.contains('.') => (integer, fraction),
+        Some(_) => return None,
+        None => (mantissa, ""),
+    };
+    if integer_part.is_empty() && fraction_part.is_empty() {
+        return None;
+    }
+    if !integer_part.bytes().all(|byte| byte.is_ascii_digit())
+        || !fraction_part.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut digits = String::with_capacity(integer_part.len() + fraction_part.len());
+    digits.push_str(integer_part);
+    digits.push_str(fraction_part);
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    let mut significant = trimmed.to_string();
+    let scale = exponent.checked_sub(fraction_part.len() as i64)?;
+    if scale < 0 {
+        let zeros = scale.checked_neg()? as u64;
+        if zeros > significant.len() as u64 {
+            return None;
+        }
+        let keep = significant.len() - zeros as usize;
+        if !significant[keep..].bytes().all(|byte| byte == b'0') {
+            return None;
+        }
+        significant.truncate(keep);
+    } else {
+        let extra = scale as u64;
+        if extra > 20 || significant.len() as u64 + extra > 20 {
+            return None;
+        }
+        significant.extend(std::iter::repeat_n('0', extra as usize));
+    }
+    let signed = if negative {
+        format!("-{significant}")
+    } else {
+        significant
+    };
+    signed.parse::<i64>().ok()
+}
 
 /// Validate and decode one finalized field's typed answer, with a clear error
 /// when the text cannot satisfy the field's primitive. The card submit paths
@@ -740,30 +797,20 @@ pub fn validate_form_answer(field: &QuestionInfo, values: &[String]) -> Result<F
             .filter(|number| number.is_finite())
             .map(FormValue::Number)
             .ok_or_else(|| "请输入有效的数字".to_string()),
-        // An integer answer must also be whole: `3.0` is accepted and narrowed
-        // to `3`, a fractional value is invalid and rejected.
+        // An integer answer is parsed exactly without an f64 round-trip:
+        // `3.0` still narrows to `3`, while `2^53 + 1` keeps its exact value and
+        // fractional/out-of-range text is rejected cleanly.
         FormFieldKind::Integer => values
             .first()
             .map(|value| value.trim())
-            .and_then(|text| text.parse::<f64>().ok())
-            .filter(|number| {
-                number.is_finite()
-                    && number.fract() == 0.0
-                    // Reject anything outside the i64 range: an `as i64` cast
-                    // SATURATES (`1e30` would become `i64::MAX`), which would
-                    // submit a wrong answer instead of rejecting the text.
-                    && (INTEGER_MIN_F64..INTEGER_LIMIT_F64).contains(number)
-            })
-            .map(|number| FormValue::Integer(number as i64))
+            .and_then(parse_card_integer)
+            .map(FormValue::Integer)
             .ok_or_else(|| "请输入有效的整数".to_string()),
         FormFieldKind::String => {
-            let Some(text) = values.first().cloned() else {
-                return if field.required {
-                    Err("此项为必填项".to_string())
-                } else {
-                    Ok(FormValue::Text(String::new()))
-                };
-            };
+            if values.is_empty() && field.required {
+                return Err("此项为必填项".to_string());
+            }
+            let text = values.first().cloned().unwrap_or_default();
             if !field.custom_allowed()
                 && !field.options.is_empty()
                 && !field.options.iter().any(|option| option.answer_value() == text)
@@ -2220,6 +2267,11 @@ mod tests {
             field_answer(&optional_min, &["abc".into()]),
             Some(FormValue::Text("abc".into()))
         );
+        assert_eq!(
+            field_answer(&optional_min, &[]),
+            None,
+            "an empty value slice still honours minLength"
+        );
         // The positional wire form keeps the integer integral.
         assert_eq!(decoded[0].value.as_ref().unwrap().to_strings(), vec!["3"]);
 
@@ -2283,6 +2335,55 @@ mod tests {
         let unanswered = build_form_answers(&questions, &[None, None, None]);
         assert_eq!(unanswered.len(), 3);
         assert!(unanswered.iter().all(|answer| answer.value.is_none()));
+    }
+
+    /// Card integer parsing is exact above 2^53, still accepts whole decimal
+    /// notation, and rejects fractional or out-of-range input cleanly.
+    #[test]
+    fn card_integer_parsing_is_exact_above_2_53() {
+        let integer = field("i", FormFieldKind::Integer);
+        assert_eq!(
+            field_answer(&integer, &["9007199254740993".into()]),
+            Some(FormValue::Integer(9_007_199_254_740_993))
+        );
+        assert_eq!(
+            field_answer(&integer, &["9007199254740993.0".into()]),
+            Some(FormValue::Integer(9_007_199_254_740_993))
+        );
+        assert_eq!(
+            field_answer(&integer, &["9007199254740992".into()]),
+            Some(FormValue::Integer(9_007_199_254_740_992))
+        );
+        assert_eq!(
+            field_answer(&integer, &["9007199254740992.5".into()]),
+            None,
+            "fractional text is rejected"
+        );
+        assert_eq!(
+            field_answer(&integer, &["9223372036854775808".into()]),
+            None,
+            "i64 overflow is rejected"
+        );
+        assert_eq!(
+            field_answer(&integer, &["-9223372036854775808".into()]),
+            Some(FormValue::Integer(i64::MIN))
+        );
+        assert_eq!(
+            field_answer(&integer, &["-9223372036854775809".into()]),
+            None,
+            "i64 underflow is rejected"
+        );
+        assert_eq!(
+            field_answer(&integer, &[" 1e3 ".into()]),
+            Some(FormValue::Integer(1000))
+        );
+        assert_eq!(
+            field_answer(&integer, &["1000e-3".into()]),
+            Some(FormValue::Integer(1))
+        );
+        assert_eq!(field_answer(&integer, &["5e-1".into()]), None);
+        assert_eq!(field_answer(&integer, &["1e30".into()]), None);
+        assert_eq!(field_answer(&integer, &["   ".into()]), None);
     }
 
     /// Invalid typed values are reported, not silently dropped into a default:
