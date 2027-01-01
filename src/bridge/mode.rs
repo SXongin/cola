@@ -9,12 +9,17 @@
 //! `Backend::update_thread_settings`, and asks first when a choice's risk is
 //! `ConfirmationRequired`.
 
-use crate::backend::types::{ThreadSettingKind, ThreadSettingRisk, ThreadSettings, ThreadSettingsPatch};
+use crate::backend::types::{
+    SessionConfigOption, SessionConfigOptionChoice, ThreadSettingKind, ThreadSettingRisk, ThreadSettings,
+    ThreadSettingsPatch,
+};
 use crate::bridge::command::{Command, ModeAction, capability_unavailable};
+use crate::bridge::config_option_pick::{choice_label as option_choice_label, resolve_choice};
 use crate::bridge::handles::CommandHandles;
 use crate::config::ThreadKey;
 use crate::feishu::card::thread_settings::{
-    ModeChange, build_mode_card, build_mode_confirm_card, choice_label, field_label,
+    MODE_ACTION, MODE_OP_CHOOSE, ModeChange, build_mode_card, build_mode_confirm_card,
+    build_session_mode_error_card, choice_label, field_label,
 };
 
 /// The explicit Active-session-only refusal a Pending Session receives.
@@ -23,6 +28,12 @@ pub(crate) const ACTIVE_SESSION_ONLY: &str = "⚠️ `/mode` 仅适用于当前�
 /// The usage refusal for a malformed `/mode` text form.
 pub(crate) const MODE_USAGE: &str = "⚠️ `/mode` 用法：`/mode`（打开控制卡）或 `/mode <approval> [sandbox]`。";
 
+/// The usage refusal for a Session Config Option `/mode` text with extra words.
+pub(crate) const SESSION_MODE_USAGE: &str =
+    "⚠️ `/mode` 用法：`/mode`（打开控制卡）、`/mode <模式>` 或 `/mode --reset`。";
+
+const NO_DEFAULT_SESSION_MODE: &str = "⚠️ 当前 Agent 没有记录可重置的默认会话模式，请直接选择一个模式值。";
+
 /// Parse `/mode`'s arguments into the card, a one/two-value set, or usage.
 pub(crate) fn parse_mode_command(arg: Option<&str>) -> Command {
     let Some(arg) = arg else {
@@ -30,6 +41,7 @@ pub(crate) fn parse_mode_command(arg: Option<&str>) -> Command {
     };
     let words: Vec<&str> = arg.split_whitespace().collect();
     let action = match words.as_slice() {
+        ["--reset"] => ModeAction::Reset,
         [approval] => ModeAction::Set {
             approval: (*approval).to_string(),
             sandbox: None,
@@ -90,7 +102,117 @@ pub(crate) async fn read_settings(
 }
 
 pub(crate) fn capability_text(handles: &CommandHandles) -> String {
-    capability_unavailable(handles, "不提供 Thread Settings", "/mode")
+    capability_unavailable(handles, "不提供会话模式", "/mode")
+}
+
+/// The intro for a Session Config Option `/mode` card, optionally carrying an
+/// out-of-ack outcome line.
+pub(crate) fn session_mode_intro(option: &SessionConfigOption, notice: Option<&str>) -> String {
+    let current = option.current_value.as_select().unwrap_or_default();
+    let label = option
+        .choice(current)
+        .map(option_choice_label)
+        .unwrap_or_else(|| current.to_string());
+    let mut intro = String::new();
+    if let Some(notice) = notice {
+        intro.push_str(notice);
+        intro.push_str("\n\n");
+    }
+    intro.push_str(&format!("**当前会话模式**：{label}（`{current}`）"));
+    if let Some(description) = option
+        .description
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
+        intro.push('\n');
+        intro.push_str(description);
+    }
+    intro.push_str("\n选择后立即生效：");
+    intro
+}
+
+/// Build the `/mode` card for a Session Config Option backed mode surface and
+/// register its oversized-callback choices on the handles.
+pub(crate) fn session_mode_card(
+    handles: &CommandHandles,
+    thread_key: &ThreadKey,
+    session_id: &str,
+    option: &SessionConfigOption,
+    notice: Option<&str>,
+) -> serde_json::Value {
+    let intro = session_mode_intro(option, notice);
+    let built = crate::feishu::card::picker::build_config_option_picker(
+        "🎛 会话模式",
+        &intro,
+        thread_key,
+        MODE_ACTION,
+        &[("op", MODE_OP_CHOOSE), ("session_id", session_id)],
+        option,
+    );
+    handles.picker_choices.register(thread_key, built.choices);
+    built
+        .cards
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| build_session_mode_error_card("⚠️ 无法构建会话模式卡片。"))
+}
+
+pub(crate) fn session_mode_success_text(choice: &SessionConfigOptionChoice) -> String {
+    format!(
+        "✅ 会话模式已更新：{}（`{}`）。",
+        option_choice_label(choice),
+        choice.value
+    )
+}
+
+pub(crate) fn session_mode_no_change_text(choice: &SessionConfigOptionChoice) -> String {
+    format!(
+        "当前已是该会话模式：{}（`{}`），未发送修改。",
+        option_choice_label(choice),
+        choice.value
+    )
+}
+
+pub(crate) fn resolve_session_mode_choice(
+    option: &SessionConfigOption,
+    input: &str,
+) -> Result<SessionConfigOptionChoice, String> {
+    resolve_choice(option, input, "会话模式")
+}
+
+pub(crate) async fn read_session_mode_option(
+    handles: &CommandHandles,
+    session_id: &str,
+    directory: Option<&str>,
+) -> Result<SessionConfigOption, String> {
+    match handles
+        .flow
+        .backend
+        .session_mode_option(session_id, directory)
+        .await
+    {
+        Ok(Some(option)) => Ok(option),
+        Ok(None) => Err(capability_text(handles)),
+        Err(error) => Err(format!("⚠️ 读取会话模式失败：{error}")),
+    }
+}
+
+pub(crate) async fn apply_session_mode_choice(
+    handles: &CommandHandles,
+    session_id: &str,
+    directory: Option<&str>,
+    choice: &SessionConfigOptionChoice,
+) -> Result<SessionConfigOption, String> {
+    match handles
+        .flow
+        .backend
+        .set_session_mode(session_id, &choice.value, directory)
+        .await
+    {
+        Ok(Some(updated)) => Ok(updated),
+        Ok(None) => Err(capability_text(handles)),
+        Err(error) => Err(format!("⚠️ 修改会话模式失败：{error}")),
+    }
 }
 
 pub(crate) fn unsupported_update_text(client_name: &str) -> String {
@@ -283,8 +405,15 @@ pub(crate) async fn handle_command(
     let settings = match read_settings(handles, &session_id, directory.as_deref()).await {
         Ok(Some(settings)) => settings,
         Ok(None) => {
-            reply(handles, message_id, &capability_text(handles)).await?;
-            return Ok(());
+            return handle_session_mode_command(
+                handles,
+                action,
+                &thread_key,
+                &session_id,
+                directory.as_deref(),
+                message_id,
+            )
+            .await;
         }
         Err(error) => {
             reply(handles, message_id, &format!("⚠️ 读取线程模式失败：{error}")).await?;
@@ -328,7 +457,102 @@ pub(crate) async fn handle_command(
                 }
             }
         }
+        ModeAction::Reset => {
+            reply(
+                handles,
+                message_id,
+                &format!(
+                    "⚠️ 当前 Agent Client（{}）不支持 `/mode --reset`，请直接指定目标模式。",
+                    handles.flow.backend.client_name()
+                ),
+            )
+            .await?;
+        }
         ModeAction::Usage => unreachable!("handled above"),
+    }
+    Ok(())
+}
+
+async fn handle_session_mode_command(
+    handles: &CommandHandles,
+    action: ModeAction,
+    thread_key: &ThreadKey,
+    session_id: &str,
+    directory: Option<&str>,
+    message_id: &str,
+) -> crate::error::Result<()> {
+    let option = match read_session_mode_option(handles, session_id, directory).await {
+        Ok(option) => option,
+        Err(text) => {
+            reply(handles, message_id, &text).await?;
+            return Ok(());
+        }
+    };
+    match action {
+        ModeAction::Card => {
+            let card = session_mode_card(handles, thread_key, session_id, &option, None);
+            handles.flow.platform.reply_card(message_id, &card).await?;
+        }
+        ModeAction::Set { approval, sandbox } => {
+            if sandbox.is_some() {
+                reply(handles, message_id, SESSION_MODE_USAGE).await?;
+                return Ok(());
+            }
+            let choice = match resolve_session_mode_choice(&option, &approval) {
+                Ok(choice) => choice,
+                Err(text) => {
+                    reply(handles, message_id, &text).await?;
+                    return Ok(());
+                }
+            };
+            apply_or_reply_session_mode(handles, session_id, directory, &option, &choice, message_id).await?;
+        }
+        ModeAction::Reset => match handles
+            .flow
+            .backend
+            .default_session_mode(session_id, directory)
+            .await
+        {
+            Ok(Some(default)) => {
+                let choice = match resolve_session_mode_choice(&option, &default) {
+                    Ok(choice) => choice,
+                    Err(text) => {
+                        reply(handles, message_id, &text).await?;
+                        return Ok(());
+                    }
+                };
+                match apply_session_mode_choice(handles, session_id, directory, &choice).await {
+                    Ok(_) => reply(handles, message_id, &session_mode_success_text(&choice)).await?,
+                    Err(text) => reply(handles, message_id, &text).await?,
+                }
+            }
+            Ok(None) => reply(handles, message_id, NO_DEFAULT_SESSION_MODE).await?,
+            Err(error) => {
+                reply(handles, message_id, &format!("⚠️ 读取会话模式失败：{error}")).await?;
+            }
+        },
+        ModeAction::Usage => {
+            reply(handles, message_id, SESSION_MODE_USAGE).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn apply_or_reply_session_mode(
+    handles: &CommandHandles,
+    session_id: &str,
+    directory: Option<&str>,
+    option: &SessionConfigOption,
+    choice: &SessionConfigOptionChoice,
+    message_id: &str,
+) -> crate::error::Result<()> {
+    if option.current_value.as_select() == Some(choice.value.as_str()) {
+        reply(handles, message_id, &session_mode_no_change_text(choice)).await?;
+        return Ok(());
+    }
+    match apply_session_mode_choice(handles, session_id, directory, choice).await {
+        Ok(_) => reply(handles, message_id, &session_mode_success_text(choice)).await?,
+        Err(text) => reply(handles, message_id, &text).await?,
     }
     Ok(())
 }

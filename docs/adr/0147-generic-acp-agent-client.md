@@ -99,6 +99,18 @@
 > `local-` namespace prefix and append seven Hex characters (`local-8f5f7d3`)
 > while `ses_` keeps its existing seven-character display hash.
 
+> **Amended (2027-01-01, #1601, ACP category mapping)**: Session Config
+> Options map by ACP `category`, not by agent name: `model` owns `/model`,
+> `mode` owns `/mode`, `thought_level` owns `/think`, and every remaining
+> select/grouped-select/boolean option is owned by `/settings`. Legacy ACP
+> `modes` feeds the same `/mode` surface when `configOptions` is absent. ACP
+> carries no agent-selection surface, so `/agent` reports unavailable for ACP
+> sessions instead of showing a session mode as an Agent; Codex keeps its
+> Thread Settings `/mode` path. `/mode --reset` restores the Session's recorded
+> default when one exists, and `/status` reports an ACP `thought_level` option
+> beside the model. This supersedes decision 6's sentence that mapped ACP
+> `mode`/legacy modes to `/agent`.
+
 ## Context
 
 ADR-0090 decision 4 put ACP aside as a later, cola-owned mode for breadth:

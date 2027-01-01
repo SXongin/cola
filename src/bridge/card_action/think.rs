@@ -34,14 +34,90 @@ pub(crate) fn run_clear<'a>(
     Box::pin(async move { pick(app, value, true).await })
 }
 
+fn resolve_picked(
+    app: &Arc<App>,
+    thread_key: &crate::config::ThreadKey,
+    value: &serde_json::Value,
+) -> Result<String, CardActionResult> {
+    if let (Some(token), Some(choice)) = (
+        value.get("picker_token").and_then(serde_json::Value::as_str),
+        value.get("picker_choice").and_then(serde_json::Value::as_str),
+    ) {
+        return match app.core.picker_choices.resolve(token, thread_key, choice) {
+            Some(target) => Ok(target.value),
+            None => Err(CardActionResult {
+                card: None,
+                toast: Some("此思考等级选择已过期，请重新发送 `/think`。".to_string()),
+            }),
+        };
+    }
+    Ok(value
+        .get("value")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string())
+}
+
+async fn pick_config_option(
+    core: &std::sync::Arc<crate::bridge::core::SharedCore>,
+    thread_key: &crate::config::ThreadKey,
+    settings: &crate::bridge::session::SessionSettings,
+    option: crate::backend::types::SessionConfigOption,
+    picked: String,
+    clear: bool,
+    directory: Option<&str>,
+) -> Option<CardActionResult> {
+    let toast = |text: String| {
+        Some(CardActionResult {
+            card: None,
+            toast: Some(text),
+        })
+    };
+    if clear || picked.is_empty() {
+        return toast(
+            "当前 Agent 通过会话配置提供思考等级，没有可清除的默认值；请直接选择等级。".to_string(),
+        );
+    }
+    let choice = match crate::bridge::config_option_pick::resolve_choice(&option, &picked, "思考等级") {
+        Ok(choice) => choice,
+        Err(text) => return toast(text),
+    };
+    let session_id = settings
+        .session_id
+        .as_deref()
+        .expect("a thought-level option belongs to a live session");
+    if option.current_value.as_select() != Some(choice.value.as_str()) {
+        let selected = crate::backend::types::SessionConfigOptionValue::Select(choice.value.clone());
+        match core
+            .client
+            .set_session_config_option(session_id, &option.id, &selected, directory)
+            .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return toast(format!(
+                    "当前 Agent Client（{}）不提供思考等级，`/think` 不可用。",
+                    core.client.client_name()
+                ));
+            }
+            Err(error) => return toast(format!("⚠️ 设置思考等级失败：{error}")),
+        }
+    }
+    let label = crate::bridge::config_option_pick::choice_label(&choice);
+    let (card, _error) = crate::feishu::card::command::think_card(&core.command_handles(), thread_key).await;
+    Some(CardActionResult {
+        card,
+        toast: Some(format!("Thinking: {label}（已更新）")),
+    })
+}
+
 async fn pick(app: &Arc<App>, value: &serde_json::Value, clear: bool) -> Option<CardActionResult> {
     let core = &app.core;
-    let picked = value
-        .get("value")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
     let thread_key = thread_key_from_value(value);
+    let picked = match resolve_picked(app, &thread_key, value) {
+        Ok(picked) => picked,
+        Err(result) => return Some(result),
+    };
     let Some(settings) = core.session_settings(&thread_key).await else {
         return Some(CardActionResult {
             card: None,
@@ -51,6 +127,28 @@ async fn pick(app: &Arc<App>, value: &serde_json::Value, clear: bool) -> Option<
             )),
         });
     };
+    let directory = (!settings.directory.is_empty()).then_some(settings.directory.as_str());
+    let thought_option = match settings.session_id.as_deref() {
+        Some(session_id) => {
+            match core
+                .client
+                .session_thought_level_option(session_id, directory)
+                .await
+            {
+                Ok(option) => option,
+                Err(error) => {
+                    return Some(CardActionResult {
+                        card: None,
+                        toast: Some(format!("⚠️ 读取思考等级失败：{error}")),
+                    });
+                }
+            }
+        }
+        None => None,
+    };
+    if let Some(option) = thought_option {
+        return pick_config_option(core, &thread_key, &settings, option, picked, clear, directory).await;
+    }
     if !clear
         && let Some((provider, model)) = core.effective_model(&settings).await
         && let Some(variants) = core.model_variants(&provider, &model).await

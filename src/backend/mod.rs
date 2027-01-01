@@ -52,8 +52,8 @@ use crate::error::Result;
 use types::{
     AgentInfo, AuthRequest, AuthRetryOutcome, CreateSessionInput, FormAnswer, McpServerStatus, ModelInfo,
     ModelSurface, ModelSurfaceQuery, PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session,
-    SessionCapabilities, SessionInfo, SessionList, SessionListQuery, SessionSelection, SessionStatus,
-    ThreadSettings, ThreadSettingsPatch,
+    SessionCapabilities, SessionConfigOption, SessionConfigOptionValue, SessionInfo, SessionList,
+    SessionListQuery, SessionSelection, SessionStatus, ThreadSettings, ThreadSettingsPatch,
 };
 
 /// One skill a caller attaches to a prompt (spec #652): a small generation-neutral
@@ -1397,6 +1397,72 @@ pub trait Backend: ServerLifecycle + Send + Sync {
         Ok(None)
     }
 
+    /// The Session's selectable **Session Mode** option (`/mode`) when the
+    /// client exposes one as a Session Config Option (or ACP legacy modes).
+    /// `Ok(None)` is not-applicable: Codex serves `/mode` through Thread
+    /// Settings instead, and OpenCode has no session-mode config option.
+    async fn session_mode_option(
+        &self,
+        session_id: &str,
+        directory: Option<&str>,
+    ) -> Result<Option<SessionConfigOption>> {
+        Ok(self
+            .session_config_options(session_id, directory)
+            .await?
+            .and_then(|options| options.into_iter().find(|option| option.is_mode())))
+    }
+
+    /// Select one value of the Session Mode option and return the updated
+    /// option. `Ok(None)` means not-applicable (no session-mode surface).
+    async fn set_session_mode(
+        &self,
+        session_id: &str,
+        value: &str,
+        directory: Option<&str>,
+    ) -> Result<Option<SessionConfigOption>> {
+        let Some(option) = self.session_mode_option(session_id, directory).await? else {
+            return Ok(None);
+        };
+        let Some(choice) = option.choice(value) else {
+            return Err(crate::error::BridgeError::State(format!(
+                "invalid value `{value}` for session mode `{}`",
+                option.id
+            )));
+        };
+        let selected = SessionConfigOptionValue::Select(choice.value.clone());
+        let Some(options) = self
+            .set_session_config_option(session_id, &option.id, &selected, directory)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(options.into_iter().find(|option| option.is_mode()))
+    }
+
+    /// The Session's recorded server default for `/mode --reset`, when the
+    /// client tracks one. `Ok(None)` means no default is available.
+    async fn default_session_mode(
+        &self,
+        _session_id: &str,
+        _directory: Option<&str>,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// The Session's selectable **Thought Level** option (`/think`) when the
+    /// client exposes one as a Session Config Option. `Ok(None)` means the
+    /// client uses the model-variant `/think` surface instead.
+    async fn session_thought_level_option(
+        &self,
+        session_id: &str,
+        directory: Option<&str>,
+    ) -> Result<Option<SessionConfigOption>> {
+        Ok(self
+            .session_config_options(session_id, directory)
+            .await?
+            .and_then(|options| options.into_iter().find(|option| option.is_thought_level())))
+    }
+
     /// Whether this Session currently exposes the **Model Surface**
     /// (`/model`). The default follows the attachment capability; ACP ensures
     /// the Session is live and checks its own `model`-category option, so a
@@ -1409,9 +1475,10 @@ pub trait Backend: ServerLifecycle + Send + Sync {
         Ok(self.capabilities().models)
     }
 
-    /// Whether this Session currently exposes agent/mode selection (`/agent`).
-    /// The default follows the attachment capability; ACP ensures the Session
-    /// is live and checks its mode option or legacy modes.
+    /// Whether this Session currently exposes agent selection (`/agent`).
+    /// The default follows the attachment capability. ACP carries no agent
+    /// selection category, so its sessions report false and `/mode` owns the
+    /// `mode`-category option instead.
     async fn session_supports_agent(
         &self,
         _session_id: Option<&str>,
@@ -1422,7 +1489,8 @@ pub trait Backend: ServerLifecycle + Send + Sync {
 
     /// Whether this Session currently exposes generic Session Config Options
     /// (`/settings`). The default follows the attachment capability; ACP
-    /// ensures the Session is live and checks for a non-model/mode option.
+    /// ensures the Session is live and checks for an option outside the
+    /// `model`/`mode`/`thought_level` categories.
     async fn session_supports_settings(
         &self,
         _session_id: Option<&str>,

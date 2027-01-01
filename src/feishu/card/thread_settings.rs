@@ -24,6 +24,7 @@ pub(crate) const MODE_ACTION: &str = "mode";
 pub(crate) const MODE_OP_SELECT: &str = "select";
 pub(crate) const MODE_OP_CONFIRM: &str = "confirm";
 pub(crate) const MODE_OP_CANCEL: &str = "cancel";
+pub(crate) const MODE_OP_CHOOSE: &str = "choose";
 
 /// One mode-line clip, before the markdown sanitizer expands `<`.
 const MODE_LINE_CHARS: usize = 400;
@@ -107,6 +108,16 @@ pub(crate) fn build_mode_progress_card(lead: &str) -> Value {
 /// original controls are already gone; a later `/mode` opens a fresh card.
 pub(crate) fn build_mode_error_card(text: &str) -> Value {
     card_shell("🎛 线程模式", "orange", vec![clipped_markdown(text)])
+}
+
+/// The control-free ack for a `/mode` Session Config Option click.
+pub(crate) fn build_session_mode_progress_card(lead: &str) -> Value {
+    card_shell("🎛 会话模式", "blue", vec![clipped_markdown(lead)])
+}
+
+/// The out-of-ack error/refusal card for a `/mode` Session Config Option click.
+pub(crate) fn build_session_mode_error_card(text: &str) -> Value {
+    card_shell("🎛 会话模式", "orange", vec![clipped_markdown(text)])
 }
 
 pub(crate) fn build_mode_card(thread_key: &ThreadKey, session_id: &str, settings: &ThreadSettings) -> Value {

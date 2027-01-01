@@ -15,13 +15,16 @@ use crate::bridge::card_action::VerbFuture;
 use crate::bridge::handler::{App, CardActionResult, thread_key_from_value};
 use crate::bridge::handles::CommandHandles;
 use crate::bridge::mode::{
-    ACTIVE_SESSION_ONLY, ChangePlan, ModeTarget, apply_patch, capability_text, no_change_text,
-    no_session_text, plan_change, read_settings, resolve_target, success_text, unsupported_update_text,
+    ACTIVE_SESSION_ONLY, ChangePlan, ModeTarget, apply_patch, apply_session_mode_choice, capability_text,
+    no_change_text, no_session_text, plan_change, read_session_mode_option, read_settings,
+    resolve_session_mode_choice, resolve_target, session_mode_card, session_mode_no_change_text,
+    session_mode_success_text, success_text, unsupported_update_text,
 };
 use crate::config::ThreadKey;
 use crate::feishu::card::thread_settings::{
-    MODE_OP_CANCEL, MODE_OP_CONFIRM, MODE_OP_SELECT, ModeChange, build_mode_cancelled_card,
+    MODE_OP_CANCEL, MODE_OP_CHOOSE, MODE_OP_CONFIRM, MODE_OP_SELECT, ModeChange, build_mode_cancelled_card,
     build_mode_card_with_notice, build_mode_confirm_card, build_mode_error_card, build_mode_progress_card,
+    build_session_mode_error_card, build_session_mode_progress_card,
 };
 
 pub(crate) fn run<'a>(
@@ -179,8 +182,119 @@ async fn perform(
     }
 }
 
+fn resolve_session_mode_click(
+    app: &Arc<App>,
+    thread_key: &ThreadKey,
+    value: &Value,
+) -> Result<String, String> {
+    if let (Some(token), Some(choice)) = (
+        value.get("picker_token").and_then(Value::as_str),
+        value.get("picker_choice").and_then(Value::as_str),
+    ) {
+        return app
+            .core
+            .picker_choices
+            .resolve(token, thread_key, choice)
+            .map(|target| target.value)
+            .ok_or_else(|| "⚠️ 此会话模式选择已过期，请重新发送 `/mode`。".to_string());
+    }
+    Ok(value
+        .get("value")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string())
+}
+
+async fn perform_session_mode_choose(
+    handles: &CommandHandles,
+    thread_key: &ThreadKey,
+    callback_session: Option<&str>,
+    picked: String,
+) -> Value {
+    let (session_id, directory) = match resolve_target(handles, thread_key).await {
+        ModeTarget::NoSession => return build_session_mode_error_card(&no_session_text(thread_key)),
+        ModeTarget::Pending => return build_session_mode_error_card(ACTIVE_SESSION_ONLY),
+        ModeTarget::Active {
+            session_id,
+            directory,
+        } => (session_id, directory),
+    };
+    if let Some(callback_session) = callback_session.filter(|id| !id.is_empty())
+        && callback_session != session_id
+    {
+        return build_session_mode_error_card("⚠️ 当前会话已切换，请重新打开 `/mode`。");
+    }
+    let option = match read_session_mode_option(handles, &session_id, directory.as_deref()).await {
+        Ok(option) => option,
+        Err(text) => return build_session_mode_error_card(&text),
+    };
+    let choice = match resolve_session_mode_choice(&option, &picked) {
+        Ok(choice) => choice,
+        Err(text) => return build_session_mode_error_card(&text),
+    };
+    if option.current_value.as_select() == Some(choice.value.as_str()) {
+        return session_mode_card(
+            handles,
+            thread_key,
+            &session_id,
+            &option,
+            Some(&session_mode_no_change_text(&choice)),
+        );
+    }
+    match apply_session_mode_choice(handles, &session_id, directory.as_deref(), &choice).await {
+        Ok(updated) => session_mode_card(
+            handles,
+            thread_key,
+            &session_id,
+            &updated,
+            Some(&session_mode_success_text(&choice)),
+        ),
+        Err(text) => build_session_mode_error_card(&text),
+    }
+}
+
+async fn handle_session_mode_choose(
+    app: &Arc<App>,
+    value: &Value,
+    callback_started: Instant,
+) -> Option<CardActionResult> {
+    let thread_key = thread_key_from_value(value);
+    let picked = match resolve_session_mode_click(app, &thread_key, value) {
+        Ok(picked) => picked,
+        Err(text) => return toast(text),
+    };
+    let Some(message_id) = value
+        .get("open_message_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return toast("⚠️ 无法定位会话模式卡片，请重新打开 `/mode`。");
+    };
+    let callback_session = value
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let message_id = message_id.to_string();
+    let core = Arc::clone(&app.core);
+    let patch_after = callback_started + crate::feishu::ws::CARD_ACK_BUDGET;
+    tokio::spawn(async move {
+        let handles = core.command_handles();
+        let card =
+            perform_session_mode_choose(&handles, &thread_key, callback_session.as_deref(), picked).await;
+        patch_after_ack(&handles, &message_id, &card, patch_after).await;
+    });
+    Some(CardActionResult {
+        card: Some(build_session_mode_progress_card("正在切换会话模式…")),
+        toast: None,
+    })
+}
+
 async fn handle(app: &Arc<App>, value: &Value, callback_started: Instant) -> Option<CardActionResult> {
     let op = value.get("op").and_then(Value::as_str).unwrap_or("");
+    if op == MODE_OP_CHOOSE {
+        return handle_session_mode_choose(app, value, callback_started).await;
+    }
     if op == MODE_OP_CANCEL {
         return Some(CardActionResult {
             card: Some(build_mode_cancelled_card()),

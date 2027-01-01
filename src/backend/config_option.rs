@@ -48,17 +48,26 @@ impl SessionConfigOption {
             .is_some_and(|category| category.eq_ignore_ascii_case("model"))
     }
 
-    /// Whether this option is the agent/mode picker (`/agent`).
+    /// Whether this option is the Session mode picker (`/mode`). ACP's
+    /// `category: "mode"` selects how the session behaves (for example its
+    /// approval policy or plan/build mode); it is not an Agent selector.
     pub fn is_mode(&self) -> bool {
         self.category
             .as_deref()
             .is_some_and(|category| category.eq_ignore_ascii_case("mode"))
     }
 
-    /// Whether this option belongs to `/settings` rather than `/model` or
-    /// `/agent`.
+    /// Whether this option is the reasoning/thought level picker (`/think`).
+    pub fn is_thought_level(&self) -> bool {
+        self.category
+            .as_deref()
+            .is_some_and(|category| category.eq_ignore_ascii_case("thought_level"))
+    }
+
+    /// Whether this option belongs to generic `/settings` rather than the
+    /// dedicated `/model`, `/mode` or `/think` pickers.
     pub fn belongs_to_settings(&self) -> bool {
-        !self.is_model() && !self.is_mode()
+        !self.is_model() && !self.is_mode() && !self.is_thought_level()
     }
 }
 

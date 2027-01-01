@@ -658,7 +658,6 @@ fn load_replay_applies_parent_config_and_mode_while_child_state_stays_historical
         "current_mode_update applies to the loading parent: {:?}",
         options[0].current_value
     );
-    assert!(store.observed_config_capabilities().modes);
 
     announce_child(&store, 2, "child_hist", json!({ "state": "running" }));
     store_update_gen(

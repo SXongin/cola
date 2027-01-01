@@ -327,7 +327,7 @@ async fn mode_without_thread_settings_capability_is_unavailable_and_shows_no_car
     assert_eq!(replies.len(), 2);
     for reply in &replies {
         assert!(
-            reply.contains("Thread Settings") && reply.contains("不可用"),
+            reply.contains("会话模式") && reply.contains("不可用"),
             "the capability refusal keeps the existing convention: {reply}"
         );
     }

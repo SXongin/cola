@@ -274,7 +274,6 @@ pub(crate) struct AcpSessionStore {
 #[derive(Default)]
 pub(crate) struct ObservedConfigCapabilities {
     pub(crate) models: bool,
-    pub(crate) modes: bool,
     pub(crate) settings: bool,
 }
 
@@ -1179,7 +1178,6 @@ impl AcpSessionStore {
         }
         let mut observed = ObservedConfigCapabilities {
             models: true,
-            modes: true,
             settings: true,
         };
         for session in live {
@@ -1187,19 +1185,10 @@ impl AcpSessionStore {
             if let Some(options) = &session.config_options {
                 for option in options {
                     flags.models |= option.is_model();
-                    flags.modes |= option.is_mode();
                     flags.settings |= option.belongs_to_settings();
                 }
             }
-            if session
-                .legacy_modes
-                .as_ref()
-                .is_some_and(|modes| !modes.available_modes.is_empty())
-            {
-                flags.modes = true;
-            }
             observed.models &= flags.models;
-            observed.modes &= flags.modes;
             observed.settings &= flags.settings;
         }
         observed

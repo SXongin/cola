@@ -892,7 +892,9 @@ impl SessionsHandle {
             )
             .await
         {
-            model.variant = settings.variant.clone();
+            if model.variant.is_none() {
+                model.variant = settings.variant.clone();
+            }
             return Some(model);
         }
         // The `/model` mirror. Its variant is the separate `/think` field on

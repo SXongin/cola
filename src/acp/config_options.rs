@@ -238,7 +238,7 @@ use std::sync::Arc;
 use serde_json::json;
 
 use crate::backend::types::{
-    AgentInfo, ChangeScope, ModelOption, ModelScope, ModelSelection, ModelSurface, ModelSurfaceQuery,
+    ChangeScope, ModelOption, ModelScope, ModelSelection, ModelSurface, ModelSurfaceQuery,
 };
 use crate::error::{BridgeError, Result as BridgeResult};
 
@@ -247,102 +247,147 @@ use super::request::{RpcFailure, request_classified_with_origin};
 use super::transport::AcpProcess;
 
 impl AcpClient {
-    pub(crate) async fn agents_for_session(&self, session_id: Option<&str>) -> BridgeResult<Vec<AgentInfo>> {
-        let Some(session_id) = session_id else {
-            return Ok(Vec::new());
-        };
-        let session_lock = self.session_lock(session_id);
-        let _operation = session_lock.lock().await;
-        self.ensure_session_live(session_id).await?;
-        if let Some(option) = self.session_mode_option(session_id) {
-            return Ok(option
-                .choices()
-                .into_iter()
-                .map(|choice| AgentInfo {
-                    value: Some(choice.value.clone()),
-                    name: if choice.name.is_empty() {
-                        choice.value.clone()
-                    } else {
-                        choice.name.clone()
-                    },
-                    description: choice.description.clone(),
-                    mode: Some("primary".to_string()),
-                    hidden: Some(false),
-                })
-                .collect());
-        }
-        Ok(self
-            .sessions
-            .legacy_modes(session_id)
-            .map(|modes| {
-                modes
-                    .available_modes
-                    .into_iter()
-                    .map(|mode| AgentInfo {
-                        value: Some(mode.id),
-                        name: mode.name,
-                        description: mode.description,
-                        mode: Some("primary".to_string()),
-                        hidden: Some(false),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default())
+    /// The Session's mode option: the `mode`-category Session Config Option
+    /// when the agent advertises config options, else the legacy `modes`
+    /// field. ACP prefers `configOptions` over legacy `modes`.
+    fn config_mode_option(&self, session_id: &str) -> Option<SessionConfigOption> {
+        self.sessions
+            .config_options(session_id)
+            .and_then(|options| options.into_iter().find(|option| option.is_mode()))
     }
 
-    pub(crate) async fn agent_for_session(&self, session_id: &str) -> BridgeResult<Option<String>> {
-        let session_lock = self.session_lock(session_id);
-        let _operation = session_lock.lock().await;
-        self.ensure_session_live(session_id).await?;
-        if let Some(option) = self.session_mode_option(session_id)
-            && let Some(current) = option.current_value.as_select()
-        {
-            return Ok(Some(
-                option
-                    .choice(current)
-                    .map(|choice| choice.name.clone())
-                    .unwrap_or_else(|| current.to_string()),
-            ));
+    fn legacy_mode_option(&self, session_id: &str) -> Option<SessionConfigOption> {
+        let modes = self.sessions.legacy_modes(session_id)?;
+        if modes.available_modes.is_empty() {
+            return None;
         }
-        let Some(modes) = self.sessions.legacy_modes(session_id) else {
-            return Ok(None);
-        };
-        Ok(modes
+        let options = modes
             .available_modes
-            .iter()
-            .find(|mode| mode.id == modes.current_mode_id)
-            .map(|mode| mode.name.clone())
-            .or_else(|| (!modes.current_mode_id.is_empty()).then(|| modes.current_mode_id.clone())))
+            .into_iter()
+            .map(|mode| SessionConfigOptionChoice {
+                value: mode.id,
+                name: mode.name,
+                description: mode.description,
+            })
+            .collect::<Vec<_>>();
+        let current = if modes.current_mode_id.is_empty() {
+            options
+                .first()
+                .map(|choice| choice.value.clone())
+                .unwrap_or_default()
+        } else {
+            modes.current_mode_id
+        };
+        Some(SessionConfigOption {
+            id: "mode".to_string(),
+            name: "Mode".to_string(),
+            description: None,
+            category: Some("mode".to_string()),
+            kind: SessionConfigOptionKind::Select,
+            current_value: SessionConfigOptionValue::Select(current),
+            options,
+            groups: Vec::new(),
+        })
     }
 
-    /// The recorded server default mode for `/agent --reset`, validated against
-    /// the current mode surface. An unrecorded or no-longer-valid default fails
-    /// closed (`None`) instead of selecting the first option.
-    pub(crate) async fn default_agent_mode_for_session(
+    fn mode_option(&self, session_id: &str) -> Option<SessionConfigOption> {
+        if self.sessions.config_options(session_id).is_some() {
+            self.config_mode_option(session_id)
+        } else {
+            self.legacy_mode_option(session_id)
+        }
+    }
+
+    pub(crate) async fn mode_option_for_session(
         &self,
         session_id: &str,
-    ) -> BridgeResult<Option<String>> {
+    ) -> BridgeResult<Option<SessionConfigOption>> {
+        let session_lock = self.session_lock(session_id);
+        let _operation = session_lock.lock().await;
+        self.ensure_session_live(session_id).await?;
+        Ok(self.mode_option(session_id))
+    }
+
+    /// The recorded server default mode for `/mode --reset`, validated against
+    /// the current mode surface. An unrecorded or no-longer-valid default fails
+    /// closed (`None`) instead of selecting the first option.
+    pub(crate) async fn default_session_mode_for(&self, session_id: &str) -> BridgeResult<Option<String>> {
         let session_lock = self.session_lock(session_id);
         let _operation = session_lock.lock().await;
         self.ensure_session_live(session_id).await?;
         let Some(default) = self.sessions.default_mode(session_id) else {
             return Ok(None);
         };
-        if let Some(option) = self.session_mode_option(session_id) {
-            return Ok(option
+        Ok(self
+            .mode_option(session_id)
+            .is_some_and(|option| option.choice(&default).is_some())
+            .then_some(default))
+    }
+
+    pub(crate) async fn set_session_mode_for(
+        &self,
+        session_id: &str,
+        value: &str,
+    ) -> BridgeResult<Option<SessionConfigOption>> {
+        if self.sessions.is_child(session_id) {
+            return Err(BridgeError::Client {
+                client: "acp",
+                detail: "ACP child sessions are observed only; mode changes are not permitted for a child"
+                    .to_string(),
+            });
+        }
+        let session_lock = self.session_lock(session_id);
+        let _operation = session_lock.lock().await;
+        let (process, generation) = self.ensure_session_live(session_id).await?;
+        if let Some(option) = self.config_mode_option(session_id) {
+            let choice = option
                 .choices()
                 .into_iter()
-                .any(|choice| choice.value == default)
-                .then_some(default));
+                .find(|choice| choice.value == value)
+                .or_else(|| option.choices().into_iter().find(|choice| choice.name == value))
+                .cloned()
+                .ok_or_else(|| BridgeError::Client {
+                    client: "acp",
+                    detail: format!("unknown ACP session mode `{value}`"),
+                })?;
+            let selected = SessionConfigOptionValue::Select(choice.value);
+            let options = self
+                .set_config_option_locked(&process, generation, session_id, &option, &selected)
+                .await?;
+            return Ok(options
+                .and_then(|options| options.into_iter().find(|option| option.is_mode()))
+                .or_else(|| self.config_mode_option(session_id)));
         }
-        if let Some(modes) = self.sessions.legacy_modes(session_id) {
-            return Ok(modes
-                .available_modes
-                .iter()
-                .any(|mode| mode.id == default)
-                .then_some(default));
+        if self.sessions.config_options(session_id).is_some() {
+            return Ok(None);
         }
-        Ok(None)
+        let Some(modes) = self.sessions.legacy_modes(session_id) else {
+            return Ok(None);
+        };
+        let mode = modes
+            .available_modes
+            .iter()
+            .find(|mode| mode.id == value)
+            .or_else(|| modes.available_modes.iter().find(|mode| mode.name == value))
+            .cloned()
+            .ok_or_else(|| BridgeError::Client {
+                client: "acp",
+                detail: format!("unknown ACP legacy session mode `{value}`"),
+            })?;
+        let (wire_session_id, _cwd) = self.sessions.require_identity(session_id)?;
+        let params = json!({ "sessionId": wire_session_id, "modeId": mode.id });
+        let _ = process
+            .request_with_timeout_with_origin(
+                "session/set_mode",
+                params,
+                self.timeouts.request,
+                Arc::clone(&self.request_origins),
+                session_id,
+            )
+            .await
+            .map_err(AcpClient::client_error)?;
+        self.sessions.apply_legacy_mode_current(session_id, &mode.id);
+        Ok(self.legacy_mode_option(session_id))
     }
 
     pub(crate) async fn session_model_supported(&self, session_id: Option<&str>) -> BridgeResult<bool> {
@@ -356,20 +401,6 @@ impl AcpClient {
             .sessions
             .config_options(session_id)
             .is_some_and(|options| options.iter().any(|option| option.is_model())))
-    }
-
-    pub(crate) async fn session_agent_supported(&self, session_id: Option<&str>) -> BridgeResult<bool> {
-        let Some(session_id) = session_id else {
-            return Ok(false);
-        };
-        let session_lock = self.session_lock(session_id);
-        let _operation = session_lock.lock().await;
-        self.ensure_session_live(session_id).await?;
-        Ok(self.session_mode_option(session_id).is_some()
-            || self
-                .sessions
-                .legacy_modes(session_id)
-                .is_some_and(|modes| !modes.available_modes.is_empty()))
     }
 
     pub(crate) async fn session_settings_supported(&self, session_id: Option<&str>) -> BridgeResult<bool> {
@@ -503,70 +534,6 @@ impl AcpClient {
             }),
             scopes,
         })
-    }
-
-    pub(crate) async fn apply_agent_selection(&self, session_id: &str, agent: &str) -> BridgeResult<()> {
-        if self.sessions.is_child(session_id) {
-            return Err(BridgeError::Client {
-                client: "acp",
-                detail: "ACP child sessions are observed only; mode changes are not permitted for a child"
-                    .to_string(),
-            });
-        }
-        let session_lock = self.session_lock(session_id);
-        let _operation = session_lock.lock().await;
-        let (process, generation) = self.ensure_session_live(session_id).await?;
-        if let Some(option) = self.session_mode_option(session_id) {
-            let choice = option
-                .choices()
-                .into_iter()
-                .find(|choice| choice.value == agent)
-                .or_else(|| option.choices().into_iter().find(|choice| choice.name == agent))
-                .ok_or_else(|| BridgeError::Client {
-                    client: "acp",
-                    detail: format!("unknown ACP session mode `{agent}`"),
-                })?;
-            let value = SessionConfigOptionValue::Select(choice.value.clone());
-            self.set_config_option_locked(&process, generation, session_id, &option, &value)
-                .await?;
-            return Ok(());
-        }
-        let Some(modes) = self.sessions.legacy_modes(session_id) else {
-            return Err(BridgeError::Client {
-                client: "acp",
-                detail: "the ACP Session has no mode options".to_string(),
-            });
-        };
-        let mode = modes
-            .available_modes
-            .iter()
-            .find(|mode| mode.id == agent)
-            .or_else(|| modes.available_modes.iter().find(|mode| mode.name == agent))
-            .ok_or_else(|| BridgeError::Client {
-                client: "acp",
-                detail: format!("unknown ACP legacy session mode `{agent}`"),
-            })?;
-        let (wire_session_id, _cwd) = self.sessions.require_identity(session_id)?;
-        let params = json!({ "sessionId": wire_session_id, "modeId": mode.id });
-        let _ = process
-            .request_with_timeout_with_origin(
-                "session/set_mode",
-                params,
-                self.timeouts.request,
-                Arc::clone(&self.request_origins),
-                session_id,
-            )
-            .await
-            .map_err(AcpClient::client_error)?;
-        self.sessions.apply_legacy_mode_current(session_id, &mode.id);
-        Ok(())
-    }
-
-    fn session_mode_option(&self, session_id: &str) -> Option<SessionConfigOption> {
-        self.sessions
-            .config_options(session_id)?
-            .into_iter()
-            .find(|option| option.is_mode())
     }
 
     async fn set_config_option_locked(

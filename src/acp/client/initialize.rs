@@ -141,7 +141,7 @@ pub(super) fn acp_capabilities(observed: ObservedConfigCapabilities) -> AgentCap
         compaction: true,
         usage: UsageMode::Cumulative,
         questions: QuestionMode::Session,
-        modes: observed.modes,
+        modes: false,
         models: observed.models,
         settings: observed.settings,
         diffs: false,

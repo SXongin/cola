@@ -60,12 +60,12 @@ fn command_groups() -> &'static [(&'static str, &'static [(&'static str, &'stati
                 ),
                 ("/agent <名字>", "切换 agent（下条消息生效）"),
                 ("/model <提供方/模型>", "切换模型（下条消息生效）"),
-                ("/settings", "修改当前会话的其余配置项（选择/开关）"),
+                ("/settings", "其余会话配置项（不含 model/mode/thought_level）"),
+                ("/mode [值]", "查看/修改会话模式（Codex 审批/沙盒；ACP mode）"),
                 (
-                    "/mode [<审批策略> [沙盒]]",
-                    "查看/修改当前活动会话的线程模式（放宽到完全放行或从不询问需确认）",
+                    "/think [等级]",
+                    "设置/清除思考等级（模型变体或 ACP thought_level）",
                 ),
-                ("/think [等级]", "设置/清除思考等级（下条消息生效）"),
                 (
                     "#<技能ID>",
                     "加载一个 OpenCode 技能进本条消息的提示词（如 #implement-spec 644；可写多个）",
