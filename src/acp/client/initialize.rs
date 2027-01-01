@@ -50,6 +50,7 @@ pub(super) struct AcpSessionSurfaces {
     pub(super) delete: bool,
     pub(super) title: bool,
     pub(super) load_session: bool,
+    pub(super) options: bool,
 }
 
 fn session_capability_advertised(capabilities: &Value, key: &str) -> bool {
@@ -89,6 +90,7 @@ impl AcpInitialize {
                 .get("loadSession")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            options: session_capability_advertised(&self.agent_capabilities, "options"),
         }
     }
 }
