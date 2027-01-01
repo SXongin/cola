@@ -1551,6 +1551,18 @@ pub trait Backend: ServerLifecycle + Send + Sync {
         None
     }
 
+    /// The client's display label for the Session's current model when that
+    /// label comes from an agent-owned surface rather than a provider/model ref
+    /// (ACP's `model`-category Session Config Option choice name). `Ok(None)`
+    /// falls back to the existing `provider/model` formatting.
+    async fn current_model_label(
+        &self,
+        _session_id: &str,
+        _directory: Option<&str>,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Whether a `/model` provider option opens a real provider→model page.
     /// Codex's provider is a config fact, so stale provider-navigation clicks
     /// must not render an OpenCode-style back button there.
