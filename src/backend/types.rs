@@ -99,7 +99,8 @@ impl SessionListQuery {
         SessionList::new(sessions, truncated)
     }
 
-    fn matches(&self, session: &SessionListInfo) -> bool {
+    /// Whether one session row satisfies this query's structural filters.
+    pub(crate) fn matches(&self, session: &SessionListInfo) -> bool {
         let parent_matches = match &self.parent {
             ParentFilter::Any => true,
             ParentFilter::RootsOnly => !session.is_child(),

@@ -1069,6 +1069,112 @@ fn upsert_listed_never_lists_or_persists_a_child_as_top_level() {
     assert!(listed.is_none());
 }
 
+fn listed_batch(rows: &[(&str, &str, Option<&str>, Option<i64>)]) -> Vec<ListedAcpSession> {
+    rows.iter()
+        .map(|(wire_id, cwd, title, updated_ms)| ListedAcpSession {
+            wire_id: (*wire_id).to_string(),
+            cwd: (*cwd).to_string(),
+            title: title.map(str::to_string),
+            updated_ms: *updated_ms,
+        })
+        .collect()
+}
+
+#[test]
+fn upsert_listed_batch_persists_all_rows_once_and_skips_unchanged_writes() {
+    let (_dir, path, store) = open_sidecar();
+    let rows = listed_batch(&[
+        ("batch-a", "/a", Some("A"), Some(10)),
+        ("batch-b", "/b", Some("B"), Some(20)),
+    ]);
+    let ids = store.upsert_listed_batch(rows, 1).expect("batch upsert");
+    assert_eq!(
+        ids,
+        vec![Some("batch-a".to_string()), Some("batch-b".to_string())]
+    );
+    let persisted = std::fs::read_to_string(&path).expect("persisted metadata");
+    assert!(
+        persisted.contains("batch-a") && persisted.contains("batch-b"),
+        "both rows are written in one batch: {persisted}"
+    );
+    drop(store);
+
+    let reopened = AcpSessionStore::open(path.clone(), "acp").expect("reopen store");
+    assert_eq!(
+        reopened.session_info("batch-a").and_then(|info| info.title),
+        Some("A".to_string())
+    );
+    assert_eq!(
+        reopened.session_info("batch-b").map(|info| info.directory),
+        Some("/b".to_string())
+    );
+    reopened.set_persist_failure(true);
+    let unchanged = reopened
+        .upsert_listed_batch(
+            listed_batch(&[
+                ("batch-a", "/a", Some("A"), Some(10)),
+                ("batch-b", "/b", Some("B"), Some(20)),
+            ]),
+            1,
+        )
+        .expect("unchanged batch skips the sidecar write");
+    assert_eq!(
+        unchanged,
+        vec![Some("batch-a".to_string()), Some("batch-b".to_string())]
+    );
+    let changed = reopened.upsert_listed_batch(
+        listed_batch(&[
+            ("batch-a", "/a", Some("changed"), Some(30)),
+            ("batch-b", "/b", Some("B"), Some(20)),
+        ]),
+        1,
+    );
+    assert!(changed.is_err(), "a changed record still needs persistence");
+    assert_eq!(
+        reopened.session_info("batch-a").and_then(|info| info.title),
+        Some("A".to_string()),
+        "a failed persist leaves in-memory state unchanged"
+    );
+}
+
+#[test]
+fn upsert_listed_batch_persist_failure_rolls_back_every_row() {
+    let (_dir, path, store) = open_sidecar();
+    store.set_persist_failure(true);
+    let error = store
+        .upsert_listed_batch(
+            listed_batch(&[
+                ("batch-a", "/a", Some("A"), Some(10)),
+                ("batch-b", "/b", Some("B"), Some(20)),
+            ]),
+            1,
+        )
+        .expect_err("persistence failure surfaces");
+    assert!(
+        error.to_string().contains("injected persistence failure"),
+        "{error}"
+    );
+    assert!(!store.contains("batch-a") && !store.contains("batch-b"));
+    assert!(store.neutral_for_wire(1, "batch-a").is_none());
+    store.set_persist_failure(false);
+    let ids = store
+        .upsert_listed_batch(
+            listed_batch(&[
+                ("batch-a", "/a", Some("A"), Some(10)),
+                ("batch-b", "/b", Some("B"), Some(20)),
+            ]),
+            1,
+        )
+        .expect("retry after persistence recovers");
+    assert_eq!(
+        ids,
+        vec![Some("batch-a".to_string()), Some("batch-b".to_string())]
+    );
+    drop(store);
+    let reopened = AcpSessionStore::open(path, "acp").expect("reopen after retry");
+    assert!(reopened.contains("batch-a") && reopened.contains("batch-b"));
+}
+
 #[tokio::test]
 async fn listed_child_is_filtered_and_not_prompted_or_loaded_after_restart() {
     let fake = FakeAcpAgent::new();
