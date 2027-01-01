@@ -41,6 +41,9 @@ use crate::feishu::card::tool_view::TaskLiveness;
 use super::Turn;
 use super::flush::FlushOutcome;
 
+mod footer_model;
+pub(super) use footer_model::capture_config_footer_model;
+
 /// How long one completion entry's output read may take (spec #588, #593): the
 /// entry renders once, so the read is spent exactly once, but it must not park
 /// a render pass on a half-open connection. Matches the flows' own request

@@ -118,6 +118,12 @@
 > the ACP session mode rather than an Agent when the client has no
 > agent-selection surface.
 
+> **Amended (2027-01-02, #1601, live smoke turn footer)**: a live ACP Turn
+> captures the model config option's display label and thought-level variant
+> into its card footer at submit time, so a Turn card renders
+> `🤖 <choice label>@<variant>` even though ACP transcript messages carry no
+> per-message model identity.
+
 ## Context
 
 ADR-0090 decision 4 put ACP aside as a later, cola-owned mode for breadth:

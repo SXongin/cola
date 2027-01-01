@@ -208,6 +208,70 @@ async fn turn_card_footer_renders_acp_usage_window_and_cost() {
 }
 
 #[tokio::test]
+async fn turn_card_footer_renders_acp_config_option_model_label_and_thought_level() {
+    let model = json!({
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "custom:deepseek:deepseek-flash",
+        "options": [
+            {
+                "value": "custom:deepseek:deepseek-flash",
+                "name": "custom:deepseek · deepseek-flash"
+            },
+            { "value": "deepseek:deepseek-flash", "name": "DeepSeek · deepseek-flash" }
+        ]
+    })
+    .to_string();
+    let reasoning = json!({
+        "id": "reasoning",
+        "name": "Reasoning",
+        "category": "thought_level",
+        "type": "select",
+        "currentValue": "low",
+        "options": [
+            { "value": "low", "name": "Low" },
+            { "value": "high", "name": "High" }
+        ]
+    })
+    .to_string();
+    let args = vec![
+        "--config-option".to_string(),
+        model,
+        "--config-option".to_string(),
+        reasoning,
+        "--prompt-update".to_string(),
+        update(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "带模型的回答" }
+        })),
+    ];
+    let fixture = acp_bridge_app(&args).await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "用了什么模型？".into(),
+            None,
+        ))
+        .await;
+
+    let body = card_text(&final_card(&fixture.platform).await);
+    assert!(
+        body.contains("🤖 custom:deepseek · deepseek-flash@low"),
+        "ACP config-option model label@thought-level missing from footer: {body}"
+    );
+    assert!(
+        !body.contains("custom/deepseek:deepseek-flash"),
+        "footer must not split the opaque ACP model value: {body}"
+    );
+}
+
+#[tokio::test]
 async fn turn_card_footer_omits_cost_for_usage_only_acp_update() {
     let args = vec![
         "--prompt-update".to_string(),
