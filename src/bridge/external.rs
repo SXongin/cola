@@ -1794,12 +1794,7 @@ pub(crate) async fn session_subtitle(
     .and_then(|info| info.title)
     .unwrap_or_default();
     let clean = crate::feishu::card::clean_session_label(&title);
-    let id_tail: String = session_id
-        .strip_prefix("ses_")
-        .unwrap_or(session_id)
-        .chars()
-        .take(7)
-        .collect();
+    let id_tail = crate::bridge::display::id_tail(session_id);
     if clean.is_empty() {
         id_tail
     } else {

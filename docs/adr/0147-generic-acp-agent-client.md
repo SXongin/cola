@@ -90,6 +90,14 @@
 > current-model ladder reads an ACP model-category Session Config Option's
 > `currentValue` for the live Session, so it names the selected model instead
 > of `未知` when the agent advertises model selection only as a config option.
+>
+> **Amended (2027-01-01, #1601, live smoke Hermes session metadata)**:
+> `session_info_update` notifications update the Session's stored title and
+> `updatedAt` (and persist the title in the ACP sidecar), so an agent that
+> auto-titles a Session without advertising `session/set_title` still reaches
+> card subtitles and `/switch`. Compact card id labels keep a meaningful
+> `local-` namespace prefix and append seven Hex characters (`local-8f5f7d3`)
+> while `ses_` keeps its existing seven-character display hash.
 
 ## Context
 

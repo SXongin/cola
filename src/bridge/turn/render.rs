@@ -48,12 +48,9 @@ use super::flush::FlushOutcome;
 const ENTRY_OUTPUT_READ_TIMEOUT_MS: u64 = 30_000;
 
 /// The session/thread name shown as the card subtitle, formatted as
-/// `<title> · <id-tail>` (e.g. "你好 · 01ba0ed"). The OpenCode server's OWN
-/// session title (what OpenChamber shows) is the single source of truth
-/// (ADR-0007) — fetched on demand, never cached locally. While the server
-/// still has the default `New session - ...` title (or the title is empty),
-/// the id-tail alone identifies the session; the current prompt is never
-/// echoed (the reply context already shows it).
+/// `<title> · <id-tail>` (e.g. "你好 · 01ba0ed"). The server's own session
+/// title is the single source of truth (ADR-0007), fetched on demand and never
+/// cached; an absent/default title falls back to the id-tail (never echoing the prompt).
 pub(super) async fn session_subtitle(
     sessions: &SessionsHandle,
     backend: &Arc<dyn crate::backend::Backend>,
@@ -78,12 +75,7 @@ pub(super) async fn session_subtitle(
     {
         name = crate::feishu::card::clean_session_label(&t);
     }
-    let id_tail: String = session_id
-        .strip_prefix("ses_")
-        .unwrap_or(&session_id)
-        .chars()
-        .take(7)
-        .collect();
+    let id_tail = crate::bridge::display::id_tail(&session_id);
     if name.is_empty() || name == prompt_preview {
         // No echo of the current prompt, but still identify the session.
         id_tail

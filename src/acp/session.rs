@@ -1684,6 +1684,42 @@ impl AcpSession {
         }
     }
 
+    fn apply_session_info_update(&mut self, update: &Value) -> bool {
+        let mut changed = false;
+        match update.get("title") {
+            Some(Value::String(title)) => {
+                let title = title.trim();
+                let next = (!title.is_empty()).then(|| title.to_string());
+                if self.title != next {
+                    self.title = next;
+                    changed = true;
+                }
+            }
+            Some(Value::Null) if self.title.take().is_some() => {
+                changed = true;
+            }
+            _ => {}
+        }
+        let mut timestamp_applied = false;
+        if let Some(updated) = update.get("updatedAt").and_then(Value::as_str)
+            && let Ok(timestamp) = updated.parse::<jiff::Timestamp>()
+        {
+            let ms = timestamp.as_millisecond();
+            timestamp_applied = true;
+            if ms > self.updated_ms {
+                self.updated_ms = ms;
+                changed = true;
+            }
+            if ms > self.last_time_ms {
+                self.last_time_ms = ms;
+            }
+        }
+        if changed && !timestamp_applied {
+            self.touch_updated();
+        }
+        changed
+    }
+
     fn apply_usage_update(&mut self, update: &Value) {
         let Some(usage) = decode_usage_update(update) else {
             tracing::debug!("ignoring malformed ACP usage_update");

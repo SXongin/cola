@@ -16,10 +16,17 @@ pub(crate) fn feishu_side_label(thread_key: &ThreadKey) -> &'static str {
     }
 }
 
-/// The first 7 characters of a session id with its `ses_` prefix stripped —
-/// the compact display hash on cards. `resolve_session` accepts this bare hash
-/// as a query, so a copy-pasted card hash resolves without the `ses_` prefix.
+/// The compact display hash on cards. OpenCode's technical `ses_` prefix is
+/// stripped so seven hash characters remain; Hermes's meaningful `local-`
+/// namespace prefix is kept and seven characters of its 64-hex body follow
+/// (`local-8f5f7d3`), so the display neither hides the prefix nor collapses to
+/// `local-8`. `resolve_session` still resolves the displayed prefix as a
+/// full-id prefix. The stored/submitted session id is never altered.
 pub(crate) fn id_tail(id: &str) -> String {
+    if let Some(body) = id.strip_prefix("local-") {
+        let hash: String = body.chars().take(7).collect();
+        return format!("local-{hash}");
+    }
     id.strip_prefix("ses_").unwrap_or(id).chars().take(7).collect()
 }
 
@@ -101,6 +108,15 @@ mod tests {
         assert_eq!(relative_time(now - 3 * 3_600_000, now), "3h");
         assert_eq!(relative_time(now - 2 * 86_400_000, now), "2d");
         assert_eq!(relative_time(now + 5_000, now), "0s");
+    }
+
+    #[test]
+    fn id_tail_keeps_hermes_local_prefix_and_uses_hash_characters() {
+        assert_eq!(id_tail("ses_1a2b3c4d5e6f7g8h9i0j"), "1a2b3c4");
+        assert_eq!(
+            id_tail("local-8f5f7d363db5936de3325c138a504225dc777ccf2e0d358750c7596168ebf2a2"),
+            "local-8f5f7d3"
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@ use serde_json::Value;
 use crate::acp::config_options::{update_config_options, update_current_mode};
 use crate::backend::types::SessionConfigOptionValue;
 
-use super::{AcpSession, AcpSessionStore, ChunkKind, text_chunk};
+use super::{AcpSession, AcpSessionStore, ChunkKind, PersistedAcpSession, text_chunk};
 
 impl AcpSessionStore {
     /// Fold one `session/update` params payload emitted by `generation` into
@@ -85,8 +85,42 @@ impl AcpSessionStore {
                 }
             }
         }
+        if kind == "session_info_update" {
+            self.apply_session_info_update(&mut state, &target, update);
+            return;
+        }
         if let Some(session) = state.sessions.get_mut(&target) {
             apply_session_update(session, kind, params, &target);
+        }
+    }
+
+    fn apply_session_info_update(&self, state: &mut super::StoreState, target: &str, update: &Value) {
+        let changed = state
+            .sessions
+            .get_mut(target)
+            .is_some_and(|session| session.apply_session_info_update(update));
+        if !changed {
+            return;
+        }
+        let Some(session) = state.sessions.get(target) else {
+            return;
+        };
+        let mut persisted = state.persisted.clone();
+        let mut record = persisted
+            .get(&self.client_id, target)
+            .cloned()
+            .unwrap_or_else(|| PersistedAcpSession::from_session(session));
+        record.title = session.title.clone();
+        record.updated_ms = session.updated_ms;
+        record.lost = session.lost.clone();
+        persisted.insert(&self.client_id, target, record);
+        if let Err(error) = self.persist_records(&persisted) {
+            tracing::warn!(
+                session = %target,
+                "ACP session_info_update could not be persisted: {error}"
+            );
+        } else {
+            state.persisted = persisted;
         }
     }
 }
