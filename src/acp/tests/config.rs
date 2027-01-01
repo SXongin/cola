@@ -697,8 +697,60 @@ async fn status_command_reports_the_acp_model_config_option_current_value() {
     send_command(&app, "/status", "msg_status").await;
     let text = platform.texts().await.join("\n");
     assert!(
-        text.contains("当前：deepseek/deepseek-chat"),
-        "/status reports the ACP model config option: {text}"
+        text.contains("当前：DeepSeek Chat"),
+        "/status reports the ACP model config option choice name: {text}"
+    );
+}
+
+#[tokio::test]
+async fn status_command_uses_the_agent_model_choice_label_for_custom_colon_values() {
+    let options = vec![select_option(
+        "model",
+        "Model",
+        "model",
+        "custom:deepseek:deepseek-flash",
+        choices(&[
+            (
+                "custom:deepseek:deepseek-flash",
+                "custom:deepseek · deepseek-flash",
+            ),
+            ("deepseek:deepseek-flash", "DeepSeek · deepseek-flash"),
+        ]),
+    )];
+    let args = config_args(&options);
+    let (_fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+    send_command(&app, "/status", "msg_status").await;
+    let text = platform.texts().await.join("\n");
+    assert!(
+        text.contains("当前：custom:deepseek · deepseek-flash"),
+        "/status shows Hermes's choice name instead of splitting the opaque value: {text}"
+    );
+    assert!(
+        !text.contains("custom/deepseek:deepseek-flash"),
+        "status must not invent a provider/model split from the ACP value: {text}"
+    );
+}
+
+#[tokio::test]
+async fn status_command_falls_back_to_the_raw_model_value_without_a_choice_label() {
+    let options = vec![select_option(
+        "model",
+        "Model",
+        "model",
+        "raw:opaque:value",
+        choices(&[("other", "Other")]),
+    )];
+    let args = config_args(&options);
+    let (_fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+    send_command(&app, "/status", "msg_status").await;
+    let text = platform.texts().await.join("\n");
+    assert!(
+        text.contains("当前：raw:opaque:value"),
+        "/status falls back to the raw opaque value when no choice matches: {text}"
+    );
+    assert!(
+        !text.contains("raw/opaque:value"),
+        "status must not split an unmatched opaque value: {text}"
     );
 }
 
@@ -725,7 +777,7 @@ async fn status_command_reports_acp_thought_level_config_option_on_current_model
     send_command(&app, "/status", "msg_status").await;
     let text = platform.texts().await.join("\n");
     assert!(
-        text.contains("当前：deepseek/deepseek-chat@high"),
+        text.contains("当前：DeepSeek Chat@high"),
         "/status includes the ACP thought_level config option: {text}"
     );
     assert!(

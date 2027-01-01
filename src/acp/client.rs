@@ -1624,6 +1624,29 @@ impl Backend for AcpClient {
         Some(model)
     }
 
+    async fn current_model_label(
+        &self,
+        session_id: &str,
+        _directory: Option<&str>,
+    ) -> BridgeResult<Option<String>> {
+        let Some(options) = self.config_options_for_session(session_id).await? else {
+            return Ok(None);
+        };
+        let Some(option) = options.into_iter().find(|option| option.is_model()) else {
+            return Ok(None);
+        };
+        let Some(current) = option.current_value.as_select() else {
+            return Ok(None);
+        };
+        Ok(Some(
+            option
+                .choice(current)
+                .map(|choice| choice.name.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| current.to_string()),
+        ))
+    }
+
     async fn list_agents(&self) -> Vec<AgentInfo> {
         Vec::new()
     }

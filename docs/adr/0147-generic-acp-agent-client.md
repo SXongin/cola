@@ -111,6 +111,13 @@
 > beside the model. This supersedes decision 6's sentence that mapped ACP
 > `mode`/legacy modes to `/agent`.
 
+> **Amended (2027-01-02, #1601, live smoke status labels)**: `/status`
+> renders an ACP model config option by the agent's own choice label (falling
+> back to the raw opaque value when no choice matches) instead of splitting the
+> value on `:` into a synthetic provider/model ref; the session summary shows
+> the ACP session mode rather than an Agent when the client has no
+> agent-selection surface.
+
 ## Context
 
 ADR-0090 decision 4 put ACP aside as a later, cola-owned mode for breadth:

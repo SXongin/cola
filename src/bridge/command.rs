@@ -2703,6 +2703,7 @@ pub(crate) async fn handle_command(
                     .map(|variant| format!("@{variant}"))
                     .unwrap_or_default()
             };
+            let directory_arg = (!settings.directory.is_empty()).then_some(settings.directory.as_str());
             let mut lines = Vec::new();
             match settings.session_id.as_deref() {
                 None => {
@@ -2718,17 +2719,29 @@ pub(crate) async fn handle_command(
                         .sessions
                         .effective_selection(&handles.flow.backend, &settings)
                         .await;
-                    let current_line = current
-                        .as_ref()
-                        .map(|model| {
-                            format!(
-                                "{}/{}{}",
-                                model.provider_id,
-                                model.id,
-                                at_level(model.variant.as_deref())
-                            )
-                        })
-                        .unwrap_or_else(|| "未知".to_string());
+                    let label = if current.is_some() {
+                        handles
+                            .flow
+                            .backend
+                            .current_model_label(session_id, directory_arg)
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    let current_line = match (current, label) {
+                        (Some(model), Some(label)) => {
+                            format!("{label}{}", at_level(model.variant.as_deref()))
+                        }
+                        (Some(model), None) => format!(
+                            "{}/{}{}",
+                            model.provider_id,
+                            model.id,
+                            at_level(model.variant.as_deref())
+                        ),
+                        (None, _) => "未知".to_string(),
+                    };
                     lines.push(format!("当前：{current_line}"));
                     if handles.flow.backend.owns_next_turn_pending()
                         && let Some(pending) = pending_label(&handles.flow.backend, session_id).await
@@ -2747,7 +2760,6 @@ pub(crate) async fn handle_command(
             } else {
                 format!("`{}`", settings.directory)
             };
-            let directory_arg = (!settings.directory.is_empty()).then_some(settings.directory.as_str());
             let session_id = settings.session_id.as_deref();
             let agent_supported = handles
                 .flow
