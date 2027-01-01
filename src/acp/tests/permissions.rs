@@ -129,7 +129,7 @@ fn cancelled_response_indices(fake: &FakeAcpAgent) -> Vec<usize> {
                 return None;
             }
             let response: Value = serde_json::from_str(&payload).ok()?;
-            (response["result"]["outcome"] == json!("cancelled")).then_some(index)
+            (response["result"]["outcome"]["outcome"] == json!("cancelled")).then_some(index)
         })
         .collect()
 }
@@ -281,7 +281,7 @@ async fn agent_permission_request_maps_options_context_and_replies_selected_for_
         );
         assert_eq!(
             response["result"],
-            json!({ "outcome": "selected", "optionId": option_id }),
+            json!({ "outcome": { "outcome": "selected", "optionId": option_id } }),
             "{response:?}"
         );
         if index + 1 < chosen.len() {
@@ -315,7 +315,7 @@ async fn cancel_permission_replies_cancelled_for_an_allow_only_request() {
     let responses = fake.wait_for_client_responses(1).await;
     assert_eq!(
         responses[0]["result"],
-        json!({ "outcome": "cancelled" }),
+        json!({ "outcome": { "outcome": "cancelled" } }),
         "{responses:?}"
     );
     assert!(client.list_permissions(None).await.expect("list").is_empty());
@@ -359,7 +359,7 @@ async fn session_cancel_cancels_every_pending_agent_permission() {
     for response in &responses {
         assert_eq!(
             response["result"],
-            json!({ "outcome": "cancelled" }),
+            json!({ "outcome": { "outcome": "cancelled" } }),
             "{response:?}"
         );
         assert!(response["result"].get("optionId").is_none(), "{response:?}");
@@ -413,7 +413,7 @@ async fn permission_arriving_during_session_cancel_window_is_cancelled_before_ca
         (fake
             .client_responses()
             .iter()
-            .filter(|response| response["result"]["outcome"] == json!("cancelled"))
+            .filter(|response| response["result"]["outcome"]["outcome"] == json!("cancelled"))
             .count()
             == 1)
             .then_some(())
@@ -426,7 +426,7 @@ async fn permission_arriving_during_session_cancel_window_is_cancelled_before_ca
     for response in &responses {
         assert_eq!(
             response["result"],
-            json!({ "outcome": "cancelled" }),
+            json!({ "outcome": { "outcome": "cancelled" } }),
             "both permissions answer cancelled: {response:?}"
         );
     }
@@ -477,7 +477,7 @@ async fn session_close_cancels_every_pending_agent_permission() {
     for response in &responses {
         assert_eq!(
             response["result"],
-            json!({ "outcome": "cancelled" }),
+            json!({ "outcome": { "outcome": "cancelled" } }),
             "{response:?}"
         );
     }
@@ -723,7 +723,7 @@ async fn root_set_confirmation_and_agent_permission_remain_distinct() {
     let responses = fake.wait_for_client_responses(2).await;
     assert_eq!(
         response_for(&responses, &agent_wire_id)["result"],
-        json!({ "outcome": "selected", "optionId": "yes_once" }),
+        json!({ "outcome": { "outcome": "selected", "optionId": "yes_once" } }),
         "{responses:?}"
     );
     assert!(client.list_permissions(None).await.expect("list").is_empty());
@@ -867,7 +867,7 @@ async fn prompt_timeout_cancels_pending_permission_and_sends_session_cancel() {
     let responses = fake.wait_for_client_responses(1).await;
     assert_eq!(
         responses[0]["result"],
-        json!({ "outcome": "cancelled" }),
+        json!({ "outcome": { "outcome": "cancelled" } }),
         "a prompt timeout cancels its pending permission: {responses:?}"
     );
     fake.wait_for_requests("session/cancel", 1).await;
@@ -971,7 +971,7 @@ async fn permission_ids_are_unique_across_connections_and_stale_ids_are_not_not_
     let responses = fake2.wait_for_client_responses(1).await;
     assert_eq!(
         responses[0]["result"],
-        json!({ "outcome": "selected", "optionId": "yes_once" }),
+        json!({ "outcome": { "outcome": "selected", "optionId": "yes_once" } }),
         "{responses:?}"
     );
     let resolved_again = client2
@@ -1050,7 +1050,7 @@ async fn cancel_session_permissions_fails_fast_when_transport_delivery_is_lost()
         .await
         .expect("permission handler task")
         .expect("cancelled result");
-    assert_eq!(result, json!({ "outcome": "cancelled" }));
+    assert_eq!(result, json!({ "outcome": { "outcome": "cancelled" } }));
 }
 
 /// The same cancellation window covers `session/close`: a permission arriving
@@ -1102,7 +1102,7 @@ async fn permission_arriving_during_session_close_window_is_cancelled_before_clo
         (fake
             .client_responses()
             .iter()
-            .filter(|response| response["result"]["outcome"] == json!("cancelled"))
+            .filter(|response| response["result"]["outcome"]["outcome"] == json!("cancelled"))
             .count()
             == 1)
             .then_some(())
@@ -1118,7 +1118,7 @@ async fn permission_arriving_during_session_close_window_is_cancelled_before_clo
     for response in &responses {
         assert_eq!(
             response["result"],
-            json!({ "outcome": "cancelled" }),
+            json!({ "outcome": { "outcome": "cancelled" } }),
             "both permissions answer cancelled: {response:?}"
         );
     }
@@ -1231,7 +1231,7 @@ async fn cancel_before_permission_handler_registration_answers_cancelled() {
     )
     .await
     .expect("late handler answers cancelled");
-    assert_eq!(result, json!({ "outcome": "cancelled" }));
+    assert_eq!(result, json!({ "outcome": { "outcome": "cancelled" } }));
     assert!(
         host.list_permissions(None).is_empty(),
         "a cancelled late handler leaves no pending request"
@@ -1259,7 +1259,10 @@ async fn cancel_before_permission_handler_registration_answers_cancelled() {
         .await
         .expect("answer the later request");
     let result = later.await.expect("later handler result");
-    assert_eq!(result, json!({ "outcome": "selected", "optionId": "yes_once" }));
+    assert_eq!(
+        result,
+        json!({ "outcome": { "outcome": "selected", "optionId": "yes_once" } })
+    );
 }
 
 /// Idle `/stop` opens and closes a cancellation window without sending
@@ -1319,7 +1322,7 @@ async fn idle_stop_window_close_rejects_delayed_arrival_and_admits_fresh_one() {
     )
     .await
     .expect("a delayed in-window arrival answers cancelled");
-    assert_eq!(result, json!({ "outcome": "cancelled" }));
+    assert_eq!(result, json!({ "outcome": { "outcome": "cancelled" } }));
     assert!(
         host.list_permissions(None).is_empty(),
         "the delayed arrival is never admitted pending"
@@ -1346,7 +1349,10 @@ async fn idle_stop_window_close_rejects_delayed_arrival_and_admits_fresh_one() {
         .await
         .expect("answer the fresh request");
     let result = fresh.await.expect("fresh handler result");
-    assert_eq!(result, json!({ "outcome": "selected", "optionId": "yes_once" }));
+    assert_eq!(
+        result,
+        json!({ "outcome": { "outcome": "selected", "optionId": "yes_once" } })
+    );
 }
 
 /// A late permission whose Session route was already detached/abandoned still
@@ -1392,6 +1398,6 @@ async fn cancelled_late_permission_after_route_loss_answers_cancelled() {
     )
     .await
     .expect("a cancelled request after route loss still answers cancelled");
-    assert_eq!(result, json!({ "outcome": "cancelled" }));
+    assert_eq!(result, json!({ "outcome": { "outcome": "cancelled" } }));
     assert!(host.list_permissions(None).is_empty());
 }

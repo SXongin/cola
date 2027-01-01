@@ -276,10 +276,10 @@ impl AcpHost {
         answer: oneshot::Receiver<AgentPermissionAnswer>,
     ) -> Result<Value, RpcError> {
         let result = match answer.await {
-            Ok(AgentPermissionAnswer::Selected(option_id)) => {
-                Ok(json!({ "outcome": "selected", "optionId": option_id }))
-            }
-            Ok(AgentPermissionAnswer::Cancelled) => Ok(json!({ "outcome": "cancelled" })),
+            Ok(AgentPermissionAnswer::Selected(option_id)) => Ok(json!({
+                "outcome": { "outcome": "selected", "optionId": option_id }
+            })),
+            Ok(AgentPermissionAnswer::Cancelled) => Ok(json!({ "outcome": { "outcome": "cancelled" } })),
             Err(_) => Err(RpcError::failed(
                 "ACP permission request was cancelled before an answer",
             )),
@@ -1344,13 +1344,15 @@ impl AcpHost {
             }
         };
         if self.wire_cancelled_since(wire_id, arrival.epoch) {
-            return StartedPermission::Immediate(Ok(json!({ "outcome": "cancelled" })));
+            return StartedPermission::Immediate(Ok(json!({ "outcome": { "outcome": "cancelled" } })));
         }
         let (session_id, _cwd) = match self.session_context(params) {
             Ok(context) => context,
             Err(error) => {
                 if self.wire_cancelled_since(wire_id, arrival.epoch) {
-                    return StartedPermission::Immediate(Ok(json!({ "outcome": "cancelled" })));
+                    return StartedPermission::Immediate(Ok(
+                        json!({ "outcome": { "outcome": "cancelled" } }),
+                    ));
                 }
                 return StartedPermission::Immediate(Err(error));
             }
@@ -1368,12 +1370,12 @@ impl AcpHost {
             }
             if let Some(cancelling) = state.cancelling.get_mut(&session_id) {
                 cancelling.deliveries.push((request_id, delivery));
-                return StartedPermission::Immediate(Ok(json!({ "outcome": "cancelled" })));
+                return StartedPermission::Immediate(Ok(json!({ "outcome": { "outcome": "cancelled" } })));
             }
             let neutral_epoch = state.cancel_epochs.get(&session_id).copied().unwrap_or(0);
             let wire_epoch = state.wire_cancel_epochs.get(wire_id).copied().unwrap_or(0);
             if neutral_epoch.max(wire_epoch) > arrival.epoch {
-                return StartedPermission::Immediate(Ok(json!({ "outcome": "cancelled" })));
+                return StartedPermission::Immediate(Ok(json!({ "outcome": { "outcome": "cancelled" } })));
             }
             state.pending.insert(
                 request_id,
