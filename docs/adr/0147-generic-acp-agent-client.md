@@ -131,6 +131,14 @@
 > option is hidden; a custom answer submits that other value for the required
 > base key alongside the note key.
 
+> **Amended (2027-01-02, #1601, ACP session options restore)**: when an agent
+> advertises `sessionCapabilities.options`, reattaching a mapped Session with
+> `session/resume` or `session/load` sends the last known Session Config
+> Option values as setup `configOptions` entries, so choices made through
+> `/model`, `/mode`, `/think` or `/settings` survive cola's idle
+> `session/close` and an agent that reconstructs config from the transcript.
+> Agents without the capability receive the prior restore parameters.
+
 ## Context
 
 ADR-0090 decision 4 put ACP aside as a later, cola-owned mode for breadth:

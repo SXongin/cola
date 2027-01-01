@@ -4,12 +4,30 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use crate::backend::types::{SessionConfigOption, SessionConfigOptionValue};
 use crate::error::{BridgeError, Result as BridgeResult};
 
 use super::initialize::AcpSessionSurfaces;
 use crate::acp::client::{AcpClient, lost_no_restore_error, lost_restore_error};
 use crate::acp::config_options::{config_options_field, legacy_modes_field};
 use crate::acp::transport::AcpProcess;
+
+fn restore_config_entries(options: &[SessionConfigOption]) -> Vec<Value> {
+    options
+        .iter()
+        .filter_map(|option| match &option.current_value {
+            SessionConfigOptionValue::Select(value) if !value.is_empty() => Some(json!({
+                "configId": option.id,
+                "value": value,
+            })),
+            SessionConfigOptionValue::Bool(value) => Some(json!({
+                "configId": option.id,
+                "value": value,
+            })),
+            SessionConfigOptionValue::Select(_) => None,
+        })
+        .collect()
+}
 
 impl AcpClient {
     /// Resume or load one mapped Session on the live agent process. Children
@@ -35,7 +53,17 @@ impl AcpClient {
         let Some((wire_id, cwd)) = self.sessions.identity(session_id) else {
             return Err(BridgeError::SessionNotFound(session_id.to_string()));
         };
-        let params = json!({ "sessionId": wire_id, "cwd": cwd, "mcpServers": [] });
+        let mut params = json!({ "sessionId": wire_id, "cwd": cwd, "mcpServers": [] });
+        if surfaces.options {
+            let entries = self
+                .sessions
+                .config_options(session_id)
+                .map(|options| restore_config_entries(&options))
+                .unwrap_or_default();
+            if !entries.is_empty() {
+                params["configOptions"] = Value::Array(entries);
+            }
+        }
         let restored = self
             .send_restore_request(session_id, generation, &process, surfaces, params)
             .await?;

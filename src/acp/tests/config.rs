@@ -1388,6 +1388,155 @@ async fn current_mode_update_updates_legacy_mode_current() {
     );
 }
 
+#[tokio::test]
+async fn idle_restore_sends_cached_config_options_when_session_options_advertised() {
+    let fake = FakeAcpAgent::new();
+    let options = vec![
+        select_option(
+            "model",
+            "Model",
+            "model",
+            "model-a",
+            choices(&[("model-a", "Model A"), ("model-b", "Model B")]),
+        ),
+        select_option(
+            "mode",
+            "Mode",
+            "mode",
+            "code",
+            choices(&[("code", "Code"), ("architect", "Architect")]),
+        ),
+        boolean_option("ultracode", "Ultracode", "other", false),
+    ];
+    let updated = Value::Array(vec![
+        json!({
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "model-b",
+            "options": [
+                { "value": "model-a", "name": "Model A" },
+                { "value": "model-b", "name": "Model B" }
+            ]
+        }),
+        json!({
+            "id": "mode",
+            "name": "Mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": "architect",
+            "options": [
+                { "value": "code", "name": "Code" },
+                { "value": "architect", "name": "Architect" }
+            ]
+        }),
+        json!({
+            "id": "ultracode",
+            "name": "Ultracode",
+            "category": "other",
+            "type": "boolean",
+            "currentValue": true
+        }),
+    ]);
+    let mut args = config_args(&options);
+    args.extend([
+        arg("--session-capability"),
+        arg("options"),
+        arg("--session-capability"),
+        arg("resume"),
+        arg("--session-capability"),
+        arg("close"),
+        arg("--config-set-result"),
+        updated.to_string(),
+    ]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    let after = client
+        .set_session_config_option(
+            &session_id,
+            "model",
+            &SessionConfigOptionValue::Select("model-b".into()),
+            Some(&directory),
+        )
+        .await
+        .expect("set config")
+        .expect("updated options");
+    assert_eq!(
+        after
+            .iter()
+            .find(|option| option.id == "model")
+            .map(|option| &option.current_value),
+        Some(&SessionConfigOptionValue::Select("model-b".into()))
+    );
+    assert!(
+        client
+            .release_idle_session(&session_id)
+            .await
+            .expect("idle close")
+    );
+    client
+        .session_config_options(&session_id, Some(&directory))
+        .await
+        .expect("restore read")
+        .expect("restored options");
+    let resume = fake
+        .requests()
+        .into_iter()
+        .find(|(method, _)| method == "session/resume")
+        .map(|(_, request)| request)
+        .expect("session/resume restore call");
+    assert_eq!(
+        resume["params"]["configOptions"],
+        json!([
+            { "configId": "model", "value": "model-b" },
+            { "configId": "mode", "value": "architect" },
+            { "configId": "ultracode", "value": true }
+        ])
+    );
+}
+
+#[tokio::test]
+async fn idle_restore_omits_config_options_without_session_options_capability() {
+    let fake = FakeAcpAgent::new();
+    let options = vec![select_option(
+        "model",
+        "Model",
+        "model",
+        "model-a",
+        choices(&[("model-a", "Model A"), ("model-b", "Model B")]),
+    )];
+    let mut args = config_args(&options);
+    args.extend([
+        arg("--session-capability"),
+        arg("resume"),
+        arg("--session-capability"),
+        arg("close"),
+    ]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    assert!(
+        client
+            .release_idle_session(&session_id)
+            .await
+            .expect("idle close")
+    );
+    client
+        .session_config_options(&session_id, Some(&directory))
+        .await
+        .expect("restore read")
+        .expect("restored options");
+    let resume = fake
+        .requests()
+        .into_iter()
+        .find(|(method, _)| method == "session/resume")
+        .map(|(_, request)| request)
+        .expect("session/resume restore call");
+    assert!(resume["params"].get("configOptions").is_none(), "{resume}");
+}
+
 fn persistent_client(fake: &FakeAcpAgent, args: &[String], path: &std::path::Path) -> AcpClient {
     AcpClient::with_sessions_file(
         config_with_args(fake, args),
