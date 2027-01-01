@@ -50,6 +50,49 @@ pub(crate) struct FormField {
 struct CustomCompanion {
     key: String,
     constraint: FieldConstraint,
+    /// The base field's "other"/note option removed from the choice list when
+    /// the companion is merged: a custom answer carries this value for the
+    /// required base key alongside the companion text.
+    other_option: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompanionStyle {
+    Custom,
+    Note,
+}
+
+fn companion_parts(name: &str) -> Option<(&str, CompanionStyle)> {
+    if let Some(base) = name.strip_suffix("_custom").filter(|base| !base.is_empty()) {
+        return Some((base, CompanionStyle::Custom));
+    }
+    name.strip_suffix("_note")
+        .filter(|base| !base.is_empty())
+        .map(|base| (base, CompanionStyle::Note))
+}
+
+fn can_merge_companion(
+    base: &str,
+    companion_key: &str,
+    style: CompanionStyle,
+    required: &[String],
+    base_raw: &Map<String, Value>,
+) -> bool {
+    if required.iter().any(|key| key == companion_key) {
+        return false;
+    }
+    if required.iter().any(|key| key == base) {
+        if style != CompanionStyle::Note {
+            return false;
+        }
+        let has_other = parse_enum_options(base_raw)
+            .ok()
+            .is_some_and(|options| note_other_option(&options).is_some());
+        if !has_other {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -345,21 +388,26 @@ fn parse_form_schema(schema: Option<&Value>) -> Result<FormSchema, RpcError> {
         let raw = raw
             .as_object()
             .ok_or_else(|| invalid(format!("form schema property `{name}` must be an object")))?;
-        let companion_key = format!("{name}_custom");
-        let can_merge = !required.iter().any(|key| key == name || key == &companion_key);
-        let companion = can_merge
-            .then(|| {
-                properties
-                    .get(&companion_key)
-                    .and_then(Value::as_object)
-                    .filter(|companion_raw| is_custom_companion_schema(raw, companion_raw))
-            })
-            .flatten();
+        let companion = ["_custom", "_note"].into_iter().find_map(|suffix| {
+            let key = format!("{name}{suffix}");
+            let style = if suffix == "_custom" {
+                CompanionStyle::Custom
+            } else {
+                CompanionStyle::Note
+            };
+            if !can_merge_companion(name, &key, style, &required, raw) {
+                return None;
+            }
+            let raw_companion = properties.get(&key)?.as_object()?;
+            is_custom_companion_schema(raw, raw_companion).then_some((key, raw_companion, style))
+        });
         let field = parse_field(
             name,
             raw,
             required.iter().any(|key| key == name),
-            companion.map(|companion_raw| (companion_key.as_str(), companion_raw)),
+            companion
+                .as_ref()
+                .map(|(key, raw_companion, style)| (key.as_str(), *raw_companion, *style)),
         )
         .map_err(|detail| invalid(format!("form schema property `{name}`: {detail}")))?;
         fields.push(field);
@@ -388,11 +436,11 @@ fn merged_companion_base<'a>(
     properties: &'a Map<String, Value>,
     required: &[String],
 ) -> Option<&'a str> {
-    let base = name.strip_suffix("_custom").filter(|base| !base.is_empty())?;
-    if required.iter().any(|key| key == base || key == name) {
+    let (base, style) = companion_parts(name)?;
+    let base_raw = properties.get(base)?.as_object()?;
+    if !can_merge_companion(base, name, style, required, base_raw) {
         return None;
     }
-    let base_raw = properties.get(base)?.as_object()?;
     let companion_raw = properties.get(name)?.as_object()?;
     is_custom_companion_schema(base_raw, companion_raw).then_some(base)
 }
@@ -425,11 +473,22 @@ fn merged_custom_constraint(base: &FieldConstraint, companion: FieldConstraint) 
     }
 }
 
+fn note_other_option(options: &[QuestionOption]) -> Option<usize> {
+    options.iter().rposition(|option| {
+        let value = option.value.to_ascii_lowercase();
+        let description = option.description.to_ascii_lowercase();
+        value == "none of the above"
+            || value == "other"
+            || description.contains("different answer")
+            || description.contains("note field")
+    })
+}
+
 fn parse_field(
     name: &str,
     raw: &Map<String, Value>,
     required: bool,
-    companion: Option<(&str, &Map<String, Value>)>,
+    companion: Option<(&str, &Map<String, Value>, CompanionStyle)>,
 ) -> Result<FormField, String> {
     let kind_name = raw
         .get("type")
@@ -458,19 +517,33 @@ fn parse_field(
             ));
         }
     };
-    let (custom, custom_companion) = match companion {
-        Some((companion_key, companion_raw)) => {
+    let (custom, custom_companion, options) = match companion {
+        Some((companion_key, companion_raw, style)) => {
             let (companion_constraint, _, _, _) = parse_string_field(companion_raw)?;
             let constraint = merged_custom_constraint(&constraint, companion_constraint);
+            let (options, other_option) = if style == CompanionStyle::Note {
+                match note_other_option(&options) {
+                    Some(index) => {
+                        let mut options = options;
+                        let removed = options.remove(index);
+                        (options, Some(removed.value))
+                    }
+                    None => (options, None),
+                }
+            } else {
+                (options, None)
+            };
             (
                 true,
                 Some(CustomCompanion {
                     key: companion_key.to_string(),
                     constraint,
+                    other_option,
                 }),
+                options,
             )
         }
-        None => (custom, None),
+        None => (custom, None, options),
     };
     let kind = constraint.kind();
     let masked = kind == FormFieldKind::String
@@ -1435,7 +1508,7 @@ pub(crate) fn accept_content(
     for field in &schema.fields {
         let key = &field.info.key;
         let answer = answers.iter().rev().find(|answer| &answer.key == key);
-        let (target_key, value) = match answer.and_then(|answer| answer.value.as_ref()) {
+        let entries = match answer.and_then(|answer| answer.value.as_ref()) {
             Some(value) => validate_answer_for_field(field, value)
                 .map_err(|detail| format!("field `{key}`: {detail}"))?,
             None => match &field.info.default_value {
@@ -1447,12 +1520,14 @@ pub(crate) fn accept_content(
                 None => continue,
             },
         };
-        content.insert(target_key, value);
+        for (target_key, value) in entries {
+            content.insert(target_key, value);
+        }
     }
     Ok(content)
 }
 
-fn validate_answer_for_field(field: &FormField, value: &FormValue) -> Result<(String, Value), String> {
+fn validate_answer_for_field(field: &FormField, value: &FormValue) -> Result<Vec<(String, Value)>, String> {
     if let Some(companion) = &field.custom_companion
         && let FormValue::Text(text) = value
     {
@@ -1469,9 +1544,14 @@ fn validate_answer_for_field(field: &FormField, value: &FormValue) -> Result<(St
                 } => validate_string_value(*min_length, *max_length, None, value)?,
                 _ => validate_field_value(field, value)?,
             };
-            return Ok((companion.key.clone(), value));
+            let mut entries = Vec::new();
+            if let Some(other) = &companion.other_option {
+                entries.push((field.info.key.clone(), json!(other)));
+            }
+            entries.push((companion.key.clone(), value));
+            return Ok(entries);
         }
     }
     let validated = validate_field_value(field, value)?;
-    Ok((field.info.key.clone(), validated))
+    Ok(vec![(field.info.key.clone(), validated)])
 }

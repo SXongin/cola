@@ -129,6 +129,38 @@ fn opencode_question_form_params() -> Value {
     })
 }
 
+fn codex_question_form_params() -> Value {
+    json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "Codex needs your input to continue.",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "q0": {
+                    "type": "string",
+                    "title": "Which color do you choose: red or blue?",
+                    "description": "Color",
+                    "oneOf": [
+                        { "const": "Red (Recommended)", "title": "Red (Recommended)", "description": "Choose red." },
+                        { "const": "Blue", "title": "Blue", "description": "Choose blue." },
+                        {
+                            "const": "None of the above",
+                            "title": "None of the above",
+                            "description": "Provide a different answer in the note field."
+                        }
+                    ]
+                },
+                "q0_note": {
+                    "type": "string",
+                    "title": "Additional answer or note"
+                }
+            },
+            "required": ["q0"]
+        }
+    })
+}
+
 fn markdown_link_destination(markdown: &str) -> String {
     let start = markdown.find("](").expect("explicit link") + 2;
     let mut out = String::new();
@@ -1528,6 +1560,82 @@ async fn opencode_option_plus_custom_question_card_routes_custom_text_to_compani
     assert_eq!(
         responses[0]["result"],
         json!({ "action": "accept", "content": { "q0_custom": "我的答案" } }),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
+async fn codex_option_plus_note_question_card_renders_one_question_and_custom_answer_routes_note() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let args = script_args(&[("elicitation/create", codex_question_form_params())]);
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[("chat_own", &session, &project_text)],
+    )
+    .await;
+    trigger(&client, &session, "msg_codex_custom").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    assert_eq!(
+        pending[0].questions.len(),
+        1,
+        "q0 and q0_note merge into one question: {:?}",
+        pending[0].questions
+    );
+    let field = &pending[0].questions[0];
+    assert_eq!(field.key, "q0");
+    assert_eq!(field.custom, Some(true));
+    assert!(field.required);
+    assert_eq!(
+        field
+            .options
+            .iter()
+            .map(|option| option.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Red (Recommended)", "Blue"]
+    );
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_own").await;
+    let card = &cards[0];
+    let text = card_text(card);
+    assert!(text.contains("Which color do you choose"), "{text}");
+    assert!(
+        !text.contains("Additional answer or note"),
+        "merged question must not render the separate note question: {text}"
+    );
+    let input = crate::bridge::test_support::card_tags(card, crate::bridge::test_support::ElementTag::Input);
+    assert!(
+        !input.is_empty(),
+        "the merged question renders the custom input: {card}"
+    );
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("standalone question record")
+        .message_id
+        .clone();
+    let submit = custom_answer_submit_callback(card, json!({ "custom_0": "purple" }));
+    app.host_action_on_message(submit, &message_id)
+        .await
+        .expect("submit custom answer");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({
+            "action": "accept",
+            "content": {
+                "q0": "None of the above",
+                "q0_note": "purple"
+            }
+        }),
         "{responses:?}"
     );
 }
@@ -4856,6 +4964,43 @@ fn required_companion_fields_are_not_merged_and_keep_required_schema_keys() {
         .expect_err("required companion must be answered");
     assert!(
         missing.contains("q0_custom") && missing.contains("required"),
+        "{missing}"
+    );
+}
+
+#[test]
+fn codex_note_companion_merges_required_options_and_routes_custom_answer() {
+    let schema = decode_form_schema(codex_question_form_params()["requestedSchema"].clone());
+    assert_eq!(schema.fields.len(), 1, "q0 and q0_note merge into one question");
+    let field = &schema.fields[0];
+    assert_eq!(field.info.key, "q0");
+    assert_eq!(field.info.custom, Some(true));
+    assert!(field.info.required);
+    assert_eq!(
+        field
+            .info
+            .options
+            .iter()
+            .map(|option| option.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Red (Recommended)", "Blue"],
+        "the synthetic other option is replaced by the custom input"
+    );
+
+    let option = crate::acp::elicitation::accept_content(&schema, &[text_answer("q0", "Blue")])
+        .expect("option answer");
+    assert_eq!(option.get("q0"), Some(&json!("Blue")));
+    assert!(!option.contains_key("q0_note"), "{option:?}");
+
+    let custom = crate::acp::elicitation::accept_content(&schema, &[text_answer("q0", "我的答案")])
+        .expect("custom answer");
+    assert_eq!(custom.get("q0"), Some(&json!("None of the above")));
+    assert_eq!(custom.get("q0_note"), Some(&json!("我的答案")));
+
+    let missing = crate::acp::elicitation::accept_content(&schema, &[])
+        .expect_err("required merged question still needs an answer");
+    assert!(
+        missing.contains("q0") && missing.contains("required"),
         "{missing}"
     );
 }

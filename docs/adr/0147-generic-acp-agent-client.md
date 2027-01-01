@@ -124,6 +124,13 @@
 > `🤖 <choice label>@<variant>` even though ACP transcript messages carry no
 > per-message model identity.
 
+> **Amended (2027-01-02, #1601, Codex question note companion)**: ACP form
+> elicitations whose optional plain-string `<base>_note` companion pairs with a
+> required option field (Codex `request_user_input`) merge into one question
+> with the option buttons and the custom-answer input. The synthetic other
+> option is hidden; a custom answer submits that other value for the required
+> base key alongside the note key.
+
 ## Context
 
 ADR-0090 decision 4 put ACP aside as a later, cola-owned mode for breadth:
