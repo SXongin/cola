@@ -41,6 +41,15 @@ pub(crate) struct FormSchema {
 pub(crate) struct FormField {
     pub(crate) info: QuestionInfo,
     constraint: FieldConstraint,
+    /// OpenCode-style `<base>_custom` companion merged into this field: a
+    /// custom typed answer is emitted under `key`, never the base option key.
+    custom_companion: Option<CustomCompanion>,
+}
+
+#[derive(Debug, Clone)]
+struct CustomCompanion {
+    key: String,
+    constraint: FieldConstraint,
 }
 
 #[derive(Debug, Clone)]
@@ -330,11 +339,27 @@ fn parse_form_schema(schema: Option<&Value>) -> Result<FormSchema, RpcError> {
         if name.is_empty() {
             return Err(invalid("form schema property names must not be empty"));
         }
+        if merged_companion_base(name, properties).is_some() {
+            continue;
+        }
         let raw = raw
             .as_object()
             .ok_or_else(|| invalid(format!("form schema property `{name}` must be an object")))?;
-        let field = parse_field(name, raw, required.iter().any(|key| key == name))
-            .map_err(|detail| invalid(format!("form schema property `{name}`: {detail}")))?;
+        let companion_key = format!("{name}_custom");
+        let companion = properties
+            .get(&companion_key)
+            .and_then(Value::as_object)
+            .filter(|companion_raw| is_custom_companion_schema(raw, companion_raw));
+        let is_required = required
+            .iter()
+            .any(|key| key == name || (companion.is_some() && key == &companion_key));
+        let field = parse_field(
+            name,
+            raw,
+            is_required,
+            companion.map(|companion_raw| (companion_key.as_str(), companion_raw)),
+        )
+        .map_err(|detail| invalid(format!("form schema property `{name}`: {detail}")))?;
         fields.push(field);
     }
     for key in &required {
@@ -347,7 +372,56 @@ fn parse_form_schema(schema: Option<&Value>) -> Result<FormSchema, RpcError> {
     Ok(FormSchema { fields })
 }
 
-fn parse_field(name: &str, raw: &Map<String, Value>, required: bool) -> Result<FormField, String> {
+fn is_custom_companion_schema(base: &Map<String, Value>, companion: &Map<String, Value>) -> bool {
+    let base_is_option_string = base.get("type").and_then(Value::as_str) == Some("string")
+        && (base.contains_key("enum") || base.contains_key("oneOf"));
+    let companion_is_plain_string = companion.get("type").and_then(Value::as_str) == Some("string")
+        && !companion.contains_key("enum")
+        && !companion.contains_key("oneOf");
+    base_is_option_string && companion_is_plain_string
+}
+
+fn merged_companion_base<'a>(name: &'a str, properties: &'a Map<String, Value>) -> Option<&'a str> {
+    let base = name.strip_suffix("_custom").filter(|base| !base.is_empty())?;
+    let base_raw = properties.get(base)?.as_object()?;
+    let companion_raw = properties.get(name)?.as_object()?;
+    is_custom_companion_schema(base_raw, companion_raw).then_some(base)
+}
+
+fn merged_custom_constraint(base: &FieldConstraint, companion: FieldConstraint) -> FieldConstraint {
+    match (base, companion) {
+        (
+            FieldConstraint::String {
+                min_length: base_min,
+                max_length: base_max,
+                ..
+            },
+            FieldConstraint::String {
+                min_length,
+                max_length,
+                ..
+            },
+        ) => FieldConstraint::String {
+            min_length: match (*base_min, min_length) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            },
+            max_length: match (*base_max, max_length) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+            values: None,
+        },
+        (_, companion) => companion,
+    }
+}
+
+fn parse_field(
+    name: &str,
+    raw: &Map<String, Value>,
+    required: bool,
+    companion: Option<(&str, &Map<String, Value>)>,
+) -> Result<FormField, String> {
     let kind_name = raw
         .get("type")
         .and_then(Value::as_str)
@@ -375,6 +449,20 @@ fn parse_field(name: &str, raw: &Map<String, Value>, required: bool) -> Result<F
             ));
         }
     };
+    let (custom, custom_companion) = match companion {
+        Some((companion_key, companion_raw)) => {
+            let (companion_constraint, _, _, _) = parse_string_field(companion_raw)?;
+            let constraint = merged_custom_constraint(&constraint, companion_constraint);
+            (
+                true,
+                Some(CustomCompanion {
+                    key: companion_key.to_string(),
+                    constraint,
+                }),
+            )
+        }
+        None => (custom, None),
+    };
     let kind = constraint.kind();
     let masked = kind == FormFieldKind::String
         && raw
@@ -385,9 +473,12 @@ fn parse_field(name: &str, raw: &Map<String, Value>, required: bool) -> Result<F
         FieldConstraint::String { min_length, .. } => *min_length,
         _ => None,
     };
-    let allow_empty_required = required
-        && matches!(&constraint, FieldConstraint::String { .. })
-        && min_length.is_none_or(|min| min == 0);
+    let min_length = match custom_companion.as_ref().map(|companion| &companion.constraint) {
+        Some(FieldConstraint::String { min_length, .. }) => *min_length,
+        _ => min_length,
+    };
+    let allow_empty_required =
+        required && kind == FormFieldKind::String && min_length.is_none_or(|min| min == 0);
     let info = QuestionInfo {
         key: name.to_string(),
         question,
@@ -408,7 +499,11 @@ fn parse_field(name: &str, raw: &Map<String, Value>, required: bool) -> Result<F
         secret: false,
         masked,
     };
-    Ok(FormField { info, constraint })
+    Ok(FormField {
+        info,
+        constraint,
+        custom_companion,
+    })
 }
 
 fn parse_number_field(
@@ -1331,29 +1426,43 @@ pub(crate) fn accept_content(
     for field in &schema.fields {
         let key = &field.info.key;
         let answer = answers.iter().rev().find(|answer| &answer.key == key);
-        let value = match answer.and_then(|answer| answer.value.as_ref()) {
-            Some(value) => {
-                let validated = validate_field_value(field, value)
-                    .map_err(|detail| format!("field `{key}`: {detail}"))?;
-                Some(validated)
-            }
+        let (target_key, value) = match answer.and_then(|answer| answer.value.as_ref()) {
+            Some(value) => validate_answer_for_field(field, value)
+                .map_err(|detail| format!("field `{key}`: {detail}"))?,
             None => match &field.info.default_value {
-                Some(default) => Some(
-                    validate_field_value(field, default)
-                        .map_err(|detail| format!("field `{key}` default: {detail}"))?,
-                ),
-                None => None,
+                Some(default) => validate_answer_for_field(field, default)
+                    .map_err(|detail| format!("field `{key}` default: {detail}"))?,
+                None if field.info.required => {
+                    return Err(format!("field `{key}` is required"));
+                }
+                None => continue,
             },
         };
-        match value {
-            Some(value) => {
-                content.insert(key.clone(), value);
-            }
-            None if field.info.required => {
-                return Err(format!("field `{key}` is required"));
-            }
-            None => {}
-        }
+        content.insert(target_key, value);
     }
     Ok(content)
+}
+
+fn validate_answer_for_field(field: &FormField, value: &FormValue) -> Result<(String, Value), String> {
+    if let Some(companion) = &field.custom_companion
+        && let FormValue::Text(text) = value
+    {
+        let is_option = matches!(
+            &field.constraint,
+            FieldConstraint::String { values: Some(values), .. } if values.contains(text)
+        );
+        if !is_option {
+            let value = match &companion.constraint {
+                FieldConstraint::String {
+                    min_length,
+                    max_length,
+                    ..
+                } => validate_string_value(*min_length, *max_length, None, value)?,
+                _ => validate_field_value(field, value)?,
+            };
+            return Ok((companion.key.clone(), value));
+        }
+    }
+    let validated = validate_field_value(field, value)?;
+    Ok((field.info.key.clone(), validated))
 }

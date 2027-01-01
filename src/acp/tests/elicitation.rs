@@ -101,6 +101,34 @@ fn bridge_form_params() -> Value {
     })
 }
 
+fn opencode_question_form_params() -> Value {
+    json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "请回答问题",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "q0": {
+                    "type": "string",
+                    "title": "测试",
+                    "description": "请选择一个选项，或输入自定义答案",
+                    "oneOf": [
+                        { "const": "A", "title": "A", "description": "选项 A" },
+                        { "const": "B", "title": "B", "description": "选项 B" }
+                    ]
+                },
+                "q0_custom": {
+                    "type": "string",
+                    "title": "测试 (other)",
+                    "description": "Type your own answer"
+                }
+            },
+            "required": ["q0"]
+        }
+    })
+}
+
 fn markdown_link_destination(markdown: &str) -> String {
     let start = markdown.find("](").expect("explicit link") + 2;
     let mut out = String::new();
@@ -1379,6 +1407,124 @@ async fn session_scoped_form_card_routes_to_owning_chat_and_accepts_edited_answe
                 "confirm": true
             }
         }),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
+async fn opencode_option_plus_custom_question_card_renders_both_and_option_accepts_base_key() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let args = script_args(&[("elicitation/create", opencode_question_form_params())]);
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[("chat_own", &session, &project_text)],
+    )
+    .await;
+    trigger(&client, &session, "msg_opencode_option").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    assert_eq!(
+        pending[0].questions.len(),
+        1,
+        "q0 and q0_custom merge into one question: {:?}",
+        pending[0].questions
+    );
+    let field = &pending[0].questions[0];
+    assert_eq!(field.key, "q0");
+    assert_eq!(field.custom, Some(true));
+    assert!(field.required);
+    assert_eq!(
+        field
+            .options
+            .iter()
+            .map(|option| option.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["A", "B"]
+    );
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_own").await;
+    let card = &cards[0];
+    let text = card_text(card);
+    assert!(text.contains("测试"), "{text}");
+    assert!(text.contains("选项 A"), "{text}");
+    let input = crate::bridge::test_support::card_tags(card, crate::bridge::test_support::ElementTag::Input);
+    assert!(
+        !input.is_empty(),
+        "the merged question keeps the custom input: {card}"
+    );
+    let option = card_buttons(card)
+        .into_iter()
+        .find(|button| button["value"]["reply"] == json!("answer") && button["value"]["answer"] == json!("A"))
+        .expect("option A button")["value"]
+        .clone();
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("standalone question record")
+        .message_id
+        .clone();
+    app.host_action_on_message(option, &message_id)
+        .await
+        .expect("select option A");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "accept", "content": { "q0": "A" } }),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
+async fn opencode_option_plus_custom_question_card_routes_custom_text_to_companion_key() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let args = script_args(&[("elicitation/create", opencode_question_form_params())]);
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[("chat_own", &session, &project_text)],
+    )
+    .await;
+    trigger(&client, &session, "msg_opencode_custom").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_own").await;
+    let card = &cards[0];
+    assert!(
+        card_buttons(card)
+            .into_iter()
+            .any(|button| button["value"]["answer"] == json!("A")),
+        "the merged question renders option buttons beside the input: {card}"
+    );
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("standalone question record")
+        .message_id
+        .clone();
+    let submit = custom_answer_submit_callback(card, json!({ "custom_0": "我的答案" }));
+    app.host_action_on_message(submit, &message_id)
+        .await
+        .expect("submit custom answer");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "accept", "content": { "q0_custom": "我的答案" } }),
         "{responses:?}"
     );
 }
@@ -4543,4 +4689,173 @@ fn request_origin_respawn_id_reuse_does_not_clear_new_registration() {
         Some("ses_new"),
         "the old generation's drop must not clear the newer registration"
     );
+}
+
+fn decode_form_schema(schema: Value) -> crate::acp::elicitation::FormSchema {
+    let parsed = crate::acp::elicitation::decode(&json!({
+        "sessionId": "ses_test",
+        "mode": "form",
+        "message": "question",
+        "requestedSchema": schema
+    }))
+    .expect("valid form elicitation");
+    match parsed.mode {
+        crate::acp::elicitation::ElicitationKind::Form(schema) => schema,
+        other => panic!("expected form elicitation, got {other:?}"),
+    }
+}
+
+fn text_answer(key: &str, value: &str) -> FormAnswer {
+    FormAnswer {
+        key: key.to_string(),
+        value: Some(FormValue::Text(value.to_string())),
+    }
+}
+
+fn opencode_question_schema(required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "q0": {
+                "type": "string",
+                "title": "测试",
+                "description": "请选择一个选项或输入自定义答案",
+                "oneOf": [
+                    { "const": "A", "title": "A", "description": "选项 A" },
+                    { "const": "B", "title": "B", "description": "选项 B" }
+                ]
+            },
+            "q0_custom": {
+                "type": "string",
+                "title": "测试 (other)",
+                "description": "Type your own answer"
+            }
+        },
+        "required": required
+    })
+}
+
+#[test]
+fn opencode_custom_companion_merges_into_one_field_and_routes_accept_content() {
+    let schema = decode_form_schema(opencode_question_schema(&["q0"]));
+    assert_eq!(schema.fields.len(), 1, "companion is not a separate question");
+    let field = &schema.fields[0];
+    assert_eq!(field.info.key, "q0");
+    assert_eq!(field.info.custom, Some(true));
+    assert!(field.info.required);
+    assert_eq!(
+        field
+            .info
+            .options
+            .iter()
+            .map(|option| option.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["A", "B"]
+    );
+
+    let option =
+        crate::acp::elicitation::accept_content(&schema, &[text_answer("q0", "A")]).expect("option answer");
+    assert_eq!(option.get("q0"), Some(&json!("A")));
+    assert!(!option.contains_key("q0_custom"), "{option:?}");
+
+    let custom = crate::acp::elicitation::accept_content(&schema, &[text_answer("q0", "我的答案")])
+        .expect("custom answer");
+    assert_eq!(custom.get("q0_custom"), Some(&json!("我的答案")));
+    assert!(!custom.contains_key("q0"), "{custom:?}");
+}
+
+#[test]
+fn multiple_opencode_companions_preserve_order_required_and_optional_skipping() {
+    let schema = decode_form_schema(json!({
+        "type": "object",
+        "properties": {
+            "q0": { "type": "string", "title": "第一题", "enum": ["A", "B"] },
+            "q0_custom": { "type": "string", "title": "第一题 (other)" },
+            "q1": { "type": "string", "title": "第二题", "oneOf": [{ "const": "X" }] },
+            "q1_custom": { "type": "string", "title": "第二题 (other)" }
+        },
+        "required": ["q0_custom", "q1"]
+    }));
+    assert_eq!(
+        schema
+            .fields
+            .iter()
+            .map(|field| field.info.key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["q0", "q1"]
+    );
+    assert!(
+        schema.fields[0].info.required,
+        "required companion requires the merged field"
+    );
+    assert!(
+        schema.fields[1].info.required,
+        "required base requires the merged field"
+    );
+
+    let both = crate::acp::elicitation::accept_content(
+        &schema,
+        &[text_answer("q0", "A"), text_answer("q1", "自定义")],
+    )
+    .expect("mixed option and custom answers");
+    assert_eq!(both.get("q0"), Some(&json!("A")));
+    assert_eq!(both.get("q1_custom"), Some(&json!("自定义")));
+    assert!(
+        !both.contains_key("q0_custom") && !both.contains_key("q1"),
+        "{both:?}"
+    );
+
+    let missing = crate::acp::elicitation::accept_content(&schema, &[text_answer("q1", "X")])
+        .expect_err("required companion must be answered");
+    assert!(
+        missing.contains("q0") && missing.contains("required"),
+        "{missing}"
+    );
+
+    let optional = decode_form_schema(opencode_question_schema(&[]));
+    let blank = crate::acp::elicitation::accept_content(&optional, &[])
+        .expect("optional merged field skips both keys");
+    assert!(blank.is_empty(), "{blank:?}");
+}
+
+#[test]
+fn generic_option_schema_without_companion_disables_custom_and_rejects_non_options() {
+    let schema = decode_form_schema(json!({
+        "type": "object",
+        "properties": {
+            "choice": {
+                "type": "string",
+                "title": "选择",
+                "oneOf": [{ "const": "A", "title": "A" }, { "const": "B", "title": "B" }]
+            }
+        }
+    }));
+    assert_eq!(schema.fields.len(), 1);
+    assert_eq!(schema.fields[0].info.custom, Some(false));
+    let rejected = crate::acp::elicitation::accept_content(&schema, &[text_answer("choice", "custom")])
+        .expect_err("an option-only field rejects custom text");
+    assert!(rejected.contains("allowed values"), "{rejected}");
+    let accepted = crate::acp::elicitation::accept_content(&schema, &[text_answer("choice", "B")])
+        .expect("option answer");
+    assert_eq!(accepted.get("choice"), Some(&json!("B")));
+}
+
+#[test]
+fn companion_custom_text_respects_merged_length_bounds() {
+    let schema = decode_form_schema(json!({
+        "type": "object",
+        "properties": {
+            "q0": { "type": "string", "title": "测试", "minLength": 2, "enum": ["A"] },
+            "q0_custom": { "type": "string", "title": "测试 (other)", "maxLength": 4 }
+        }
+    }));
+    let short = crate::acp::elicitation::accept_content(&schema, &[text_answer("q0", "x")])
+        .expect_err("below base min");
+    assert!(short.contains("shorter"), "{short}");
+    let long = crate::acp::elicitation::accept_content(&schema, &[text_answer("q0", "abcde")])
+        .expect_err("above companion max");
+    assert!(long.contains("longer"), "{long}");
+    let ok = crate::acp::elicitation::accept_content(&schema, &[text_answer("q0", "abc")])
+        .expect("within merged bounds");
+    assert_eq!(ok.get("q0_custom"), Some(&json!("abc")));
 }
