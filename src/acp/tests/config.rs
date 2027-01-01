@@ -627,6 +627,29 @@ async fn model_config_option_supplies_current_selection_for_status() {
 }
 
 #[tokio::test]
+async fn current_model_selection_splits_colon_provider_prefix() {
+    let fake = FakeAcpAgent::new();
+    let options = vec![select_option(
+        "model",
+        "Model",
+        "model",
+        "deepseek:deepseek-flash",
+        choices(&[("deepseek:deepseek-flash", "DeepSeek · deepseek-flash")]),
+    )];
+    let args = config_args(&options);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+
+    let selection = client
+        .current_model_selection(&session_id, Some(&directory))
+        .await
+        .expect("colon-prefixed model option supplies the current selection");
+    assert_eq!(selection.provider_id, "deepseek");
+    assert_eq!(selection.id, "deepseek-flash");
+}
+
+#[tokio::test]
 async fn status_command_reports_the_acp_model_config_option_current_value() {
     let options = vec![select_option(
         "model",

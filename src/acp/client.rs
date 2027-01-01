@@ -1600,11 +1600,22 @@ impl Backend for AcpClient {
         let option = options.into_iter().find(|option| option.is_model())?;
         let value = option.current_value.as_select()?;
         Some(
-            crate::backend::parsing::parse_model(value).unwrap_or_else(|| ModelInfo {
-                provider_id: String::new(),
-                id: value.to_string(),
-                variant: None,
-            }),
+            crate::backend::parsing::parse_model(value)
+                .or_else(|| {
+                    value
+                        .split_once(':')
+                        .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
+                        .map(|(provider, model)| ModelInfo {
+                            provider_id: provider.to_string(),
+                            id: model.to_string(),
+                            variant: None,
+                        })
+                })
+                .unwrap_or_else(|| ModelInfo {
+                    provider_id: String::new(),
+                    id: value.to_string(),
+                    variant: None,
+                }),
         )
     }
 
