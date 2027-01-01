@@ -711,21 +711,7 @@ pub(crate) async fn agent_card(
         Ok(agents) => agents,
         Err(error) => return (None, Some(format!("⚠️ {error}"))),
     };
-    let default = if let (Some(session_id), crate::config::ClientKind::Acp) =
-        (session_id, handles.flow.backend.client_kind())
-    {
-        match handles.flow.backend.default_agent_for_session(session_id).await {
-            Ok(Some(value)) => agents
-                .iter()
-                .find(|agent| agent.callback_value() == value)
-                .map(|agent| agent.name.clone())
-                .or(Some(value)),
-            Ok(None) => None,
-            Err(error) => return (None, Some(format!("⚠️ {error}"))),
-        }
-    } else {
-        server_default_agent(&agents)
-    };
+    let default = server_default_agent(&agents);
     let backend_agent = match session_id {
         Some(session_id) => match handles.flow.backend.try_session_agent(session_id).await {
             Ok(agent) => agent,
@@ -1125,6 +1111,42 @@ pub(crate) async fn think_card(
             )),
         );
     };
+    if let Some(session_id) = settings.session_id.as_deref() {
+        let directory = (!settings.directory.is_empty()).then_some(settings.directory.as_str());
+        match handles
+            .flow
+            .backend
+            .session_thought_level_option(session_id, directory)
+            .await
+        {
+            Ok(Some(option)) => {
+                let current = option.current_value.as_select().unwrap_or_default();
+                let label = super::settings::current_value_label(&option);
+                let mut intro = format!("**{}** · 当前：{label}（`{current}`）", option.name);
+                if let Some(description) = option
+                    .description
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    intro.push('\n');
+                    intro.push_str(description);
+                }
+                intro.push_str("\n选择后立即生效：");
+                let built = super::picker::build_config_option_picker(
+                    "🧠 思考等级",
+                    &intro,
+                    thread_key,
+                    "think",
+                    &[],
+                    &option,
+                );
+                handles.picker_choices.register(thread_key, built.choices);
+                return (built.cards.into_iter().next(), None);
+            }
+            Ok(None) => {}
+            Err(error) => return (None, Some(format!("⚠️ 读取思考等级失败：{error}"))),
+        }
+    }
     let Some(model) = handles
         .flow
         .sessions

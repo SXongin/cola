@@ -1597,60 +1597,35 @@ impl Backend for AcpClient {
 
     async fn current_model_selection(&self, session_id: &str, _directory: Option<&str>) -> Option<ModelInfo> {
         let options = self.config_options_for_session(session_id).await.ok()??;
+        let variant = options
+            .iter()
+            .find(|option| option.is_thought_level())
+            .and_then(|option| option.current_value.as_select())
+            .map(str::to_string);
         let option = options.into_iter().find(|option| option.is_model())?;
         let value = option.current_value.as_select()?;
-        Some(
-            crate::backend::parsing::parse_model(value)
-                .or_else(|| {
-                    value
-                        .split_once(':')
-                        .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
-                        .map(|(provider, model)| ModelInfo {
-                            provider_id: provider.to_string(),
-                            id: model.to_string(),
-                            variant: None,
-                        })
-                })
-                .unwrap_or_else(|| ModelInfo {
-                    provider_id: String::new(),
-                    id: value.to_string(),
-                    variant: None,
-                }),
-        )
+        let mut model = crate::backend::parsing::parse_model(value)
+            .or_else(|| {
+                value
+                    .split_once(':')
+                    .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
+                    .map(|(provider, model)| ModelInfo {
+                        provider_id: provider.to_string(),
+                        id: model.to_string(),
+                        variant: None,
+                    })
+            })
+            .unwrap_or_else(|| ModelInfo {
+                provider_id: String::new(),
+                id: value.to_string(),
+                variant: None,
+            });
+        model.variant = variant;
+        Some(model)
     }
 
     async fn list_agents(&self) -> Vec<AgentInfo> {
         Vec::new()
-    }
-
-    async fn list_agents_for_session(&self, session_id: Option<&str>) -> Vec<AgentInfo> {
-        self.agents_for_session(session_id).await.unwrap_or_else(|error| {
-            tracing::warn!("ACP agent list read failed: {error}");
-            Vec::new()
-        })
-    }
-
-    async fn try_list_agents_for_session(&self, session_id: Option<&str>) -> BridgeResult<Vec<AgentInfo>> {
-        self.agents_for_session(session_id).await
-    }
-
-    async fn session_agent(&self, session_id: &str) -> Option<String> {
-        self.agent_for_session(session_id).await.unwrap_or_else(|error| {
-            tracing::warn!("ACP current agent read failed: {error}");
-            None
-        })
-    }
-
-    async fn try_session_agent(&self, session_id: &str) -> BridgeResult<Option<String>> {
-        self.agent_for_session(session_id).await
-    }
-
-    async fn default_agent_for_session(&self, session_id: &str) -> BridgeResult<Option<String>> {
-        self.default_agent_mode_for_session(session_id).await
-    }
-
-    fn switches_agent_on_pick(&self) -> bool {
-        true
     }
 
     async fn session_config_options(
@@ -1671,20 +1646,37 @@ impl Backend for AcpClient {
         self.write_config_option(session_id, option_id, value).await
     }
 
+    async fn session_mode_option(
+        &self,
+        session_id: &str,
+        _directory: Option<&str>,
+    ) -> BridgeResult<Option<SessionConfigOption>> {
+        self.mode_option_for_session(session_id).await
+    }
+
+    async fn set_session_mode(
+        &self,
+        session_id: &str,
+        value: &str,
+        _directory: Option<&str>,
+    ) -> BridgeResult<Option<SessionConfigOption>> {
+        self.set_session_mode_for(session_id, value).await
+    }
+
+    async fn default_session_mode(
+        &self,
+        session_id: &str,
+        _directory: Option<&str>,
+    ) -> BridgeResult<Option<String>> {
+        self.default_session_mode_for(session_id).await
+    }
+
     async fn session_supports_model(
         &self,
         session_id: Option<&str>,
         _directory: Option<&str>,
     ) -> BridgeResult<bool> {
         self.session_model_supported(session_id).await
-    }
-
-    async fn session_supports_agent(
-        &self,
-        session_id: Option<&str>,
-        _directory: Option<&str>,
-    ) -> BridgeResult<bool> {
-        self.session_agent_supported(session_id).await
     }
 
     async fn session_supports_settings(
@@ -1711,10 +1703,6 @@ impl Backend for AcpClient {
 
     async fn try_model_surface(&self, query: ModelSurfaceQuery<'_>) -> BridgeResult<ModelSurface> {
         self.model_surface_for(query).await
-    }
-
-    async fn switch_session_agent(&self, session_id: &str, agent: &str) -> BridgeResult<()> {
-        self.apply_agent_selection(session_id, agent).await
     }
 
     async fn list_models(&self) -> Vec<ProviderModels> {

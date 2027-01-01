@@ -1,7 +1,7 @@
 //! Generic Session Config Option cards (`/settings`, ADR-0147).
 //!
 //! One card page renders select, grouped-select and boolean options outside
-//! the `model`/`mode` categories in agent order, with the agent's own labels
+//! the `model`/`mode`/`thought_level` categories in agent order, with the agent's own labels
 //! and descriptions. Pages are chunked under the project's card byte/component
 //! ceilings and picker button budget so a large option set cannot produce a
 //! card Feishu rejects.

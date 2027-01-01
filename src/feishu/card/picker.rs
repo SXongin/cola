@@ -486,6 +486,96 @@ pub(crate) fn build_agent_card_with_choices(
     }
 }
 
+/// A generic Session Config Option choice picker card for the dedicated
+/// `/mode` and `/think` surfaces. Choices carry the agent's own labels and
+/// descriptions; duplicate names are disambiguated with their exact value, and
+/// oversized callback values go through the server-side picker registry.
+pub(crate) fn build_config_option_picker(
+    header: &str,
+    intro: &str,
+    thread_key: &crate::config::ThreadKey,
+    action: &str,
+    callback_fields: &[(&str, &str)],
+    option: &crate::backend::types::SessionConfigOption,
+) -> PickerCards {
+    let choices = option.choices();
+    let mut name_counts = std::collections::HashMap::<&str, usize>::new();
+    for choice in &choices {
+        *name_counts.entry(choice.name.as_str()).or_default() += 1;
+    }
+    let mut registry = PickerChoices::default();
+    let options = choices
+        .iter()
+        .map(|choice| {
+            let raw_label = if name_counts.get(choice.name.as_str()).copied().unwrap_or(0) > 1 {
+                duplicate_agent_label(&choice.name, &choice.value)
+            } else if let Some(description) = choice
+                .description
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+            {
+                format!("{} — {}", choice.name, description)
+            } else {
+                choice.name.clone()
+            };
+            let label = bounded_label(&raw_label);
+            if callback_needs_registry(None, &choice.value) {
+                let (token, key) = registry.register(None, &choice.value);
+                PickerOption {
+                    label,
+                    value: String::new(),
+                    disabled: false,
+                    picker_token: Some(token),
+                    picker_choice: Some(key),
+                }
+            } else {
+                PickerOption::from((label, choice.value.clone()))
+            }
+        })
+        .collect::<Vec<_>>();
+    let card = picker_card(
+        header,
+        intro,
+        thread_key,
+        action,
+        None,
+        false,
+        None,
+        &options,
+        callback_fields,
+        None,
+        None,
+    );
+    let fits = card.to_string().len() <= MAX_CARD_JSON_CHARS
+        && super::session::card_components(&card) <= crate::feishu::card::MAX_CARD_COMPONENTS
+        && options.len() <= MAX_PICKER_BUTTONS_PER_CARD;
+    if fits {
+        PickerCards {
+            cards: vec![card],
+            choices: registry,
+            page_token: None,
+        }
+    } else {
+        PickerCards {
+            cards: vec![picker_card(
+                header,
+                "⚠️ 选项超出卡片大小限制，无法显示。",
+                thread_key,
+                action,
+                None,
+                false,
+                None,
+                &[],
+                callback_fields,
+                None,
+                None,
+            )],
+            choices: PickerChoices::default(),
+            page_token: None,
+        }
+    }
+}
+
 /// Render one page of a client-declared [`ModelSurface`] as `/model` cards.
 ///
 /// The surface owns the shape: one scope is one titled section (a provider

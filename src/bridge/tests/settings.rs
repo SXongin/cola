@@ -1,6 +1,7 @@
 //! `/settings` Session Config Option card, callbacks, capability gates and
 //! Session Card entry (ADR-0147 ticket #1597).
 
+use crate::backend::Backend;
 use crate::backend::types::{
     SessionConfigOption, SessionConfigOptionChoice, SessionConfigOptionGroup, SessionConfigOptionKind,
     SessionConfigOptionValue,
@@ -35,7 +36,7 @@ fn sample_options() -> Vec<SessionConfigOption> {
             id: "reasoning".into(),
             name: "Reasoning".into(),
             description: Some("Thinking depth".into()),
-            category: Some("thought_level".into()),
+            category: Some("other".into()),
             kind: SessionConfigOptionKind::GroupedSelect,
             current_value: SessionConfigOptionValue::Select("high".into()),
             options: Vec::new(),
@@ -272,6 +273,82 @@ async fn model_command_and_clicks_obey_the_models_capability_gate() {
         }))
         .await;
     assert!(ack.is_none(), "a model click on an absent surface is refused");
+}
+
+#[tokio::test]
+async fn dedicated_category_options_use_generic_seams_and_stay_out_of_settings() {
+    let options = vec![
+        SessionConfigOption {
+            id: "mode".into(),
+            name: "Mode".into(),
+            description: Some("Session mode".into()),
+            category: Some("mode".into()),
+            kind: SessionConfigOptionKind::Select,
+            current_value: SessionConfigOptionValue::Select("ask".into()),
+            options: vec![choice("ask", "Ask", None), choice("plan", "Plan", None)],
+            groups: Vec::new(),
+        },
+        SessionConfigOption {
+            id: "reasoning".into(),
+            name: "Reasoning".into(),
+            description: Some("Thinking depth".into()),
+            category: Some("thought_level".into()),
+            kind: SessionConfigOptionKind::Select,
+            current_value: SessionConfigOptionValue::Select("high".into()),
+            options: vec![choice("low", "Low", None), choice("high", "High", None)],
+            groups: Vec::new(),
+        },
+        SessionConfigOption {
+            id: "speed".into(),
+            name: "Speed".into(),
+            description: Some("Response speed".into()),
+            category: Some("other".into()),
+            kind: SessionConfigOptionKind::Select,
+            current_value: SessionConfigOptionValue::Select("fast".into()),
+            options: vec![choice("fast", "Fast", None), choice("balanced", "Balanced", None)],
+            groups: Vec::new(),
+        },
+    ];
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.capabilities = crate::backend::AgentCapabilities::full();
+    backend.with_session_config_options("ses_test", options);
+    let calls = backend.set_config_option_calls.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+
+    let mode = Backend::session_mode_option(&*app.client, "ses_test", None)
+        .await
+        .expect("mode read")
+        .expect("mode option");
+    assert_eq!(mode.id, "mode");
+    let updated = Backend::set_session_mode(&*app.client, "ses_test", "plan", None)
+        .await
+        .expect("mode write")
+        .expect("updated mode option");
+    assert_eq!(
+        updated.current_value,
+        SessionConfigOptionValue::Select("plan".into())
+    );
+    let recorded = calls.lock().await.clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].1, "mode");
+    assert_eq!(recorded[0].2, SessionConfigOptionValue::Select("plan".into()));
+
+    let thought = Backend::session_thought_level_option(&*app.client, "ses_test", None)
+        .await
+        .expect("thought read")
+        .expect("thought_level option");
+    assert_eq!(thought.id, "reasoning");
+
+    let card = reply_card_after_command(&app, &platform, "/settings", "msg_settings_categories").await;
+    let text = card_text(&card);
+    assert!(text.contains("Speed"), "settings keeps generic options: {text}");
+    assert!(
+        !text.contains("Mode") && !text.contains("Reasoning"),
+        "settings excludes mode and thought_level options: {text}"
+    );
 }
 
 #[tokio::test]

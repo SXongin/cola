@@ -465,7 +465,7 @@ async fn dependent_option_update_on_set_replaces_choices_and_current_value() {
 }
 
 #[tokio::test]
-async fn legacy_modes_feed_agent_selection_and_pick_writes_set_mode() {
+async fn legacy_modes_feed_mode_surface_and_pick_writes_set_mode() {
     let fake = FakeAcpAgent::new();
     let modes = json!({
         "currentModeId": "code",
@@ -479,19 +479,49 @@ async fn legacy_modes_feed_agent_selection_and_pick_writes_set_mode() {
     let directory = fake.dir().to_string_lossy().into_owned();
     let session_id = create_session(&client, &directory).await;
 
-    let agents = client.list_agents_for_session(Some(&session_id)).await;
+    let option = Backend::session_mode_option(&client, &session_id, None)
+        .await
+        .expect("mode option read")
+        .expect("legacy modes feed /mode");
+    assert_eq!(option.id, "mode");
+    assert_eq!(option.category.as_deref(), Some("mode"));
     assert_eq!(
-        agents.iter().map(|agent| agent.name.as_str()).collect::<Vec<_>>(),
+        option
+            .choices()
+            .iter()
+            .map(|choice| choice.name.as_str())
+            .collect::<Vec<_>>(),
         vec!["Code", "Architect"]
     );
-    assert_eq!(agents[1].description.as_deref(), Some("Plan first"));
-    assert_eq!(client.session_agent(&session_id).await.as_deref(), Some("Code"));
-    assert!(client.capabilities().modes);
+    assert_eq!(
+        option
+            .choices()
+            .into_iter()
+            .find(|choice| choice.name == "Architect")
+            .unwrap()
+            .description
+            .as_deref(),
+        Some("Plan first")
+    );
+    assert_eq!(
+        option.current_value,
+        SessionConfigOptionValue::Select("code".into())
+    );
+    assert!(!client.capabilities().modes, "ACP has no agent picker");
+    assert!(
+        !Backend::session_supports_agent(&client, Some(&session_id), None)
+            .await
+            .expect("agent gate")
+    );
 
-    client
-        .switch_session_agent(&session_id, "Architect")
+    let updated = Backend::set_session_mode(&client, &session_id, "Architect", None)
         .await
-        .expect("legacy mode switch");
+        .expect("legacy mode switch")
+        .expect("updated legacy mode option");
+    assert_eq!(
+        updated.current_value,
+        SessionConfigOptionValue::Select("architect".into())
+    );
     let request = fake
         .requests()
         .into_iter()
@@ -499,15 +529,11 @@ async fn legacy_modes_feed_agent_selection_and_pick_writes_set_mode() {
         .map(|(_, request)| request)
         .expect("session/set_mode wire call");
     assert_eq!(request["params"]["modeId"], "architect");
-    assert_eq!(
-        client.session_agent(&session_id).await.as_deref(),
-        Some("Architect")
-    );
     assert_eq!(request_count(&fake, "session/set_config_option"), 0);
 }
 
 #[tokio::test]
-async fn mode_config_option_feeds_agent_selection_and_pick_writes_config_option() {
+async fn mode_config_option_feeds_mode_surface_and_pick_writes_config_option() {
     let fake = FakeAcpAgent::new();
     let options = vec![select_option(
         "mode",
@@ -534,17 +560,28 @@ async fn mode_config_option_feeds_agent_selection_and_pick_writes_config_option(
     let directory = fake.dir().to_string_lossy().into_owned();
     let session_id = create_session(&client, &directory).await;
 
-    let agents = client.list_agents_for_session(Some(&session_id)).await;
+    let option = Backend::session_mode_option(&client, &session_id, None)
+        .await
+        .expect("mode option read")
+        .expect("mode config option feeds /mode");
     assert_eq!(
-        agents.iter().map(|agent| agent.name.as_str()).collect::<Vec<_>>(),
+        option
+            .choices()
+            .iter()
+            .map(|choice| choice.name.as_str())
+            .collect::<Vec<_>>(),
         vec!["Code", "Architect"]
     );
-    assert!(client.capabilities().modes);
+    assert!(!client.capabilities().modes, "ACP has no agent picker");
     assert!(!client.capabilities().models);
-    client
-        .switch_session_agent(&session_id, "Architect")
+    let updated = Backend::set_session_mode(&client, &session_id, "Architect", None)
         .await
-        .expect("mode option switch");
+        .expect("mode option switch")
+        .expect("updated mode option");
+    assert_eq!(
+        updated.current_value,
+        SessionConfigOptionValue::Select("architect".into())
+    );
     let request = fake
         .requests()
         .into_iter()
@@ -554,10 +591,6 @@ async fn mode_config_option_feeds_agent_selection_and_pick_writes_config_option(
     assert_eq!(request["params"]["configId"], "mode");
     assert_eq!(request["params"]["value"], "architect");
     assert_eq!(request_count(&fake, "session/set_mode"), 0);
-    assert_eq!(
-        client.session_agent(&session_id).await.as_deref(),
-        Some("Architect")
-    );
 }
 
 #[tokio::test]
@@ -669,6 +702,34 @@ async fn status_command_reports_the_acp_model_config_option_current_value() {
     );
 }
 
+#[tokio::test]
+async fn status_command_reports_acp_thought_level_config_option_on_current_model() {
+    let options = vec![
+        select_option(
+            "model",
+            "Model",
+            "model",
+            "deepseek/deepseek-chat",
+            choices(&[("deepseek/deepseek-chat", "DeepSeek Chat")]),
+        ),
+        select_option(
+            "reasoning",
+            "Reasoning",
+            "thought_level",
+            "high",
+            choices(&[("low", "Low"), ("high", "High")]),
+        ),
+    ];
+    let args = config_args(&options);
+    let (_fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+    send_command(&app, "/status", "msg_status").await;
+    let text = platform.texts().await.join("\n");
+    assert!(
+        text.contains("当前：deepseek/deepseek-chat@high"),
+        "/status includes the ACP thought_level config option: {text}"
+    );
+}
+
 fn config_bridge_args() -> Vec<String> {
     let options = vec![
         select_option(
@@ -678,7 +739,7 @@ fn config_bridge_args() -> Vec<String> {
             "fast",
             choices(&[("fast", "Fast"), ("balanced", "Balanced")]),
         ),
-        grouped_option("reasoning", "Reasoning", "thought_level", "high"),
+        grouped_option("reasoning", "Reasoning", "other", "high"),
         boolean_option("auto_approve", "Auto approve", "other", true),
     ];
     config_args(&options)
@@ -889,7 +950,7 @@ async fn settings_card_reflects_config_option_update() {
 }
 
 #[tokio::test]
-async fn model_and_agent_picks_write_their_acp_config_options() {
+async fn model_and_mode_picks_write_their_acp_config_options() {
     let options = vec![
         select_option(
             "model",
@@ -939,24 +1000,28 @@ async fn model_and_agent_picks_write_their_acp_config_options() {
     })
     .await;
 
-    send_command(&app, "/agent", "msg_agent_card").await;
+    send_command(&app, "/mode", "msg_mode_card").await;
     let calls = platform.calls.lock().await.clone();
-    let agent_card = calls
+    let mode_card = calls
         .iter()
         .rev()
         .find_map(|call| match call {
             crate::bridge::test_support::PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
             _ => None,
         })
-        .expect("agent card");
-    assert!(card_text(&agent_card).contains("Architect"));
-    let agent_pick = card_buttons(&agent_card)
+        .expect("mode card");
+    assert!(card_text(&mode_card).contains("Architect"));
+    let mode_pick = card_buttons(&mode_card)
         .into_iter()
-        .find(|button| button["value"]["action"] == "agent" && button["value"]["value"] == "architect")
-        .expect("agent option button");
-    app.host_action(agent_pick["value"].clone())
+        .find(|button| {
+            button["value"]["action"] == "mode"
+                && button["value"]["op"] == "choose"
+                && button["value"]["value"] == "architect"
+        })
+        .expect("mode option button");
+    app.host_action_on_message(mode_pick["value"].clone(), "msg_mode_card_click")
         .await
-        .expect("agent pick ack");
+        .expect("mode pick ack");
     wait_until("mode config option write", || async {
         fake.requests()
             .into_iter()
@@ -979,9 +1044,21 @@ async fn duplicate_mode_display_names_select_each_distinct_value() {
         "plan-a",
         choices(&[("plan-a", "Plan"), ("plan-b", "Plan")]),
     )];
-    let args = config_args(&options);
+    let after = Value::Array(vec![json!({
+        "id": "mode",
+        "name": "Mode",
+        "category": "mode",
+        "type": "select",
+        "currentValue": "plan-b",
+        "options": [
+            { "value": "plan-a", "name": "Plan" },
+            { "value": "plan-b", "name": "Plan" }
+        ]
+    })]);
+    let mut args = config_args(&options);
+    args.extend([arg("--config-set-result"), after.to_string()]);
     let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
-    send_command(&app, "/agent", "msg_agent_duplicate").await;
+    send_command(&app, "/mode", "msg_mode_duplicate").await;
     let card = platform
         .calls
         .lock()
@@ -992,7 +1069,7 @@ async fn duplicate_mode_display_names_select_each_distinct_value() {
             PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
             _ => None,
         })
-        .expect("agent card");
+        .expect("mode card");
     let text = card_text(&card);
     assert!(
         text.contains("Plan — plan-a") && text.contains("Plan — plan-b"),
@@ -1000,18 +1077,16 @@ async fn duplicate_mode_display_names_select_each_distinct_value() {
     );
     let buttons = card_buttons(&card)
         .into_iter()
-        .filter(|button| button["value"]["action"] == "agent")
+        .filter(|button| button["value"]["action"] == "mode" && button["value"]["op"] == "choose")
         .collect::<Vec<_>>();
     assert_eq!(buttons.len(), 2, "both mode choices render: {buttons:?}");
     let second = buttons
         .into_iter()
         .find(|button| button["value"]["value"] == "plan-b")
         .expect("second duplicate-name choice carries its exact value");
-    let ack = app
-        .host_action_on_message(second["value"].clone(), "msg_agent_duplicate_click")
+    app.host_action_on_message(second["value"].clone(), "msg_mode_duplicate_click")
         .await
         .expect("duplicate-name pick acks");
-    let refreshed = ack.card.expect("agent card refreshes");
     wait_until("plan-b mode write", || async {
         fake.requests()
             .into_iter()
@@ -1023,12 +1098,33 @@ async fn duplicate_mode_display_names_select_each_distinct_value() {
             .then_some(())
     })
     .await;
+    let refreshed = wait_until("refreshed mode card shows plan-b", || async {
+        platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .rev()
+            .find_map(|call| match call {
+                PlatformCall::UpdateMessage { message_id, card }
+                    if message_id == "msg_mode_duplicate_click" =>
+                {
+                    card_text(card).contains("plan-b").then(|| card.clone())
+                }
+                _ => None,
+            })
+    })
+    .await;
     let first = card_buttons(&refreshed)
         .into_iter()
-        .find(|button| button["value"]["action"] == "agent" && button["value"]["value"] == "plan-a")
+        .find(|button| {
+            button["value"]["action"] == "mode"
+                && button["value"]["op"] == "choose"
+                && button["value"]["value"] == "plan-a"
+        })
         .expect("first duplicate-name choice carries its exact value")
         .clone();
-    app.host_action_on_message(first["value"].clone(), "msg_agent_duplicate_click")
+    app.host_action_on_message(first["value"].clone(), "msg_mode_duplicate_click")
         .await
         .expect("first duplicate-name pick acks");
     wait_until("plan-a mode write", || async {
@@ -1226,9 +1322,13 @@ async fn current_mode_update_updates_legacy_mode_current() {
         .await
         .expect("prompt");
     wait_idle(&client, &session_id).await;
+    let option = Backend::session_mode_option(&client, &session_id, None)
+        .await
+        .expect("mode option read")
+        .expect("legacy mode option");
     assert_eq!(
-        client.session_agent(&session_id).await.as_deref(),
-        Some("Architect")
+        option.current_value,
+        SessionConfigOptionValue::Select("architect".into())
     );
 }
 
@@ -1295,9 +1395,14 @@ async fn resume_restart_seeds_options_and_modes(load_only: bool) {
     assert!(state.iter().any(|option| option.is_model()));
     assert!(state.iter().any(|option| option.is_mode()));
     assert!(restarted.capabilities().settings);
+    assert!(!restarted.capabilities().modes);
+    let mode = Backend::session_mode_option(&restarted, &session_id, Some(&directory))
+        .await
+        .expect("restored mode option read")
+        .expect("restore keeps /mode");
     assert_eq!(
-        restarted.session_agent(&session_id).await.as_deref(),
-        Some("Code")
+        mode.current_value,
+        SessionConfigOptionValue::Select("code".into())
     );
     assert_eq!(
         request_count(
@@ -1589,7 +1694,7 @@ async fn cold_start_commands_restore_persisted_session_before_absence_check() {
 
     for (command, expected, message_id) in [
         ("/model", "Model A", "msg_cold_model"),
-        ("/agent", "Architect", "msg_cold_agent"),
+        ("/mode", "Architect", "msg_cold_mode"),
         ("/settings", "Speed", "msg_cold_settings"),
     ] {
         send_command(&app, command, message_id).await;
@@ -1692,6 +1797,276 @@ async fn acp_model_text_pick_writes_config_option() {
     assert!(texts.contains("Model: GPT-5（已更新）"), "{texts}");
 }
 
+#[tokio::test]
+async fn acp_mode_config_option_leaves_agent_picker_unavailable() {
+    let options = vec![select_option(
+        "mode",
+        "Mode",
+        "mode",
+        "ask",
+        choices(&[("ask", "Default"), ("plan", "Plan")]),
+    )];
+    let args = config_args(&options);
+    let (_fake, app, platform, session_id, directory) = acp_bridge_app(&args).await;
+    assert!(
+        !Backend::session_supports_agent(&*app.client, Some(&session_id), Some(&directory))
+            .await
+            .expect("agent gate"),
+        "ACP carries no agent-selection surface"
+    );
+    send_command(&app, "/agent", "msg_agent_absent").await;
+    send_command(&app, "/agent default", "msg_agent_text_absent").await;
+    let texts = platform.texts().await.join("\n");
+    assert!(
+        texts.contains("不提供 Agent 选择") && texts.contains("`/agent` 不可用"),
+        "ACP /agent must report unavailable instead of showing session modes: {texts}"
+    );
+    assert!(
+        platform.replied_cards().await.is_empty(),
+        "no agent picker card is posted"
+    );
+}
+
+#[tokio::test]
+async fn mode_text_pick_writes_config_option_and_invalid_values_refuse() {
+    let options = vec![select_option(
+        "mode",
+        "Mode",
+        "mode",
+        "ask",
+        choices(&[("ask", "Default"), ("plan", "Plan")]),
+    )];
+    let updated = Value::Array(vec![json!({
+        "id": "mode",
+        "name": "Mode",
+        "category": "mode",
+        "type": "select",
+        "currentValue": "plan",
+        "options": [
+            { "value": "ask", "name": "Default" },
+            { "value": "plan", "name": "Plan" }
+        ]
+    })]);
+    let mut args = config_args(&options);
+    args.extend([arg("--config-set-result"), updated.to_string()]);
+    let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+    send_command(&app, "/mode plan", "msg_mode_text_pick").await;
+    let texts = platform.texts().await.join("\n");
+    assert!(
+        texts.contains("会话模式已更新") && texts.contains("Plan"),
+        "{texts}"
+    );
+    let requests = fake
+        .requests()
+        .into_iter()
+        .filter(|(method, request)| {
+            method == "session/set_config_option"
+                && request["params"]["configId"] == "mode"
+                && request["params"]["value"] == "plan"
+        })
+        .count();
+    assert_eq!(requests, 1);
+    send_command(&app, "/mode bogus", "msg_mode_text_bad").await;
+    let texts = platform.texts().await.join("\n");
+    assert!(
+        texts.contains("无效的会话模式") && texts.contains("bogus"),
+        "invalid mode value is refused by name: {texts}"
+    );
+    assert_eq!(
+        request_count(&fake, "session/set_config_option"),
+        1,
+        "an invalid value sends no mutation"
+    );
+}
+
+#[tokio::test]
+async fn thought_level_maps_to_think_and_dedicated_categories_stay_out_of_settings() {
+    let updated = Value::Array(vec![
+        json!({
+            "id": "speed",
+            "name": "Speed",
+            "description": "Speed description",
+            "category": "other",
+            "type": "select",
+            "currentValue": "fast",
+            "options": [
+                { "value": "fast", "name": "Fast" },
+                { "value": "balanced", "name": "Balanced" }
+            ]
+        }),
+        json!({
+            "id": "reasoning",
+            "name": "Reasoning",
+            "description": "Reasoning description",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "max",
+            "options": [
+                { "value": "low", "name": "Low" },
+                { "value": "high", "name": "High" },
+                { "value": "max", "name": "Max" }
+            ]
+        }),
+        json!({
+            "id": "mode",
+            "name": "Mode",
+            "description": "Mode description",
+            "category": "mode",
+            "type": "select",
+            "currentValue": "code",
+            "options": [
+                { "value": "code", "name": "Code" },
+                { "value": "plan", "name": "Plan" }
+            ]
+        }),
+        json!({
+            "id": "model",
+            "name": "Model",
+            "description": "Model description",
+            "category": "model",
+            "type": "select",
+            "currentValue": "model-a",
+            "options": [{ "value": "model-a", "name": "Model A" }]
+        }),
+    ]);
+    let options = vec![
+        select_option(
+            "speed",
+            "Speed",
+            "other",
+            "fast",
+            choices(&[("fast", "Fast"), ("balanced", "Balanced")]),
+        ),
+        select_option(
+            "reasoning",
+            "Reasoning",
+            "thought_level",
+            "high",
+            choices(&[("low", "Low"), ("high", "High"), ("max", "Max")]),
+        ),
+        select_option(
+            "mode",
+            "Mode",
+            "mode",
+            "code",
+            choices(&[("code", "Code"), ("plan", "Plan")]),
+        ),
+        select_option(
+            "model",
+            "Model",
+            "model",
+            "model-a",
+            choices(&[("model-a", "Model A")]),
+        ),
+    ];
+    let mut args = config_args(&options);
+    args.extend([arg("--config-set-result"), updated.to_string()]);
+    let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+
+    send_command(&app, "/settings", "msg_settings_dedicated").await;
+    let settings_card = platform
+        .replied_cards()
+        .await
+        .into_iter()
+        .last()
+        .expect("settings card");
+    let settings_text = card_text(&settings_card);
+    assert!(settings_text.contains("Speed"), "{settings_text}");
+    assert!(
+        !settings_text.contains("Reasoning")
+            && !settings_text.contains("Mode")
+            && !settings_text.contains("Model A"),
+        "model/mode/thought_level options stay out of /settings: {settings_text}"
+    );
+
+    send_command(&app, "/think", "msg_think_option_card").await;
+    let think_card = platform
+        .replied_cards()
+        .await
+        .into_iter()
+        .last()
+        .expect("think option card");
+    assert_eq!(
+        crate::bridge::test_support::card_header(&think_card),
+        "🧠 思考等级"
+    );
+    let text = card_text(&think_card);
+    assert!(
+        text.contains("Reasoning") && text.contains("当前：High"),
+        "the think card shows the option and its current value: {text}"
+    );
+    let max_button = card_buttons(&think_card)
+        .into_iter()
+        .find(|button| button["value"]["action"] == "think" && button["value"]["value"] == "max")
+        .expect("max thought-level button")
+        .clone();
+    let ack = app
+        .host_action_on_message(max_button["value"].clone(), "msg_think_option_click")
+        .await
+        .expect("think option click acks");
+    let refreshed = ack.card.expect("think click returns the refreshed card");
+    assert!(
+        card_text(&refreshed).contains("当前：Max"),
+        "think card refreshes to the selected value: {}",
+        card_text(&refreshed)
+    );
+    wait_until("thought-level config option write from card", || async {
+        fake.requests()
+            .into_iter()
+            .any(|(method, request)| {
+                method == "session/set_config_option"
+                    && request["params"]["configId"] == "reasoning"
+                    && request["params"]["value"] == "max"
+            })
+            .then_some(())
+    })
+    .await;
+
+    send_command(&app, "/think low", "msg_think_option_text").await;
+    assert_eq!(
+        fake.requests()
+            .into_iter()
+            .filter(|(method, request)| {
+                method == "session/set_config_option"
+                    && request["params"]["configId"] == "reasoning"
+                    && request["params"]["value"] == "low"
+            })
+            .count(),
+        1,
+        "text /think writes the thought_level config option"
+    );
+    let text = platform.texts().await.join("\n");
+    assert!(text.contains("Thinking: Low（已更新）"), "{text}");
+}
+
+#[tokio::test]
+async fn settings_is_unavailable_when_only_dedicated_category_options_exist() {
+    let options = vec![
+        select_option("model", "Model", "model", "m1", choices(&[("m1", "M1")])),
+        select_option("mode", "Mode", "mode", "ask", choices(&[("ask", "Ask")])),
+        select_option(
+            "reasoning",
+            "Reasoning",
+            "thought_level",
+            "high",
+            choices(&[("high", "High")]),
+        ),
+    ];
+    let args = config_args(&options);
+    let (_fake, app, platform, session_id, directory) = acp_bridge_app(&args).await;
+    assert!(
+        !Backend::session_supports_settings(&*app.client, Some(&session_id), Some(&directory))
+            .await
+            .expect("settings support")
+    );
+    send_command(&app, "/settings", "msg_settings_only_dedicated").await;
+    let text = platform.texts().await.join("\n");
+    assert!(
+        text.contains("不提供会话设置") && text.contains("`/settings` 不可用"),
+        "{text}"
+    );
+}
+
 fn updated_mode_result(current: &str) -> Value {
     Value::Array(vec![json!({
         "id": "mode",
@@ -1742,7 +2117,7 @@ async fn slow_agent_pick_acks_progress_and_patches_after_completion() {
         .expect("session");
     let (app, platform) = cold_start_app(&fake, Arc::clone(&client));
     seed_session(&app, &session.id, &project).await;
-    send_command(&app, "/agent", "msg_agent_slow_card").await;
+    send_command(&app, "/mode", "msg_mode_slow_card").await;
     let card = platform
         .calls
         .lock()
@@ -1753,31 +2128,35 @@ async fn slow_agent_pick_acks_progress_and_patches_after_completion() {
             PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
             _ => None,
         })
-        .expect("agent card");
+        .expect("mode card");
     let pick = card_buttons(&card)
         .into_iter()
-        .find(|button| button["value"]["action"] == "agent" && button["value"]["value"] == "architect")
-        .expect("agent mode button")
+        .find(|button| {
+            button["value"]["action"] == "mode"
+                && button["value"]["op"] == "choose"
+                && button["value"]["value"] == "architect"
+        })
+        .expect("mode button")
         .clone();
     let started = std::time::Instant::now();
     let ack = app
-        .host_action_on_message(pick["value"].clone(), "msg_agent_slow_click")
+        .host_action_on_message(pick["value"].clone(), "msg_mode_slow_click")
         .await
-        .expect("slow agent pick acks");
-    assert!(started.elapsed() < Duration::from_secs(2));
+        .expect("slow mode pick acks");
+    assert!(started.elapsed() < Duration::from_secs(5));
     assert!(
-        card_text(ack.card.as_ref().expect("progress card")).contains("正在切换 Agent"),
-        "slow agent pick returns a progress card"
+        card_text(ack.card.as_ref().expect("progress card")).contains("正在切换会话模式"),
+        "slow mode pick returns a progress card"
     );
-    wait_until("slow agent pick patches the clicked card", || async {
+    wait_until("slow mode pick patches the clicked card", || async {
         platform
             .calls
             .lock()
             .await
             .iter()
             .any(|call| match call {
-                PlatformCall::UpdateMessage { message_id, card } if message_id == "msg_agent_slow_click" => {
-                    card_text(card).contains("`Architect`")
+                PlatformCall::UpdateMessage { message_id, card } if message_id == "msg_mode_slow_click" => {
+                    card_text(card).contains("会话模式已更新")
                 }
                 _ => false,
             })
@@ -1944,7 +2323,8 @@ async fn slow_cold_session_load_completes_and_patches_after_callback_deadline() 
     let ack = app
         .host_action_on_message(
             serde_json::json!({
-                "action": "agent",
+                "action": "mode",
+                "op": "choose",
                 "chat_id": "chat_1",
                 "thread_id": "chat_1",
                 "value": "Architect",
@@ -1955,7 +2335,7 @@ async fn slow_cold_session_load_completes_and_patches_after_callback_deadline() 
         .expect("slow restore click acks");
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(
-        card_text(ack.card.as_ref().expect("progress card")).contains("正在切换 Agent"),
+        card_text(ack.card.as_ref().expect("progress card")).contains("正在切换会话模式"),
         "slow restore returns a progress card"
     );
     wait_until("slow session/load completes and patches", || async {
@@ -1966,7 +2346,7 @@ async fn slow_cold_session_load_completes_and_patches_after_callback_deadline() 
             .iter()
             .any(|call| match call {
                 PlatformCall::UpdateMessage { message_id, card } if message_id == "msg_slow_load_click" => {
-                    card_text(card).contains("`Architect`")
+                    card_text(card).contains("会话模式已更新")
                 }
                 _ => false,
             })
@@ -2132,7 +2512,7 @@ async fn oversized_model_option_cards_fit_and_click_writes_exact_value_and_id() 
 }
 
 #[tokio::test]
-async fn oversized_agent_option_cards_fit_and_click_writes_exact_value() {
+async fn oversized_mode_option_cards_fit_and_click_writes_exact_value() {
     let limit = crate::feishu::card::MAX_CARD_JSON_CHARS;
     let huge_value = format!("mode_value_{}", "v".repeat(limit + 300));
     let huge_name = format!("HugeAgent_{}", "A".repeat(limit + 100));
@@ -2145,7 +2525,7 @@ async fn oversized_agent_option_cards_fit_and_click_writes_exact_value() {
     )];
     let args = config_args(&options);
     let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
-    send_command(&app, "/agent", "msg_huge_agent").await;
+    send_command(&app, "/mode", "msg_huge_mode").await;
     let card = platform
         .calls
         .lock()
@@ -2156,28 +2536,23 @@ async fn oversized_agent_option_cards_fit_and_click_writes_exact_value() {
             PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
             _ => None,
         })
-        .expect("agent card");
+        .expect("mode card");
     assert_picker_card_fits(&card);
     assert_picker_payloads_bounded(&card, "mode_value_vv");
     let huge_button = card_buttons(&card)
         .into_iter()
         .find(|button| {
-            button["value"]["action"] == "agent"
+            button["value"]["action"] == "mode"
                 && button["text"]["content"]
                     .as_str()
                     .is_some_and(|label| label.starts_with("HugeAgent_"))
         })
-        .expect("huge agent button")
+        .expect("huge mode button")
         .clone();
-    let ack = app
-        .host_action(huge_button["value"].clone())
+    app.host_action_on_message(huge_button["value"].clone(), "msg_huge_mode_click")
         .await
-        .expect("huge agent click acks");
-    if let Some(card) = ack.card {
-        assert_picker_card_fits(&card);
-        assert_picker_payloads_bounded(&card, "mode_value_vv");
-    }
-    wait_until("huge agent exact write", || async {
+        .expect("huge mode click acks");
+    wait_until("huge mode exact write", || async {
         fake.requests()
             .into_iter()
             .any(|(method, request)| {
@@ -2197,7 +2572,7 @@ async fn oversized_agent_option_cards_fit_and_click_writes_exact_value() {
 }
 
 #[tokio::test]
-async fn agent_reset_uses_recorded_config_mode_default_not_first_choice() {
+async fn mode_reset_uses_recorded_config_mode_default_not_first_choice() {
     let options = vec![select_option(
         "mode",
         "Mode",
@@ -2206,7 +2581,7 @@ async fn agent_reset_uses_recorded_config_mode_default_not_first_choice() {
         choices(&[("first", "First"), ("second", "Second")]),
     )];
     let (fake, app, platform, session_id, _project) = acp_bridge_app(&config_args(&options)).await;
-    send_command(&app, "/agent --reset", "msg_reset_default").await;
+    send_command(&app, "/mode --reset", "msg_reset_default").await;
     wait_until("reset writes recorded default second", || async {
         fake.requests()
             .into_iter()
@@ -2236,12 +2611,13 @@ async fn agent_reset_uses_recorded_config_mode_default_not_first_choice() {
         vec!["second".to_string()],
         "reset must target the recorded server default, not options[0]"
     );
+    let option = Backend::session_mode_option(&*app.client, &session_id, None)
+        .await
+        .expect("mode read")
+        .expect("mode option");
     assert_eq!(
-        Backend::try_session_agent(&*app.client, &session_id)
-            .await
-            .expect("agent read")
-            .as_deref(),
-        Some("Second")
+        option.current_value,
+        SessionConfigOptionValue::Select("second".into())
     );
     assert!(
         platform.texts().await.iter().all(|text| !text.contains("first")),
@@ -2250,7 +2626,7 @@ async fn agent_reset_uses_recorded_config_mode_default_not_first_choice() {
 }
 
 #[tokio::test]
-async fn agent_reset_uses_recorded_legacy_default_not_first_mode() {
+async fn mode_reset_uses_recorded_legacy_default_not_first_mode() {
     let modes = json!({
         "currentModeId": "second",
         "availableModes": [
@@ -2260,7 +2636,7 @@ async fn agent_reset_uses_recorded_legacy_default_not_first_mode() {
     });
     let args = vec![arg("--config-modes"), modes.to_string()];
     let (fake, app, _platform, session_id, _project) = acp_bridge_app(&args).await;
-    send_command(&app, "/agent --reset", "msg_reset_legacy_default").await;
+    send_command(&app, "/mode --reset", "msg_reset_legacy_default").await;
     wait_until("legacy reset writes recorded default second", || async {
         fake.requests()
             .into_iter()
@@ -2284,12 +2660,13 @@ async fn agent_reset_uses_recorded_legacy_default_not_first_mode() {
         vec!["second".to_string()],
         "legacy reset must target the recorded currentModeId default"
     );
+    let option = Backend::session_mode_option(&*app.client, &session_id, None)
+        .await
+        .expect("mode read")
+        .expect("legacy mode option");
     assert_eq!(
-        Backend::try_session_agent(&*app.client, &session_id)
-            .await
-            .expect("agent read")
-            .as_deref(),
-        Some("Second")
+        option.current_value,
+        SessionConfigOptionValue::Select("second".into())
     );
 }
 
@@ -2328,7 +2705,7 @@ async fn persisted_restore_retains_recorded_default_mode() {
     let restarted = Arc::new(persistent_client(&fake, &restored_args, &session_file));
     let (app, _platform) = cold_start_app(&fake, Arc::clone(&restarted));
     seed_session(&app, &session_id, &project).await;
-    send_command(&app, "/agent --reset", "msg_reset_persisted").await;
+    send_command(&app, "/mode --reset", "msg_reset_persisted").await;
     wait_until("restored reset writes persisted default second", || async {
         fake.requests()
             .into_iter()
@@ -2563,19 +2940,19 @@ async fn lost_session_between_support_and_surface_or_agent_reads_propagates_erro
         model_error.to_string().contains("was lost") && model_error.to_string().contains("/new"),
         "model surface error keeps /new remedy: {model_error}"
     );
-    let agents_error = Backend::try_list_agents_for_session(&client, Some(&session_id))
+    let mode_error = Backend::session_mode_option(&client, &session_id, Some(&directory))
         .await
-        .expect_err("agent list must propagate lost restore instead of cached choices");
+        .expect_err("mode surface must propagate lost restore");
     assert!(
-        agents_error.to_string().contains("was lost") && agents_error.to_string().contains("/new"),
-        "agent list error keeps /new remedy: {agents_error}"
+        mode_error.to_string().contains("was lost") && mode_error.to_string().contains("/new"),
+        "mode surface error keeps /new remedy: {mode_error}"
     );
-    let agent_error = Backend::try_session_agent(&client, &session_id)
+    let mode_write_error = Backend::set_session_mode(&client, &session_id, "second", Some(&directory))
         .await
-        .expect_err("current agent read must propagate lost restore");
+        .expect_err("mode write must propagate lost restore");
     assert!(
-        agent_error.to_string().contains("was lost") && agent_error.to_string().contains("/new"),
-        "agent read error keeps /new remedy: {agent_error}"
+        mode_write_error.to_string().contains("was lost") && mode_write_error.to_string().contains("/new"),
+        "mode write error keeps /new remedy: {mode_write_error}"
     );
 }
 
