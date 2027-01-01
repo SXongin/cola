@@ -481,12 +481,12 @@ default_client = "ada"           # which Agent Client is active (default: "defau
 - **An Agent Client id is durable state.** cola records the active id beside
   each Session, so renaming an id is a state migration, not a config edit.
 
-### Connect an ACP agent
+### Connect an ACP Agent
 
-Any ACP v1 agent binary can be an Agent Client with an explicit launch
-configuration (ADR-0147). There is no built-in preset, PATH discovery, install
-management or credential storage: install and authenticate the agent yourself,
-then point cola at its command.
+Any ACP v1 ACP Agent binary can be configured as an Agent Client with an
+explicit launch configuration (ADR-0147). There is no built-in preset, PATH
+discovery, install management or credential storage: install and authenticate
+the ACP Agent yourself, then point cola at its command.
 
 ```toml
 [clients.acp]
@@ -501,33 +501,33 @@ default_client = "acp"
 
 - **`command`, `args`, `env` (acp only)** — `command` is required and must name
   an executable; `args` and `env` default to empty. `env` is layered over cola's
-  environment. No other key is accepted on an `acp` client, and an `acp` client
-  never inherits `[opencode]`. Native `opencode` and `codex` kinds remain the
-  peer-attachment paths (ADR-0090); ACP is a separate spawnable process with no
-  peer promise.
-- **One shared agent process.** cola lazily spawns the configured command on
-  first use and shares that single ACP process across the client's Sessions;
-  each `session/new` carries the Session's absolute project directory as `cwd`.
-  If the process exits, the next operation respawns it. `/restart-runtime`
-  stops and respawns it.
-- **Sessions and restore.** `/switch` lists ACP sessions when the agent
+  environment. No other key is accepted on an `acp` Agent Client, and an `acp`
+  Agent Client never inherits `[opencode]`. Native `opencode` and `codex` kinds
+  remain the peer-attachment paths (ADR-0090); the ACP Agent is a separate
+  spawnable process with no peer promise.
+- **One shared ACP Agent process.** cola lazily spawns the configured command
+  on first use and shares that single ACP Agent process across the Agent
+  Client's Sessions; each `session/new` carries the Session's absolute project
+  directory as `cwd`. If the process exits, the next operation respawns it.
+  `/restart-runtime` stops and respawns it.
+- **Sessions and restore.** `/switch` lists ACP sessions when the ACP Agent
   advertises `session/list`; `/name` calls `session/set_title` when advertised;
   idle release calls `session/close` when advertised. A mapped Session restores
-  after a cola restart or agent respawn with `session/resume` when advertised,
-  else `session/load` when advertised, else cola reports the Session as lost
-  and tells you to start a new one with `/new`. `fork`, background-run reads,
-  session/turn diffs and MCP status pull stay absent.
-- **Turns and client callbacks.** Text, thoughts, tool calls (including diffs,
+  after a cola restart or ACP Agent respawn with `session/resume` when
+  advertised, else `session/load` when advertised, else cola reports the Session
+  as lost and tells you to start a new one with `/new`. `fork`, background-run
+  reads, session/turn diffs and MCP status pull stay absent.
+- **Turns and host callbacks.** Text, thoughts, tool calls (including diffs,
   terminal and session references), plans, compaction, usage and cost,
-  subagents, agent-driven permission requests with the agent's own option
+  subagents, permission requests from the ACP Agent with its own option
   labels/kinds, session config options (`/model`, `/agent`, `/settings`),
   form/URL elicitation and agent-method authentication render on the existing
   cards and commands. Host `fs/*` and `terminal/*` callbacks execute inside the
   Session's root set; paths or terminal `cwd`s outside it, and writes to
   execution-controlling files, raise a Permission confirmation card. Prompt
-  attachments follow the agent's `promptCapabilities` (text and resource links
-  always; images or embedded context only when advertised; audio is never
-  sent). Agent slash commands are sent as ordinary prompt text, and
+  attachments follow the ACP Agent's `promptCapabilities` (text and resource
+  links always; images or embedded context only when advertised; audio is never
+  sent). ACP Agent slash commands are sent as ordinary prompt text, and
   `session.notices` is not advertised.
 
 ### Connect a Codex client

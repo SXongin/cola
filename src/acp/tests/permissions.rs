@@ -362,7 +362,6 @@ async fn session_cancel_cancels_every_pending_agent_permission() {
             json!({ "outcome": { "outcome": "cancelled" } }),
             "{response:?}"
         );
-        assert!(response["result"].get("optionId").is_none(), "{response:?}");
     }
     assert!(client.list_permissions(None).await.expect("list").is_empty());
     fake.wait_for_requests("session/cancel", 1).await;

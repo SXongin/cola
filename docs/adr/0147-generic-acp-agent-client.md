@@ -64,6 +64,13 @@
 > instead of reposting pages; card writes are bounded on the ack path without
 > cancelling the in-flight ACP request.
 
+> **Amended (2027-01-01, #1601)**: permission outcomes use ACP's nested
+> `RequestPermissionOutcome` — `{"outcome":{"outcome":"selected","optionId":…}}`
+> and `{"outcome":{"outcome":"cancelled"}}`; the flat reply recorded under
+> #1594 is superseded. Real-agent smoke found `hermes-acp` 1.1.0 rejecting the
+> flat shape while `claude-code-acp` 0.16.2 and `codex-acp` 2.18.0 use the
+> nested schema; see the 2027-01-01 #1601 update below.
+
 ## Context
 
 ADR-0090 decision 4 put ACP aside as a later, cola-owned mode for breadth:
@@ -400,9 +407,11 @@ Permission card and Backend permission seams:
 - The agent's ordered `options` map to `PermissionOption` (id, custom name and
   `allow_once`/`allow_always`/`reject_once`/`reject_always` kind); a card reply
   sends ACP's `{"outcome":"selected","optionId":…}` and cancel/close sends
-  `{"outcome":"cancelled"}`. `session/cancel` (including `/stop` and timeout
-  cancellation) and `session/close` answer every pending permission request of
-  that Session with the cancelled outcome.
+  `{"outcome":"cancelled"}` **(superseded by the 2027-01-01 #1601 update below:
+  the result is nested as `{"outcome":{"outcome":"selected","optionId":…}}` /
+  `{"outcome":{"outcome":"cancelled"}}`)**. `session/cancel` (including `/stop`
+  and timeout cancellation) and `session/close` answer every pending permission
+  request of that Session with the cancelled outcome.
 - Process death drops pending requests and any later reply fails clearly as
   unanswerable instead of succeeding; a respawn starts a fresh generation with
   no pending requests. Request ids carry a random per-connection nonce plus the

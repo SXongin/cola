@@ -107,8 +107,8 @@ app_secret = "your-app-secret"
 #
 # An ACP v1 Agent Client (ADR-0147). There are no brand presets and no PATH
 # discovery: `command`, `args` and `env` are the explicit launch configuration
-# and cola does not install or authenticate the agent for you. Native
-# `opencode` and `codex` clients remain the peer-attachment paths.
+# and cola does not install or authenticate the ACP Agent for you. Native
+# `opencode` and `codex` Agent Clients remain the peer-attachment paths.
 # [clients.acp]
 # kind = "acp"
 # command = "/path/to/acp-agent"   # required
