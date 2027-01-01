@@ -79,10 +79,12 @@
 > per row.
 >
 > **Amended (2027-01-01, #1601, live smoke question companion)**: OpenCode
-> question-tool forms that pair an option field `qN` with a plain-string
-> `qN_custom` companion merge into one card question offering both options and
-> custom text; an accepted option is sent under `qN` and custom text under
-> `qN_custom`, never both.
+> question-tool forms that pair an optional option field `qN` with an optional
+> plain-string `qN_custom` companion merge into one card question offering both
+> options and custom text; an accepted option is sent under `qN` and custom
+> text under `qN_custom`, never both. If either property is in the schema's
+> `required` list the merge is not applied, so the response still satisfies the
+> JSON Schema's required keys.
 
 ## Context
 

@@ -124,7 +124,7 @@ fn opencode_question_form_params() -> Value {
                     "description": "Type your own answer"
                 }
             },
-            "required": ["q0"]
+            "required": []
         }
     })
 }
@@ -1437,7 +1437,10 @@ async fn opencode_option_plus_custom_question_card_renders_both_and_option_accep
     let field = &pending[0].questions[0];
     assert_eq!(field.key, "q0");
     assert_eq!(field.custom, Some(true));
-    assert!(field.required);
+    assert!(
+        !field.required,
+        "optional companion fields merge without making the question required: {field:?}"
+    );
     assert_eq!(
         field
             .options
@@ -4737,12 +4740,15 @@ fn opencode_question_schema(required: &[&str]) -> Value {
 
 #[test]
 fn opencode_custom_companion_merges_into_one_field_and_routes_accept_content() {
-    let schema = decode_form_schema(opencode_question_schema(&["q0"]));
+    let schema = decode_form_schema(opencode_question_schema(&[]));
     assert_eq!(schema.fields.len(), 1, "companion is not a separate question");
     let field = &schema.fields[0];
     assert_eq!(field.info.key, "q0");
     assert_eq!(field.info.custom, Some(true));
-    assert!(field.info.required);
+    assert!(
+        !field.info.required,
+        "optional companion fields merge without making the question required"
+    );
     assert_eq!(
         field
             .info
@@ -4765,7 +4771,49 @@ fn opencode_custom_companion_merges_into_one_field_and_routes_accept_content() {
 }
 
 #[test]
-fn multiple_opencode_companions_preserve_order_required_and_optional_skipping() {
+fn multiple_optional_opencode_companions_merge_in_order_and_skip_when_blank() {
+    let schema = decode_form_schema(json!({
+        "type": "object",
+        "properties": {
+            "q0": { "type": "string", "title": "第一题", "enum": ["A", "B"] },
+            "q0_custom": { "type": "string", "title": "第一题 (other)" },
+            "q1": { "type": "string", "title": "第二题", "oneOf": [{ "const": "X" }] },
+            "q1_custom": { "type": "string", "title": "第二题 (other)" }
+        },
+        "required": []
+    }));
+    assert_eq!(
+        schema
+            .fields
+            .iter()
+            .map(|field| field.info.key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["q0", "q1"]
+    );
+    assert!(
+        schema.fields.iter().all(|field| !field.info.required),
+        "neither optional merged question is required"
+    );
+
+    let both = crate::acp::elicitation::accept_content(
+        &schema,
+        &[text_answer("q0", "A"), text_answer("q1", "自定义")],
+    )
+    .expect("mixed option and custom answers");
+    assert_eq!(both.get("q0"), Some(&json!("A")));
+    assert_eq!(both.get("q1_custom"), Some(&json!("自定义")));
+    assert!(
+        !both.contains_key("q0_custom") && !both.contains_key("q1"),
+        "{both:?}"
+    );
+
+    let blank =
+        crate::acp::elicitation::accept_content(&schema, &[]).expect("optional merged fields skip both keys");
+    assert!(blank.is_empty(), "{blank:?}");
+}
+
+#[test]
+fn required_companion_fields_are_not_merged_and_keep_required_schema_keys() {
     let schema = decode_form_schema(json!({
         "type": "object",
         "properties": {
@@ -4782,40 +4830,34 @@ fn multiple_opencode_companions_preserve_order_required_and_optional_skipping() 
             .iter()
             .map(|field| field.info.key.as_str())
             .collect::<Vec<_>>(),
-        vec!["q0", "q1"]
+        vec!["q0", "q0_custom", "q1", "q1_custom"],
+        "a required companion or base is kept as its own field so the schema stays valid"
     );
     assert!(
-        schema.fields[0].info.required,
-        "required companion requires the merged field"
-    );
-    assert!(
-        schema.fields[1].info.required,
-        "required base requires the merged field"
+        schema.fields[1].info.required && schema.fields[2].info.required,
+        "required keys stay required on their own fields"
     );
 
-    let both = crate::acp::elicitation::accept_content(
+    let complete = crate::acp::elicitation::accept_content(
         &schema,
-        &[text_answer("q0", "A"), text_answer("q1", "自定义")],
+        &[
+            text_answer("q0", "A"),
+            text_answer("q0_custom", "补充"),
+            text_answer("q1", "X"),
+        ],
     )
-    .expect("mixed option and custom answers");
-    assert_eq!(both.get("q0"), Some(&json!("A")));
-    assert_eq!(both.get("q1_custom"), Some(&json!("自定义")));
-    assert!(
-        !both.contains_key("q0_custom") && !both.contains_key("q1"),
-        "{both:?}"
-    );
+    .expect("mixed schema answers");
+    assert_eq!(complete.get("q0"), Some(&json!("A")));
+    assert_eq!(complete.get("q0_custom"), Some(&json!("补充")));
+    assert_eq!(complete.get("q1"), Some(&json!("X")));
+    assert!(!complete.contains_key("q1_custom"), "{complete:?}");
 
     let missing = crate::acp::elicitation::accept_content(&schema, &[text_answer("q1", "X")])
         .expect_err("required companion must be answered");
     assert!(
-        missing.contains("q0") && missing.contains("required"),
+        missing.contains("q0_custom") && missing.contains("required"),
         "{missing}"
     );
-
-    let optional = decode_form_schema(opencode_question_schema(&[]));
-    let blank = crate::acp::elicitation::accept_content(&optional, &[])
-        .expect("optional merged field skips both keys");
-    assert!(blank.is_empty(), "{blank:?}");
 }
 
 #[test]

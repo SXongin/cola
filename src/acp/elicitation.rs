@@ -339,24 +339,26 @@ fn parse_form_schema(schema: Option<&Value>) -> Result<FormSchema, RpcError> {
         if name.is_empty() {
             return Err(invalid("form schema property names must not be empty"));
         }
-        if merged_companion_base(name, properties).is_some() {
+        if merged_companion_base(name, properties, &required).is_some() {
             continue;
         }
         let raw = raw
             .as_object()
             .ok_or_else(|| invalid(format!("form schema property `{name}` must be an object")))?;
         let companion_key = format!("{name}_custom");
-        let companion = properties
-            .get(&companion_key)
-            .and_then(Value::as_object)
-            .filter(|companion_raw| is_custom_companion_schema(raw, companion_raw));
-        let is_required = required
-            .iter()
-            .any(|key| key == name || (companion.is_some() && key == &companion_key));
+        let can_merge = !required.iter().any(|key| key == name || key == &companion_key);
+        let companion = can_merge
+            .then(|| {
+                properties
+                    .get(&companion_key)
+                    .and_then(Value::as_object)
+                    .filter(|companion_raw| is_custom_companion_schema(raw, companion_raw))
+            })
+            .flatten();
         let field = parse_field(
             name,
             raw,
-            is_required,
+            required.iter().any(|key| key == name),
             companion.map(|companion_raw| (companion_key.as_str(), companion_raw)),
         )
         .map_err(|detail| invalid(format!("form schema property `{name}`: {detail}")))?;
@@ -381,8 +383,15 @@ fn is_custom_companion_schema(base: &Map<String, Value>, companion: &Map<String,
     base_is_option_string && companion_is_plain_string
 }
 
-fn merged_companion_base<'a>(name: &'a str, properties: &'a Map<String, Value>) -> Option<&'a str> {
+fn merged_companion_base<'a>(
+    name: &'a str,
+    properties: &'a Map<String, Value>,
+    required: &[String],
+) -> Option<&'a str> {
     let base = name.strip_suffix("_custom").filter(|base| !base.is_empty())?;
+    if required.iter().any(|key| key == base || key == name) {
+        return None;
+    }
     let base_raw = properties.get(base)?.as_object()?;
     let companion_raw = properties.get(name)?.as_object()?;
     is_custom_companion_schema(base_raw, companion_raw).then_some(base)
