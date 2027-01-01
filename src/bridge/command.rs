@@ -2747,11 +2747,42 @@ pub(crate) async fn handle_command(
             } else {
                 format!("`{}`", settings.directory)
             };
-            let agent = settings.agent.as_deref().unwrap_or("服务器默认");
+            let directory_arg = (!settings.directory.is_empty()).then_some(settings.directory.as_str());
+            let session_id = settings.session_id.as_deref();
+            let agent_supported = handles
+                .flow
+                .backend
+                .session_supports_agent(session_id, directory_arg)
+                .await
+                .unwrap_or(false);
+            let mode = match session_id {
+                Some(session_id) => match handles
+                    .flow
+                    .backend
+                    .session_mode_option(session_id, directory_arg)
+                    .await
+                {
+                    Ok(Some(option)) => option.current_value.as_select().map(|value| {
+                        option
+                            .choice(value)
+                            .map(|choice| choice.name.clone())
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or_else(|| value.to_string())
+                    }),
+                    Ok(None) | Err(_) => None,
+                },
+                None => None,
+            };
             let auto_accept = if settings.auto_accept { "开" } else { "关" };
-            lines.push(format!(
-                "{session} · 目录：{directory} · Agent：{agent} · 自动通过：{auto_accept}"
-            ));
+            let mut summary = format!("{session} · 目录：{directory}");
+            if let Some(mode) = mode {
+                summary.push_str(&format!(" · 模式：{mode}"));
+            } else if agent_supported {
+                let agent = settings.agent.as_deref().unwrap_or("服务器默认");
+                summary.push_str(&format!(" · Agent：{agent}"));
+            }
+            summary.push_str(&format!(" · 自动通过：{auto_accept}"));
+            lines.push(summary);
             handles
                 .flow
                 .platform

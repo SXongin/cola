@@ -728,6 +728,10 @@ async fn status_command_reports_acp_thought_level_config_option_on_current_model
         text.contains("当前：deepseek/deepseek-chat@high"),
         "/status includes the ACP thought_level config option: {text}"
     );
+    assert!(
+        !text.contains("Agent："),
+        "/status does not present an ACP session as an agent selection: {text}"
+    );
 }
 
 fn config_bridge_args() -> Vec<String> {
