@@ -71,6 +71,13 @@
 > flat shape while `claude-code-acp` 0.16.2 and `codex-acp` 2.18.0 use the
 > nested schema; see the 2027-01-01 #1601 update below.
 
+> **Amended (2027-01-01, #1601, live smoke session listing)**: ACP
+> `session/list` streams pages and stops once the requested
+> parent/directory/limit query is satisfied, reporting `truncated` when rows
+> or pages remain; each fetched page is persisted to `acp_sessions.json` in at
+> most one write (skipped when unchanged) instead of one synchronous rewrite
+> per row.
+
 ## Context
 
 ADR-0090 decision 4 put ACP aside as a later, cola-owned mode for breadth:

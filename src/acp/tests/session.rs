@@ -1935,6 +1935,133 @@ async fn list_sessions_maps_advertised_rows_and_follows_pages() {
     );
 }
 
+fn listed_row(session_id: &str, cwd: &str, updated_at: &str) -> String {
+    json!({
+        "sessionId": session_id,
+        "cwd": cwd,
+        "updatedAt": updated_at
+    })
+    .to_string()
+}
+
+fn list_query(
+    parent: crate::backend::types::ParentFilter,
+    directory: Option<&str>,
+    limit: Option<usize>,
+) -> crate::backend::types::SessionListQuery {
+    crate::backend::types::SessionListQuery {
+        parent,
+        directory: directory.map(str::to_string),
+        limit,
+    }
+}
+
+#[tokio::test]
+async fn list_sessions_limit_stops_fetching_pages_and_reports_truncation() {
+    use crate::backend::types::ParentFilter;
+    let fake = FakeAcpAgent::new();
+    let cwd = fake.dir().to_string_lossy().into_owned();
+    let mut args = vec![
+        arg("--session-capability"),
+        arg("list"),
+        arg("--list-page-size"),
+        arg("2"),
+    ];
+    for index in 0..5 {
+        args.push(arg("--listed-session"));
+        args.push(listed_row(
+            &format!("listed-{index}"),
+            &cwd,
+            &format!("2025-10-2{index}T00:00:00Z"),
+        ));
+    }
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let list = client
+        .list_sessions(list_query(ParentFilter::RootsOnly, None, Some(2)))
+        .await
+        .expect("limited session/list");
+    assert_eq!(
+        list.sessions
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["listed-0", "listed-1"]
+    );
+    assert!(list.truncated, "more pages remain after the requested limit");
+    assert_eq!(
+        request_count(&fake, "session/list"),
+        1,
+        "the request stops after the first page satisfies the limit"
+    );
+
+    let single_page_fake = FakeAcpAgent::new();
+    let single_cwd = single_page_fake.dir().to_string_lossy().into_owned();
+    let mut single_args = vec![
+        arg("--session-capability"),
+        arg("list"),
+        arg("--list-page-size"),
+        arg("2"),
+    ];
+    for index in 0..3 {
+        single_args.push(arg("--listed-session"));
+        single_args.push(listed_row(
+            &format!("single-{index}"),
+            &single_cwd,
+            &format!("2025-10-2{index}T00:00:00Z"),
+        ));
+    }
+    let single_client = AcpClient::new(config_with_args(&single_page_fake, &single_args));
+    let list = single_client
+        .list_sessions(list_query(ParentFilter::RootsOnly, None, Some(1)))
+        .await
+        .expect("limit within page");
+    assert_eq!(list.sessions.len(), 1);
+    assert_eq!(list.sessions[0].id, "single-0");
+    assert!(list.truncated, "a remaining row in the same page is truncation");
+    assert_eq!(request_count(&single_page_fake, "session/list"), 1);
+}
+
+#[tokio::test]
+async fn list_sessions_directory_filter_stops_after_matching_limit() {
+    use crate::backend::types::ParentFilter;
+    let fake = FakeAcpAgent::new();
+    let cwd_a = fake.dir().join("project-a").to_string_lossy().into_owned();
+    let cwd_b = fake.dir().join("project-b").to_string_lossy().into_owned();
+    let mut args = vec![
+        arg("--session-capability"),
+        arg("list"),
+        arg("--list-page-size"),
+        arg("2"),
+    ];
+    for (index, (id, cwd)) in [
+        ("a-0", cwd_a.as_str()),
+        ("a-1", cwd_a.as_str()),
+        ("b-0", cwd_b.as_str()),
+        ("b-1", cwd_b.as_str()),
+        ("b-2", cwd_b.as_str()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        args.push(arg("--listed-session"));
+        args.push(listed_row(id, cwd, &format!("2025-10-2{index}T00:00:00Z")));
+    }
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let list = client
+        .list_sessions(list_query(ParentFilter::RootsOnly, Some(&cwd_b), Some(1)))
+        .await
+        .expect("filtered session/list");
+    assert_eq!(list.sessions.len(), 1);
+    assert_eq!(list.sessions[0].id, "b-0");
+    assert_eq!(list.sessions[0].directory, cwd_b);
+    assert!(list.truncated, "another matching row remains in the page");
+    assert_eq!(
+        request_count(&fake, "session/list"),
+        2,
+        "the non-matching first page is followed, then the match stops pagination"
+    );
+}
+
 #[tokio::test]
 async fn list_sessions_without_capability_is_empty_without_session_list_wire() {
     let fake = FakeAcpAgent::new();

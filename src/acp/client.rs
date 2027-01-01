@@ -410,50 +410,6 @@ impl AcpClient {
         self.restore_session_live(session_id, session_generation).await
     }
 
-    async fn fetch_wire_listed_rows(
-        &self,
-        process: &AcpProcess,
-    ) -> BridgeResult<(Vec<WireListedSession>, bool)> {
-        let mut wire_rows = Vec::new();
-        let mut cursor: Option<String> = None;
-        let mut seen_cursors = HashSet::new();
-        let mut pages = 0usize;
-        let mut truncated = false;
-        loop {
-            let params = match cursor.as_deref() {
-                Some(cursor) => json!({ "cursor": cursor }),
-                None => json!({}),
-            };
-            let result = process
-                .request_with_timeout("session/list", params, self.timeouts.request)
-                .await
-                .map_err(Self::client_error)?;
-            let page: WireListedSessions = serde_json::from_value(result)
-                .map_err(|error| unsupported(&format!("ACP session/list result is malformed: {error}")))?;
-            for raw in page.sessions {
-                if raw.session_id.is_empty() {
-                    return Err(unsupported("ACP session/list row carries an empty sessionId"));
-                }
-                wire_rows.push(raw);
-            }
-            match page.next_cursor {
-                Some(next) if !next.is_empty() => {
-                    if !seen_cursors.insert(next.clone()) {
-                        return Err(unsupported("ACP session/list repeated a pagination cursor"));
-                    }
-                    pages += 1;
-                    if pages >= SESSION_LIST_PAGE_CAP {
-                        truncated = true;
-                        break;
-                    }
-                    cursor = Some(next);
-                }
-                _ => break,
-            }
-        }
-        Ok((wire_rows, truncated))
-    }
-
     async fn compensate_orphan_session(
         &self,
         process: &Arc<AcpProcess>,
@@ -912,6 +868,53 @@ pub(super) fn lost_restore_error(session_id: &str, detail: String) -> BridgeErro
     }
 }
 
+fn listed_session_info(sessions: &AcpSessionStore, neutral: String) -> BridgeResult<SessionListInfo> {
+    let normalized = sessions
+        .session_info(&neutral)
+        .ok_or_else(|| BridgeError::SessionNotFound(neutral.clone()))?;
+    let time = normalized.time.map(|time| SessionTime {
+        created: time.updated,
+        updated: time.updated,
+        archived: None,
+    });
+    Ok(SessionListInfo {
+        id: neutral,
+        title: normalized.title.unwrap_or_default(),
+        directory: normalized.directory,
+        parent_id: None,
+        agent: None,
+        model: None,
+        time,
+    })
+}
+
+fn decode_listed_page(page: WireListedSessions) -> BridgeResult<(Vec<ListedAcpSession>, Option<String>)> {
+    let next_cursor = page.next_cursor.filter(|next| !next.is_empty());
+    let mut batch = Vec::with_capacity(page.sessions.len());
+    for WireListedSession {
+        session_id,
+        cwd,
+        title,
+        updated_at,
+    } in page.sessions
+    {
+        if session_id.is_empty() {
+            return Err(unsupported("ACP session/list row carries an empty sessionId"));
+        }
+        let updated_ms = updated_at
+            .as_deref()
+            .and_then(|raw| raw.parse::<jiff::Timestamp>().ok())
+            .map(|timestamp| timestamp.as_millisecond());
+        batch.push(ListedAcpSession {
+            wire_id: session_id,
+            cwd,
+            title,
+            updated_ms,
+        });
+    }
+    Ok((batch, next_cursor))
+}
+
 #[async_trait]
 impl Backend for AcpClient {
     fn capabilities(&self) -> AgentCapabilities {
@@ -1057,51 +1060,67 @@ impl Backend for AcpClient {
         if !initialize.session_surfaces().list {
             return Ok(SessionList::new(Vec::new(), false));
         }
-        let (wire_rows, truncated) = self.fetch_wire_listed_rows(&process).await?;
-        let mut rows = Vec::with_capacity(wire_rows.len());
-        for raw in wire_rows {
-            let WireListedSession {
-                session_id,
-                cwd,
-                title,
-                updated_at,
-            } = raw;
-            let updated_ms = updated_at
-                .as_deref()
-                .and_then(|raw| raw.parse::<jiff::Timestamp>().ok())
-                .map(|timestamp| timestamp.as_millisecond());
-            let Some(neutral) = self.sessions.upsert_listed(
-                ListedAcpSession {
-                    wire_id: session_id,
-                    cwd,
-                    title,
-                    updated_ms,
-                },
-                generation,
-            )?
-            else {
-                continue;
+        let mut rows = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = HashSet::new();
+        let mut pages = 0usize;
+        let mut truncated = false;
+        loop {
+            let params = match cursor.as_deref() {
+                Some(cursor) => json!({ "cursor": cursor }),
+                None => json!({}),
             };
-            let normalized = self
-                .sessions
-                .session_info(&neutral)
-                .ok_or_else(|| BridgeError::SessionNotFound(neutral.clone()))?;
-            let time = normalized.time.map(|time| SessionTime {
-                created: time.updated,
-                updated: time.updated,
-                archived: None,
-            });
-            rows.push(SessionListInfo {
-                id: neutral,
-                title: normalized.title.unwrap_or_default(),
-                directory: normalized.directory,
-                parent_id: None,
-                agent: None,
-                model: None,
-                time,
-            });
+            let result = process
+                .request_with_timeout("session/list", params, self.timeouts.request)
+                .await
+                .map_err(Self::client_error)?;
+            let page: WireListedSessions = serde_json::from_value(result)
+                .map_err(|error| unsupported(&format!("ACP session/list result is malformed: {error}")))?;
+            let (batch, next_cursor) = decode_listed_page(page)?;
+            let row_count = batch.len();
+            let neutrals = self.sessions.upsert_listed_batch(batch, generation)?;
+            let mut limit_reached = false;
+            for (index, neutral) in neutrals.into_iter().enumerate() {
+                let Some(neutral) = neutral else {
+                    continue;
+                };
+                let info = listed_session_info(&self.sessions, neutral)?;
+                if !query.matches(&info) {
+                    continue;
+                }
+                if query.limit.is_some_and(|limit| rows.len() >= limit) {
+                    truncated = true;
+                    limit_reached = true;
+                    break;
+                }
+                rows.push(info);
+                if query.limit.is_some_and(|limit| rows.len() >= limit) {
+                    if index + 1 < row_count || next_cursor.is_some() {
+                        truncated = true;
+                    }
+                    limit_reached = true;
+                    break;
+                }
+            }
+            if limit_reached {
+                break;
+            }
+            match next_cursor {
+                Some(next) => {
+                    if !seen_cursors.insert(next.clone()) {
+                        return Err(unsupported("ACP session/list repeated a pagination cursor"));
+                    }
+                    pages += 1;
+                    if pages >= SESSION_LIST_PAGE_CAP {
+                        truncated = true;
+                        break;
+                    }
+                    cursor = Some(next);
+                }
+                None => break,
+            }
         }
-        Ok(query.apply_locally(SessionList::new(rows, truncated)))
+        Ok(SessionList::new(rows, truncated))
     }
 
     async fn readiness_probe(&self) -> BridgeResult<()> {

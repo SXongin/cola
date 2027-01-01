@@ -31,6 +31,7 @@ use crate::error::{BridgeError, Result as BridgeResult};
 
 mod child;
 mod default_mode;
+mod listed;
 mod update;
 
 use child::{ChildSession, child_runs_for, effective_workspace, reset_children_for_load};
@@ -145,7 +146,7 @@ struct AcpSessionsFile {
     sessions: ClientScoped<PersistedAcpSession>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PersistedAcpSession {
     wire_id: String,
     cwd: String,
@@ -241,18 +242,24 @@ fn retire_memory_siblings(
     }
 }
 
-fn allocate_neutral(state: &StoreState, wire_id: &str, generation: u64) -> String {
-    if !state.sessions.contains_key(wire_id) {
+fn allocate_neutral_in(wire_id: &str, generation: u64, contains: impl Fn(&str) -> bool) -> String {
+    if !contains(wire_id) {
         return wire_id.to_string();
     }
     let base = format!("{wire_id}#{generation}");
     let mut candidate = base.clone();
     let mut suffix = 1u64;
-    while state.sessions.contains_key(&candidate) {
+    while contains(&candidate) {
         suffix += 1;
         candidate = format!("{base}-{suffix}");
     }
     candidate
+}
+
+fn allocate_neutral(state: &StoreState, wire_id: &str, generation: u64) -> String {
+    allocate_neutral_in(wire_id, generation, |candidate| {
+        state.sessions.contains_key(candidate)
+    })
 }
 
 /// Every ACP Session this client knows, plus the optional durable metadata
@@ -431,104 +438,16 @@ impl AcpSessionStore {
     /// mapping, while an unknown id gets a fresh neutral mapping persisted for
     /// restart recovery. A wire id known as a subagent child is never listed
     /// or persisted as a top-level Session.
+    #[allow(dead_code)] // single-row seam for tests and small callers; production pages batch
     pub(crate) fn upsert_listed(
         &self,
         listed: ListedAcpSession,
         generation: u64,
     ) -> BridgeResult<Option<String>> {
-        let ListedAcpSession {
-            wire_id,
-            cwd,
-            title,
-            updated_ms,
-        } = listed;
-        let mut state = self.state.lock().expect("acp sessions");
-        let known_child = state.known_child_wires.contains(&wire_id)
-            || state
-                .sessions
-                .values()
-                .any(|session| session.wire_id == wire_id && session.child.is_some())
-            || state
-                .persisted
-                .iter_client(&self.client_id)
-                .any(|(_, record)| record.wire_id == wire_id && record.parent_id.is_some());
-        if known_child {
-            return Ok(None);
-        }
-        let existing = state
-            .sessions
-            .values()
-            .find(|session| session.wire_id == wire_id && session.child.is_none() && session.lost.is_none())
-            .map(|session| session.id.clone());
-        if let Some(neutral) = existing {
-            return self
-                .update_listed_row(&mut state, neutral, wire_id, cwd, title, updated_ms, generation)
-                .map(Some);
-        }
-        let now = updated_ms.unwrap_or_else(|| jiff::Timestamp::now().as_millisecond());
-        let neutral = allocate_neutral(&state, &wire_id, generation);
-        let session = AcpSession::new_listed(neutral.clone(), wire_id.clone(), cwd, title, now);
-        let record = PersistedAcpSession::from_session(&session);
-        let mut persisted = state.persisted.clone();
-        persisted.insert(&self.client_id, &neutral, record);
-        self.persist_records(&persisted)?;
-        state.sessions.insert(neutral.clone(), session);
-        state.routes.insert((generation, wire_id), neutral.clone());
-        state.persisted = persisted;
-        Ok(Some(neutral))
-    }
-
-    #[allow(clippy::too_many_arguments)] // listed row fields plus generation (#1591)
-    fn update_listed_row(
-        &self,
-        state: &mut StoreState,
-        neutral: String,
-        wire_id: String,
-        cwd: String,
-        title: Option<String>,
-        updated_ms: Option<i64>,
-        generation: u64,
-    ) -> BridgeResult<String> {
-        let Some(session) = state.sessions.get(&neutral) else {
-            return Ok(neutral);
-        };
-        let listed_is_current = updated_ms.is_none_or(|ms| ms >= session.updated_ms);
-        let next_cwd = if cwd.is_empty() || !listed_is_current {
-            session.cwd.clone()
-        } else {
-            cwd
-        };
-        let next_title = if listed_is_current {
-            title.or_else(|| session.title.clone())
-        } else {
-            session.title.clone()
-        };
-        let next_updated = updated_ms
-            .map(|ms| session.updated_ms.max(ms))
-            .unwrap_or(session.updated_ms);
-        let mut record = state
-            .persisted
-            .get(&self.client_id, &neutral)
-            .cloned()
-            .unwrap_or_else(|| PersistedAcpSession::from_session(session));
-        record.cwd = next_cwd.clone();
-        record.title = next_title.clone();
-        record.updated_ms = next_updated;
-        record.lost = None;
-        let mut persisted = state.persisted.clone();
-        persisted.insert(&self.client_id, &neutral, record);
-        self.persist_records(&persisted)?;
-        if let Some(session) = state.sessions.get_mut(&neutral) {
-            if listed_is_current {
-                session.cwd = next_cwd;
-                session.title = next_title;
-            }
-            session.updated_ms = next_updated;
-            session.last_time_ms = session.last_time_ms.max(next_updated);
-        }
-        state.routes.insert((generation, wire_id), neutral.clone());
-        state.persisted = persisted;
-        Ok(neutral)
+        Ok(self
+            .upsert_listed_batch(vec![listed], generation)?
+            .pop()
+            .flatten())
     }
 
     pub(crate) fn route_matches(&self, session_id: &str, generation: u64) -> bool {
