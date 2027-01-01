@@ -37,9 +37,9 @@ Preconditions (Tier 2):
   directory. Never use the user's real Feishu conversation, session store, or
   app.
 - A configured Agent Client (OpenCode V1/V2, Codex, or an explicit `kind =
-  "acp"` agent command) whose binary and runtime are available to the isolated
-  instance; run `cola doctor --no-turn-check --json` first and record its
-  preflight.
+  "acp"` ACP Agent command) whose binary and runtime are available to the
+  isolated instance; run `cola doctor --no-turn-check --json` first and record
+  its preflight.
 - A host adapter that can observe and interact with the Feishu client
   (desktop/browser UI or an equal user-facing surface) plus a way to verify the
   underlying workspace side effect. If no adapter is available, record the

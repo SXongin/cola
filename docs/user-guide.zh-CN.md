@@ -371,11 +371,11 @@ default_client = "ada"           # 哪个 Agent Client 处于活动状态（默�
 - **Agent Client id 是持久状态。** cola 会把活动 id 记录在每个会话旁，因此
   重命名 id 是一次状态迁移，而不是一次配置修改。
 
-### 连接 ACP agent
+### 连接 ACP Agent
 
-任何 ACP v1 agent 二进制都可以通过显式启动配置成为 Agent Client（ADR-0147）。
-没有内置预设、PATH 查找、安装管理或凭据存储：请自行安装并登录 agent，然后让
-cola 指向它的命令。
+任何 ACP v1 ACP Agent 二进制都可以通过显式启动配置成为 Agent Client
+（ADR-0147）。没有内置预设、PATH 查找、安装管理或凭据存储：请自行安装并登录
+ACP Agent，然后让 cola 指向它的命令。
 
 ```toml
 [clients.acp]
@@ -390,27 +390,28 @@ default_client = "acp"
 
 - **`command`、`args`、`env`（仅 acp）** —— `command` 必填，必须指向一个可执行
   文件；`args` 与 `env` 默认为空。`env` 叠加在 cola 自己的环境变量上。`acp`
-  客户端不接受其他任何键，也绝不会继承 `[opencode]`。原生 `opencode` 与
-  `codex` kind 仍是 peer-attachment 路径（ADR-0090）；ACP 是独立的可生成进程，
-  不承诺 peer。
-- **单个共享 agent 进程。** cola 在首次使用时才生成配置的命令，并在该客户端的
-  所有会话之间共享这一个 ACP 进程；每次 `session/new` 都把会话的绝对项目目录
-  作为 `cwd` 传入。进程退出后，下一次操作会重新生成它。`/restart-runtime`
-  会停止并重新生成该进程。
-- **会话与恢复。** 当 agent 声明 `session/list` 时，`/switch` 会列出 ACP 会话；
-  声明 `session/set_title` 时，`/name` 调用它；声明 `session/close` 时，空闲
-  释放会调用它。已映射的会话在 cola 重启或 agent 重新生成后，若声明了
+  Agent Client 不接受其他任何键，也绝不会继承 `[opencode]`。原生 `opencode`
+  与 `codex` kind 仍是 peer-attachment 路径（ADR-0090）；ACP Agent 是独立的
+  可生成进程，不承诺 peer。
+- **单个共享 ACP Agent 进程。** cola 在首次使用时才生成配置的命令，并在该
+  Agent Client 的所有会话之间共享这一个 ACP Agent 进程；每次 `session/new`
+  都把会话的绝对项目目录作为 `cwd` 传入。进程退出后，下一次操作会重新生成它。
+  `/restart-runtime` 会停止并重新生成该进程。
+- **会话与恢复。** 当 ACP Agent 声明 `session/list` 时，`/switch` 会列出 ACP
+  会话；声明 `session/set_title` 时，`/name` 调用它；声明 `session/close` 时，
+  空闲释放会调用它。已映射的会话在 cola 重启或 ACP Agent 重新生成后，若声明了
   `session/resume` 则用它恢复，否则在声明 `session/load` 时用它恢复，两者都
   未声明时 cola 会报告会话已丢失并提示用 `/new` 新建。`fork`、后台运行读取、
   会话/回合 diff 读取与 MCP 状态拉取保持缺席。
-- **回合与客户端回调。** 文本、思考、工具调用（包括 diff、终端与会话引用）、
-  plan、压缩、用量与费用、子 agent、带 agent 自有选项标签/kind 的权限请求、
-  会话配置项（`/model`、`/agent`、`/settings`）、form/URL elicitation 与
-  agent 方法认证都渲染在现有卡片与命令上。宿主 `fs/*` 与 `terminal/*` 回调
-  在会话根集合内直接执行；根集合之外的路径或终端 `cwd`，以及写入执行控制文件，
-  会弹权限确认卡片。提示附件遵循 agent 的 `promptCapabilities`（文本与资源链接
-  始终支持；图片或嵌入上下文只在声明时发送；音频从不发送）。agent 斜杠命令作为
-  普通提示文本发送，`session.notices` 不会被声明。
+- **回合与宿主回调。** 文本、思考、工具调用（包括 diff、终端与会话引用）、
+  plan、压缩、用量与费用、子 agent、来自 ACP Agent 且带其自有选项标签/kind 的
+  权限请求、会话配置项（`/model`、`/agent`、`/settings`）、form/URL
+  elicitation 与 agent 方法认证都渲染在现有卡片与命令上。宿主 `fs/*` 与
+  `terminal/*` 回调在会话根集合内直接执行；根集合之外的路径或终端 `cwd`，以及
+  写入执行控制文件，会弹权限确认卡片。提示附件遵循 ACP Agent 的
+  `promptCapabilities`（文本与资源链接始终支持；图片或嵌入上下文只在声明时
+  发送；音频从不发送）。ACP Agent 斜杠命令作为普通提示文本发送，
+  `session.notices` 不会被声明。
 
 ### 连接 Codex 客户端
 

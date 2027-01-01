@@ -73,12 +73,12 @@ cola config path 2>/dev/null || true
 
 The supported kinds are `opencode`, `codex` and `acp`. `[opencode]` is the
 implicit Agent Client with id `default`; `[bridge] default_client` selects a
-named `[clients.<id>]` instead. Exactly one client is active per cola process,
-and a named client does not inherit `[opencode]`. The first two are the native
-peer-attachment paths (ADR-0090); `kind = "acp"` is an explicit generic ACP v1
-client (ADR-0147) with no preset or PATH discovery — see
-[Connect an ACP agent](user-guide.md#connect-an-acp-agent) when the user already
-has an ACP agent command and wants cola to spawn it.
+named `[clients.<id>]` instead. Exactly one Agent Client is active per cola
+process, and a named Agent Client does not inherit `[opencode]`. The first two
+are the native peer-attachment paths (ADR-0090); `kind = "acp"` configures an
+explicit generic ACP v1 ACP Agent Client (ADR-0147) with no preset or PATH
+discovery — see [Connect an ACP Agent](user-guide.md#connect-an-acp-agent) when
+the user already has an ACP Agent command and wants cola to spawn it.
 
 Check availability from both `PATH` and the Codex installation profile:
 `opencode` is available when it is on `PATH`; `codex` is available when it is
