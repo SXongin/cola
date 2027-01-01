@@ -2587,12 +2587,18 @@ pub(crate) async fn handle_command(
                 } else {
                     variants.join("、")
                 };
-                handles.flow.platform
+                let label = handles
+                    .flow
+                    .sessions
+                    .effective_model_label(&handles.flow.backend, &settings, &model)
+                    .await;
+                handles
+                    .flow
+                    .platform
                     .reply_text(
                         message_id,
                         &format!(
-                            "⚠️ 当前模型 `{}/{}` 不支持思考等级 `{name}`。可用：{available}。（清除请用 `/think --reset`）",
-                            model.provider_id, model.id
+                            "⚠️ 当前模型 `{label}` 不支持思考等级 `{name}`。可用：{available}。（清除请用 `/think --reset`）"
                         ),
                     )
                     .await?;

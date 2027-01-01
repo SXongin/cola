@@ -1165,13 +1165,12 @@ pub(crate) async fn think_card(
         .await
         .unwrap_or_default();
     if variants.is_empty() {
-        return (
-            None,
-            Some(format!(
-                "当前模型 `{}/{}` 没有思考等级可选。",
-                model.provider_id, model.id
-            )),
-        );
+        let label = handles
+            .flow
+            .sessions
+            .effective_model_label(&handles.flow.backend, &settings, &model)
+            .await;
+        return (None, Some(format!("当前模型 `{label}` 没有思考等级可选。")));
     }
     let card = super::picker::build_think_card(
         thread_key,

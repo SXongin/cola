@@ -154,6 +154,17 @@ fn quoted_provider(spec: &str) -> Option<(String, &str)> {
     None
 }
 
+/// A display reference for a model without an Agent-owned label: the
+/// `provider/model` pair, or just the model id when the client reported no
+/// provider (ACP model config option fallback).
+pub(crate) fn display_model_ref(model: &ModelInfo) -> String {
+    if model.provider_id.is_empty() {
+        model.id.clone()
+    } else {
+        join_model(&model.provider_id, &model.id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
