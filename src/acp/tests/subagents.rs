@@ -576,7 +576,7 @@ async fn child_permission_request_carries_child_session_id_and_selects_the_agent
     let responses = fake.wait_for_client_responses(1).await;
     assert_eq!(
         responses[0]["result"],
-        json!({ "outcome": "selected", "optionId": "allow-once" }),
+        json!({ "outcome": { "outcome": "selected", "optionId": "allow-once" } }),
         "{responses:?}"
     );
 }
@@ -2362,7 +2362,7 @@ async fn child_cancel_admission_rechecks_permission_response_before_cancel() {
     let response_pos = events
         .iter()
         .position(|(event, payload)| {
-            event == "client_response" && payload.contains("\"outcome\":\"cancelled\"")
+            event == "client_response" && payload.contains("\"outcome\":{\"outcome\":\"cancelled\"}")
         })
         .expect("cancelled permission response reached the agent");
     let cancel_pos = events

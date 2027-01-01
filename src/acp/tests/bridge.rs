@@ -1443,7 +1443,7 @@ async fn acp_permission_card_renders_agent_labels_and_kind_styling_and_replies_s
     let responses = fixture.fake.wait_for_client_responses(1).await;
     assert_eq!(
         responses[0]["result"],
-        json!({ "outcome": "selected", "optionId": "opt_always" }),
+        json!({ "outcome": { "outcome": "selected", "optionId": "opt_always" } }),
         "{responses:?}"
     );
 }
@@ -1475,7 +1475,7 @@ async fn autoaccept_answers_ordinary_acp_permission_through_its_allow_once_optio
     let responses = fixture.fake.wait_for_client_responses(1).await;
     assert_eq!(
         responses[0]["result"],
-        json!({ "outcome": "selected", "optionId": "opt_once" }),
+        json!({ "outcome": { "outcome": "selected", "optionId": "opt_once" } }),
         "autoaccept answers through the agent's allow-once option id: {responses:?}"
     );
     let cards = fixture.platform.sent_cards().await;
@@ -1636,7 +1636,7 @@ async fn slash_stop_cancels_pending_acp_permission_requests() {
     for response in &responses {
         assert_eq!(
             response["result"],
-            json!({ "outcome": "cancelled" }),
+            json!({ "outcome": { "outcome": "cancelled" } }),
             "/stop says cancelled to every pending permission: {response:?}"
         );
     }
@@ -1849,7 +1849,7 @@ async fn slash_stop_cancels_an_idle_pending_acp_permission_without_session_cance
     let responses = fixture.fake.wait_for_client_responses(1).await;
     assert_eq!(
         responses[0]["result"],
-        json!({ "outcome": "cancelled" }),
+        json!({ "outcome": { "outcome": "cancelled" } }),
         "an idle /stop still cancels its pending permission: {responses:?}"
     );
     assert_eq!(
