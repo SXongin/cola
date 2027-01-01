@@ -95,12 +95,22 @@ app_secret = "your-app-secret"
 # A second Agent Client (ADR-0090). `[opencode]` above is the implicit Agent
 # Client `default`; declare any other by id, pick the active one with
 # `[bridge] default_client`, and give it its own options. Supported kinds are
-# `opencode` and `codex`; a named client does not inherit `[opencode]`.
+# `opencode`, `codex` and `acp`; a named client does not inherit `[opencode]`.
 # [clients.ada]
-# kind = "codex"                   # required: opencode | codex
+# kind = "codex"                   # required: opencode | codex | acp
 # start_server = "auto"            # codex: auto (default) | never | eager
 # sandbox = "workspace-write"      # codex new-thread default: read-only | workspace-write | danger-full-access
 # approval_policy = "on-request"   # codex new-thread default: untrusted | on-request | never
 # reasoning_summary = "auto"       # codex: auto (default) | concise | detailed | none
 # computer_use = false             # codex, Windows only: opt-in Computer Use
 # (an opencode Agent Client accepts url / start_server / generation / model)
+#
+# An ACP v1 Agent Client (ADR-0147). There are no brand presets and no PATH
+# discovery: `command`, `args` and `env` are the explicit launch configuration
+# and cola does not install or authenticate the agent for you. Native
+# `opencode` and `codex` clients remain the peer-attachment paths.
+# [clients.acp]
+# kind = "acp"
+# command = "/path/to/acp-agent"   # required
+# args = ["--stdio"]               # optional string array (default [])
+# env = { OPENCODE_API_KEY = "..." } # optional string-to-string map (default {})

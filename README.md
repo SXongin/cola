@@ -53,7 +53,10 @@ configured with). You need:
   `PATH`, signed in with `codex login`, plus a `[clients.<id>]` table with
   `kind = "codex"`. See [Connect a Codex
   client](docs/user-guide.md#connect-a-codex-client) for the app-server daemon
-  and the platform notes.
+  and the platform notes. **Or** any ACP v1 agent binary via an explicit
+  `[clients.<id>] kind = "acp"` table with `command`, `args` and `env` — see
+  [Connect an ACP agent](docs/user-guide.md#connect-an-acp-agent) (ADR-0147);
+  native OpenCode and Codex remain the peer paths.
 - a Feishu account that can create a self-built app — or is its Owner or
   Admin if updating an existing app
 
@@ -184,20 +187,25 @@ daemon, loopback bridge, and cola itself.
 
 `cola autostart disable` stops the instance and removes the registration;
 `cola stop` stops it but keeps it. Enable it **after** installing both cola and
-its agent (`opencode`, or `codex` for a Codex Agent Client) — the registration
+its agent (`opencode`, `codex` for a Codex Agent Client, or the configured ACP
+agent command) — the registration
 snapshots the binary path and your `PATH`, so re-run `enable` if you move either.
 To detach from the terminal instead:
 `nohup cola >/dev/null 2>&1 &` on Linux/macOS, or `start /b cola` on Windows.
 
 ## What you get
 
-- **OpenCode or Codex, one bridge.** The default Agent Client is OpenCode; add a
-  `[clients.<id>]` table with `kind = "codex"` to drive the Codex app-server
-  instead. The same cards and Feishu commands carry over, but what each agent
-  surfaces differs: a Codex thread under `approval_policy = "never"` (or full
-  access) raises no permission card, its questions need the daemon's
-  `default_mode_request_user_input` flag, and `/restart-runtime` restarts a
-  runtime where cola may touch it — a Codex app-server daemon never is.
+- **OpenCode, Codex or any ACP agent, one bridge.** The default Agent Client is
+  OpenCode; add a `[clients.<id>]` table with `kind = "codex"` to drive the
+  Codex app-server, or `kind = "acp"` with explicit `command`, `args` and `env`
+  to spawn any ACP v1 agent over stdio (ADR-0147; see [Connect an ACP
+  agent](docs/user-guide.md#connect-an-acp-agent)). Native OpenCode and Codex
+  remain the peer-attachment paths. The same cards and Feishu commands carry
+  over, but what each agent surfaces differs: a Codex thread under
+  `approval_policy = "never"` (or full access) raises no permission card, its
+  questions need the daemon's `default_mode_request_user_input` flag, and
+  `/restart-runtime` restarts a runtime where cola may touch it — a Codex
+  app-server daemon never is.
 - **One card per turn, updated live.** Reasoning, tool calls and the answer
   stream onto a single card with collapsible panels, a phase timer and a live
   todo panel, so a slow turn never looks like a dead one; images in a message or
