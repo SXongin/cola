@@ -1269,6 +1269,9 @@ pub(super) struct StreamAccumulator {
     interactions: Vec<InteractionBlock>,
     provider_id: Option<String>,
     model_id: Option<String>,
+    /// Agent-owned display label for the answering model (an ACP model-config
+    /// option choice name), replacing the `provider/model` formatting when set.
+    model_display: Option<String>,
     /// The `/think` variant cola sent this turn. The server reports the model
     /// but not the variant.
     variant: Option<String>,
@@ -2206,9 +2209,20 @@ impl StreamAccumulator {
     /// through `capture_footer_model`, so the two cannot drift.
     pub(super) fn apply_footer_model(&mut self, model_id: &str, provider_id: &str, variant: Option<&str>) {
         self.model_id = Some(model_id.to_string());
+        self.model_display = None;
         if !provider_id.is_empty() {
             self.provider_id = Some(provider_id.to_string());
         }
+        if let Some(variant) = variant {
+            self.variant = Some(variant.to_string());
+        }
+    }
+
+    /// Set the footer's answering model from an agent-owned display label (an
+    /// ACP model-category config option choice name), optionally carrying the
+    /// thought-level variant. A later transcript-reported model replaces it.
+    pub(super) fn apply_footer_model_label(&mut self, label: &str, variant: Option<&str>) {
+        self.model_display = Some(label.to_string());
         if let Some(variant) = variant {
             self.variant = Some(variant.to_string());
         }
@@ -5422,19 +5436,22 @@ impl StreamAccumulator {
             }
             footer_parts.push(segment);
         }
-        if let Some(model) = &self.model_id {
-            let label = match self.provider_id.as_deref() {
-                Some(p) => format!("{}/{}", p, model),
-                None => model.clone(),
-            };
-            // The variant appends as `provider/model@variant` — provider is
-            // part of model identity, and the variant is what cola sent
-            // this turn (ADR-0020).
+        let footer_model = self.model_display.clone().or_else(|| {
+            self.model_id
+                .as_ref()
+                .map(|model| match self.provider_id.as_deref() {
+                    Some(provider) => format!("{provider}/{model}"),
+                    None => model.clone(),
+                })
+        });
+        if let Some(label) = footer_model {
+            // The variant appends as `...@variant` — the variant is what cola
+            // captured for this turn (ADR-0020).
             let label = match &self.variant {
-                Some(v) => format!("{}@{}", label, v),
+                Some(v) => format!("{label}@{v}"),
                 None => label,
             };
-            footer_parts.push(format!("🤖 {}", label));
+            footer_parts.push(format!("🤖 {label}"));
         }
         if let Some(segment) = self.context_segment() {
             footer_parts.push(segment);
@@ -6933,7 +6950,35 @@ mod tests {
         );
     }
 
-    /// `apply_footer_model` always advances the model id, but an EMPTY provider
+    /// An agent-owned model display label (ACP model config option choice
+    /// name) renders in place of the provider/model split, with the thought
+    /// level variant appended; a later transcript model fact replaces it.
+    #[test]
+    fn card_footer_shows_agent_model_label_with_variant() {
+        let mut acc = StreamAccumulator::new("test");
+        acc.card_state = CardState::Done;
+        acc.apply_footer_model_label("custom:deepseek · deepseek-flash", Some("low"));
+        acc.push_text("结果");
+        let text = acc.build_card().to_string();
+        assert!(
+            text.contains("🤖 custom:deepseek · deepseek-flash@low"),
+            "model label@variant missing: {text}"
+        );
+        assert!(
+            !text.contains("custom/deepseek:deepseek-flash"),
+            "label must not be split into provider/model: {text}"
+        );
+
+        acc.apply_footer_model("deepseek-flash", "deepseek", Some("high"));
+        let text = acc.build_card().to_string();
+        assert!(
+            text.contains("🤖 deepseek/deepseek-flash@high"),
+            "a transcript-reported model replaces the label: {text}"
+        );
+        assert!(!text.contains("custom:deepseek"), "{text}");
+    }
+
+    /// `apply_footer_model` always advances the model id, but an EMPTY provider    /// `apply_footer_model` always advances the model id, but an EMPTY provider
     /// (V1's decoder emits `""` for "none") or an absent variant leaves the last
     /// known fact in place — the footer never drops a provider/variant it had
     /// (ADR-0019, ADR-0044).
