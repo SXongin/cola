@@ -340,7 +340,7 @@ start_server = "auto"            # auto (default) | never | eager
 ```toml
 # `[opencode]` is already the implicit Agent Client `default` — leave its name alone.
 [clients.ada]
-kind = "codex"                   # required: opencode | codex
+kind = "codex"                   # required: opencode | codex | acp
 # sandbox = "danger-full-access" # optional new-thread default: read-only | workspace-write | danger-full-access
 # approval_policy = "on-request" # optional new-thread default: untrusted | on-request | never
 # reasoning_summary = "auto"     # optional new-thread default: auto | concise | detailed | none
@@ -352,9 +352,11 @@ default_client = "ada"           # which Agent Client is active (default: "defau
 
 - **`kind`** — required, and it selects the adapter. `opencode` is the
   OpenCode adapter; `codex` (the `app-server` adapter, ADR-0090) resolves,
-  discovers the daemon under `$CODEX_HOME` and probes its surface. Either kind
-  boots: the active Agent Client is the one cola serves, and a Codex client
-  needs its app-server daemon reachable (or startable, per `start_server`).
+  discovers the daemon under `$CODEX_HOME` and probes its surface. `acp`
+  (ADR-0147) launches one explicit ACP v1 agent command over stdio. All three
+  kinds boot: the active Agent Client is the one cola serves, and a Codex
+  client needs its app-server daemon reachable (or startable, per
+  `start_server`).
   Agent-initiated questions reach Feishu only when the daemon-side
   `[features] default_mode_request_user_input = true` is on in
   `~/.codex/config.toml`; restart the daemon and TUI after changing it.
@@ -478,6 +480,55 @@ default_client = "ada"           # which Agent Client is active (default: "defau
   give the table another id, or move its options into `[opencode]`.
 - **An Agent Client id is durable state.** cola records the active id beside
   each Session, so renaming an id is a state migration, not a config edit.
+
+### Connect an ACP agent
+
+Any ACP v1 agent binary can be an Agent Client with an explicit launch
+configuration (ADR-0147). There is no built-in preset, PATH discovery, install
+management or credential storage: install and authenticate the agent yourself,
+then point cola at its command.
+
+```toml
+[clients.acp]
+kind = "acp"
+command = "/path/to/acp-agent"     # required, non-empty
+args = ["--stdio"]                 # optional string array
+env = { OPENCODE_API_KEY = "..." } # optional string-to-string map
+
+[bridge]
+default_client = "acp"
+```
+
+- **`command`, `args`, `env` (acp only)** — `command` is required and must name
+  an executable; `args` and `env` default to empty. `env` is layered over cola's
+  environment. No other key is accepted on an `acp` client, and an `acp` client
+  never inherits `[opencode]`. Native `opencode` and `codex` kinds remain the
+  peer-attachment paths (ADR-0090); ACP is a separate spawnable process with no
+  peer promise.
+- **One shared agent process.** cola lazily spawns the configured command on
+  first use and shares that single ACP process across the client's Sessions;
+  each `session/new` carries the Session's absolute project directory as `cwd`.
+  If the process exits, the next operation respawns it. `/restart-runtime`
+  stops and respawns it.
+- **Sessions and restore.** `/switch` lists ACP sessions when the agent
+  advertises `session/list`; `/name` calls `session/set_title` when advertised;
+  idle release calls `session/close` when advertised. A mapped Session restores
+  after a cola restart or agent respawn with `session/resume` when advertised,
+  else `session/load` when advertised, else cola reports the Session as lost
+  and tells you to start a new one with `/new`. `fork`, background-run reads,
+  session/turn diffs and MCP status pull stay absent.
+- **Turns and client callbacks.** Text, thoughts, tool calls (including diffs,
+  terminal and session references), plans, compaction, usage and cost,
+  subagents, agent-driven permission requests with the agent's own option
+  labels/kinds, session config options (`/model`, `/agent`, `/settings`),
+  form/URL elicitation and agent-method authentication render on the existing
+  cards and commands. Host `fs/*` and `terminal/*` callbacks execute inside the
+  Session's root set; paths or terminal `cwd`s outside it, and writes to
+  execution-controlling files, raise a Permission confirmation card. Prompt
+  attachments follow the agent's `promptCapabilities` (text and resource links
+  always; images or embedded context only when advertised; audio is never
+  sent). Agent slash commands are sent as ordinary prompt text, and
+  `session.notices` is not advertised.
 
 ### Connect a Codex client
 

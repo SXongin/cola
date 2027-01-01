@@ -986,3 +986,17 @@ new outer message, exactly one eligible live generation-current non-lost
 non-abandoned direct child holder routes to that child, and every other case
 (multiple holders of any kind, or a single stale/old-generation/lost/abandoned/
 other-parent/non-child holder) is ignored fail-closed with no parent leak.
+
+## Update (2027-01-01, ticket #1601): permission outcome shape and real-agent smoke
+
+Real-agent smoke acceptance found one wire-shape divergence in #1594's
+`session/request_permission` reply. ACP v1 defines the result as
+`{"outcome":{"outcome":"selected","optionId":…}}` and
+`{"outcome":{"outcome":"cancelled"}}` — `RequestPermissionOutcome` is the
+nested user decision — not the flat `{"outcome":"selected","optionId":…}` /
+`{"outcome":"cancelled"}` shape #1594 recorded. `hermes-acp` 1.1.0 parses the
+nested schema and ignored the flat reply, timing an edit approval out to a
+denial; `claude-code-acp` 0.16.2 and `codex-acp` 2.18.0 use the same nested
+schema. The host now sends the nested result and the wire, permission and
+subagent tests pin it. The smoke matrix versions, environments and evidence
+are recorded in `docs/verification/acp-real-agent-smoke.md`.

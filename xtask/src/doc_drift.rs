@@ -803,6 +803,71 @@ echo hi
         }
     }
 
+    /// The guides, example and README document the explicit `kind = "acp"`
+    /// launch shape and keep native OpenCode/Codex as the peer paths (#1601).
+    #[test]
+    fn the_docs_document_the_explicit_acp_client() {
+        let root = crate::repo_root();
+        let pairs: [(&str, &[&str]); 4] = [
+            (
+                "docs/user-guide.md",
+                &[
+                    "kind = \"acp\"",
+                    "command",
+                    "args",
+                    "env",
+                    "ADR-0147",
+                    "peer-attachment paths",
+                    "promptCapabilities",
+                    "session/resume",
+                    "session/load",
+                ],
+            ),
+            (
+                "docs/user-guide.zh-CN.md",
+                &[
+                    "kind = \"acp\"",
+                    "command",
+                    "args",
+                    "env",
+                    "ADR-0147",
+                    "peer-attachment",
+                    "promptCapabilities",
+                    "session/resume",
+                    "session/load",
+                ],
+            ),
+            (
+                "cola.toml.example",
+                &[
+                    "kind = \"acp\"",
+                    "command =",
+                    "args =",
+                    "env =",
+                    "ADR-0147",
+                    "peer-attachment paths",
+                ],
+            ),
+            (
+                "README.md",
+                &[
+                    "kind = \"acp\"",
+                    "command",
+                    "args",
+                    "env",
+                    "ADR-0147",
+                    "#connect-an-acp-agent",
+                ],
+            ),
+        ];
+        for (path, needles) in pairs {
+            let content = read_doc(&root.join(path)).expect("the document must be readable");
+            for needle in needles {
+                assert!(content.contains(needle), "{path} must document {needle}");
+            }
+        }
+    }
+
     /// README and both user guides point readers at the AI setup guide.
     #[test]
     fn the_ai_setup_guide_is_linked_from_user_docs() {

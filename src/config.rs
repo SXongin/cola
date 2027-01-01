@@ -662,7 +662,7 @@ fn client_option_keys() -> impl Iterator<Item = &'static str> {
 /// so a missing or misspelled value is reported with that same path.
 #[derive(Debug, Clone, Default)]
 pub struct ClientEntry {
-    /// The adapter selector, `opencode` or `codex`. Required; validated on
+    /// The adapter selector, `opencode`, `codex` or `acp`. Required; validated on
     /// resolution.
     pub kind: Option<String>,
     /// This Agent Client's OpenCode options — the keys `[opencode]` accepts.
