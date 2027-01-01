@@ -1471,6 +1471,18 @@ pub trait Backend: ServerLifecycle + Send + Sync {
         Ok(self.model_surface(query).await)
     }
 
+    /// The client's own current model selection for a Session when it lives in
+    /// a session-scoped config/state read rather than a mirror or durable
+    /// selection (ACP model-category config option). `None` falls through to
+    /// the existing `/status` ladder.
+    async fn current_model_selection(
+        &self,
+        _session_id: &str,
+        _directory: Option<&str>,
+    ) -> Option<ModelInfo> {
+        None
+    }
+
     /// Whether a `/model` provider option opens a real provider→model page.
     /// Codex's provider is a config fact, so stale provider-navigation clicks
     /// must not render an OpenCode-style back button there.

@@ -85,6 +85,11 @@
 > text under `qN_custom`, never both. If either property is in the schema's
 > `required` list the merge is not applied, so the response still satisfies the
 > JSON Schema's required keys.
+>
+> **Amended (2027-01-01, #1601, live smoke status model)**: `/status`'s
+> current-model ladder reads an ACP model-category Session Config Option's
+> `currentValue` for the live Session, so it names the selected model instead
+> of `未知` when the agent advertises model selection only as a config option.
 
 ## Context
 

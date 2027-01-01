@@ -1595,6 +1595,19 @@ impl Backend for AcpClient {
         None
     }
 
+    async fn current_model_selection(&self, session_id: &str, _directory: Option<&str>) -> Option<ModelInfo> {
+        let options = self.config_options_for_session(session_id).await.ok()??;
+        let option = options.into_iter().find(|option| option.is_model())?;
+        let value = option.current_value.as_select()?;
+        Some(
+            crate::backend::parsing::parse_model(value).unwrap_or_else(|| ModelInfo {
+                provider_id: String::new(),
+                id: value.to_string(),
+                variant: None,
+            }),
+        )
+    }
+
     async fn list_agents(&self) -> Vec<AgentInfo> {
         Vec::new()
     }

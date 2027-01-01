@@ -879,6 +879,22 @@ impl SessionsHandle {
                 variant: settings.variant.clone(),
             });
         }
+        // A session-scoped config option's current model (ACP model-category
+        // Session Config Option), when the client exposes one. Bounded like the
+        // other remote rungs so a hung agent degrades to unknown.
+        if let Some(session_id) = settings.session_id.as_deref()
+            && let Ok(Some(mut model)) = tokio::time::timeout(
+                SESSION_INFO_TIMEOUT,
+                backend.current_model_selection(
+                    session_id,
+                    (!settings.directory.is_empty()).then_some(settings.directory.as_str()),
+                ),
+            )
+            .await
+        {
+            model.variant = settings.variant.clone();
+            return Some(model);
+        }
         // The `/model` mirror. Its variant is the separate `/think` field on
         // the settings, so the model ref is assembled here.
         if let Some(mut model) = settings
