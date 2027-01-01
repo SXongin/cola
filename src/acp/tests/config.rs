@@ -1936,6 +1936,26 @@ async fn mode_text_pick_writes_config_option_and_invalid_values_refuse() {
 }
 
 #[tokio::test]
+async fn think_error_uses_agent_choice_label_without_leading_slash_for_providerless_model() {
+    let options = vec![select_option(
+        "model",
+        "Model",
+        "model",
+        "deepseek-flash",
+        choices(&[("deepseek-flash", "deepseek-flash")]),
+    )];
+    let args = config_args(&options);
+    let (_fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+    send_command(&app, "/think", "msg_think_no_levels").await;
+    let text = platform.texts().await.join("\n");
+    assert!(
+        text.contains("当前模型 `deepseek-flash` 没有思考等级可选。"),
+        "/think names the agent model label without a leading slash: {text}"
+    );
+    assert!(!text.contains("`/deepseek-flash`"), "{text}");
+}
+
+#[tokio::test]
 async fn thought_level_maps_to_think_and_dedicated_categories_stay_out_of_settings() {
     let updated = Value::Array(vec![
         json!({

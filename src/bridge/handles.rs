@@ -932,6 +932,23 @@ impl SessionsHandle {
         None
     }
 
+    /// Display label for an effective model: the Agent-owned config-option
+    /// choice name when present (ACP), else the provider/model reference.
+    pub(crate) async fn effective_model_label(
+        &self,
+        backend: &Arc<dyn crate::backend::Backend>,
+        settings: &SessionSettings,
+        model: &crate::backend::types::ModelInfo,
+    ) -> String {
+        let directory = (!settings.directory.is_empty()).then_some(settings.directory.as_str());
+        if let Some(session_id) = settings.session_id.as_deref()
+            && let Ok(Some(label)) = backend.current_model_label(session_id, directory).await
+        {
+            return label;
+        }
+        crate::backend::parsing::display_model_ref(model)
+    }
+
     /// The model the NEXT turn will actually run, as `(provider, model)`.
     /// [`Self::effective_selection`]'s variant-blind view for the callers that
     /// only need the provider/model pair.
