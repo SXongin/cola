@@ -1492,7 +1492,7 @@ async fn idle_restore_sends_cached_config_options_when_session_options_advertise
         json!([
             { "configId": "model", "value": "model-b" },
             { "configId": "mode", "value": "architect" },
-            { "configId": "ultracode", "value": true }
+            { "configId": "ultracode", "type": "boolean", "value": true }
         ])
     );
 }
