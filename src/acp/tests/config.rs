@@ -603,6 +603,49 @@ async fn model_category_option_feeds_model_surface_without_provider_tree() {
     assert_eq!(scope.options[1].display_label(), "GPT-5");
 }
 
+#[tokio::test]
+async fn model_config_option_supplies_current_selection_for_status() {
+    let fake = FakeAcpAgent::new();
+    let options = vec![select_option(
+        "model",
+        "Model",
+        "model",
+        "deepseek/deepseek-chat",
+        choices(&[("deepseek/deepseek-chat", "DeepSeek Chat")]),
+    )];
+    let args = config_args(&options);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+
+    let selection = client
+        .current_model_selection(&session_id, Some(&directory))
+        .await
+        .expect("model option supplies the current selection");
+    assert_eq!(selection.provider_id, "deepseek");
+    assert_eq!(selection.id, "deepseek-chat");
+}
+
+#[tokio::test]
+async fn status_command_reports_the_acp_model_config_option_current_value() {
+    let options = vec![select_option(
+        "model",
+        "Model",
+        "model",
+        "deepseek/deepseek-chat",
+        choices(&[("deepseek/deepseek-chat", "DeepSeek Chat")]),
+    )];
+    let args = config_args(&options);
+    let (_fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+
+    send_command(&app, "/status", "msg_status").await;
+    let text = platform.texts().await.join("\n");
+    assert!(
+        text.contains("当前：deepseek/deepseek-chat"),
+        "/status reports the ACP model config option: {text}"
+    );
+}
+
 fn config_bridge_args() -> Vec<String> {
     let options = vec![
         select_option(
