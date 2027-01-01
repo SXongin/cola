@@ -22,6 +22,7 @@ fn restore_config_entries(options: &[SessionConfigOption]) -> Vec<Value> {
             })),
             SessionConfigOptionValue::Bool(value) => Some(json!({
                 "configId": option.id,
+                "type": "boolean",
                 "value": value,
             })),
             SessionConfigOptionValue::Select(_) => None,
