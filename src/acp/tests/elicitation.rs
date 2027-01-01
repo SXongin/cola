@@ -5085,6 +5085,76 @@ fn titled_multiselect_anyof_items_decode_options_default_and_validate_lists() {
 }
 
 #[test]
+fn claude_multiselect_custom_companion_merges_and_routes_lists() {
+    let schema = decode_form_schema(json!({
+        "type": "object",
+        "properties": {
+            "question_0": {
+                "type": "array",
+                "title": "水果",
+                "description": "请选择你喜欢的水果（可多选）：",
+                "items": {
+                    "anyOf": [
+                        { "const": "苹果", "title": "苹果", "description": "选择苹果" },
+                        { "const": "香蕉", "title": "香蕉" },
+                        { "const": "樱桃", "title": "樱桃" }
+                    ]
+                }
+            },
+            "question_0_custom": {
+                "type": "string",
+                "title": "Other",
+                "description": "Type your own answer to add to your selection above (optional)."
+            }
+        }
+    }));
+    assert_eq!(schema.fields.len(), 1, "question_0 and question_0_custom merge");
+    let field = &schema.fields[0];
+    assert_eq!(field.info.key, "question_0");
+    assert_eq!(field.info.kind, FormFieldKind::Multiselect);
+    assert_eq!(field.info.custom, Some(true));
+    assert_eq!(
+        field
+            .info
+            .options
+            .iter()
+            .map(|option| option.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["苹果", "香蕉", "樱桃"]
+    );
+
+    let picked = crate::acp::elicitation::accept_content(
+        &schema,
+        &[answer(
+            "question_0",
+            FormValue::List(vec!["苹果".into(), "香蕉".into()]),
+        )],
+    )
+    .expect("multi-select option answer");
+    assert_eq!(picked.get("question_0"), Some(&json!(["苹果", "香蕉"])));
+    assert!(!picked.contains_key("question_0_custom"), "{picked:?}");
+
+    let mixed = crate::acp::elicitation::accept_content(
+        &schema,
+        &[answer(
+            "question_0",
+            FormValue::List(vec!["苹果".into(), "芒果".into()]),
+        )],
+    )
+    .expect("multi-select option plus custom answer");
+    assert_eq!(mixed.get("question_0"), Some(&json!(["苹果"])));
+    assert_eq!(mixed.get("question_0_custom"), Some(&json!("芒果")));
+
+    let custom_only = crate::acp::elicitation::accept_content(
+        &schema,
+        &[answer("question_0", FormValue::List(vec!["芒果".into()]))],
+    )
+    .expect("multi-select custom only answer");
+    assert!(!custom_only.contains_key("question_0"), "{custom_only:?}");
+    assert_eq!(custom_only.get("question_0_custom"), Some(&json!("芒果")));
+}
+
+#[test]
 fn generic_option_schema_without_companion_disables_custom_and_rejects_non_options() {
     let schema = decode_form_schema(json!({
         "type": "object",

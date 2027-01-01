@@ -139,6 +139,12 @@
 > `session/close` and an agent that reconstructs config from the transcript.
 > Agents without the capability receive the prior restore parameters.
 
+> **Amended (2027-01-02, #1601, titled multiselect companion)**: ACP form
+> schemas accept titled `items.anyOf`/`oneOf`/`enum` for multiselect fields,
+> and an optional plain-string `<base>_custom` companion merges into a
+> multiselect question; submitted list entries outside the option values are
+> split into the companion key, with allowed picks staying in the base array.
+
 ## Context
 
 ADR-0090 decision 4 put ACP aside as a later, cola-owned mode for breadth:

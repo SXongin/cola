@@ -423,12 +423,19 @@ fn parse_form_schema(schema: Option<&Value>) -> Result<FormSchema, RpcError> {
 }
 
 fn is_custom_companion_schema(base: &Map<String, Value>, companion: &Map<String, Value>) -> bool {
-    let base_is_option_string = base.get("type").and_then(Value::as_str) == Some("string")
-        && (base.contains_key("enum") || base.contains_key("oneOf"));
-    let companion_is_plain_string = companion.get("type").and_then(Value::as_str) == Some("string")
-        && !companion.contains_key("enum")
-        && !companion.contains_key("oneOf");
-    base_is_option_string && companion_is_plain_string
+    let has_enum_options = |schema: &Map<String, Value>| {
+        schema.contains_key("enum") || schema.contains_key("oneOf") || schema.contains_key("anyOf")
+    };
+    let base_is_option_string =
+        base.get("type").and_then(Value::as_str) == Some("string") && has_enum_options(base);
+    let base_is_option_array = base.get("type").and_then(Value::as_str) == Some("array")
+        && base
+            .get("items")
+            .and_then(Value::as_object)
+            .is_some_and(has_enum_options);
+    let companion_is_plain_string =
+        companion.get("type").and_then(Value::as_str) == Some("string") && !has_enum_options(companion);
+    (base_is_option_string || base_is_option_array) && companion_is_plain_string
 }
 
 fn merged_companion_base<'a>(
@@ -469,7 +476,7 @@ fn merged_custom_constraint(base: &FieldConstraint, companion: FieldConstraint) 
             },
             values: None,
         },
-        (_, companion) => companion,
+        (base, _) => base.clone(),
     }
 }
 
@@ -520,7 +527,11 @@ fn parse_field(
     let (custom, custom_companion, options) = match companion {
         Some((companion_key, companion_raw, style)) => {
             let (companion_constraint, _, _, _) = parse_string_field(companion_raw)?;
-            let constraint = merged_custom_constraint(&constraint, companion_constraint);
+            let companion_constraint = if matches!(&constraint, FieldConstraint::String { .. }) {
+                merged_custom_constraint(&constraint, companion_constraint)
+            } else {
+                companion_constraint
+            };
             let (options, other_option) = if style == CompanionStyle::Note {
                 match note_other_option(&options) {
                     Some(index) => {
@@ -537,7 +548,7 @@ fn parse_field(
                 true,
                 Some(CustomCompanion {
                     key: companion_key.to_string(),
-                    constraint,
+                    constraint: companion_constraint,
                     other_option,
                 }),
                 options,
@@ -1544,29 +1555,59 @@ pub(crate) fn accept_content(
     Ok(content)
 }
 
+fn validate_companion_text(companion: &CustomCompanion, text: &str) -> Result<Value, String> {
+    match &companion.constraint {
+        FieldConstraint::String {
+            min_length,
+            max_length,
+            ..
+        } => validate_string_value(*min_length, *max_length, None, &FormValue::Text(text.to_string())),
+        _ => Err("companion field must be a string".to_string()),
+    }
+}
+
 fn validate_answer_for_field(field: &FormField, value: &FormValue) -> Result<Vec<(String, Value)>, String> {
-    if let Some(companion) = &field.custom_companion
-        && let FormValue::Text(text) = value
-    {
-        let is_option = matches!(
-            &field.constraint,
-            FieldConstraint::String { values: Some(values), .. } if values.contains(text)
-        );
-        if !is_option {
-            let value = match &companion.constraint {
-                FieldConstraint::String {
-                    min_length,
-                    max_length,
-                    ..
-                } => validate_string_value(*min_length, *max_length, None, value)?,
-                _ => validate_field_value(field, value)?,
-            };
-            let mut entries = Vec::new();
-            if let Some(other) = &companion.other_option {
-                entries.push((field.info.key.clone(), json!(other)));
+    if let Some(companion) = &field.custom_companion {
+        match (&field.constraint, value) {
+            (FieldConstraint::String { values, .. }, FormValue::Text(text)) => {
+                let is_option = values.as_ref().is_some_and(|values| values.contains(text));
+                if !is_option {
+                    let value = validate_companion_text(companion, text)?;
+                    let mut entries = Vec::new();
+                    if let Some(other) = &companion.other_option {
+                        entries.push((field.info.key.clone(), json!(other)));
+                    }
+                    entries.push((companion.key.clone(), value));
+                    return Ok(entries);
+                }
             }
-            entries.push((companion.key.clone(), value));
-            return Ok(entries);
+            (
+                FieldConstraint::Multiselect {
+                    values,
+                    min_items,
+                    max_items,
+                },
+                FormValue::List(selected),
+            ) => {
+                let (base, custom): (Vec<String>, Vec<String>) =
+                    selected.iter().cloned().partition(|item| values.contains(item));
+                if !custom.is_empty() {
+                    let mut entries = Vec::new();
+                    if !base.is_empty() {
+                        let validated = validate_multiselect_value(
+                            values,
+                            *min_items,
+                            *max_items,
+                            &FormValue::List(base),
+                        )?;
+                        entries.push((field.info.key.clone(), validated));
+                    }
+                    let text = custom.join(", ");
+                    entries.push((companion.key.clone(), validate_companion_text(companion, &text)?));
+                    return Ok(entries);
+                }
+            }
+            _ => {}
         }
     }
     let validated = validate_field_value(field, value)?;
