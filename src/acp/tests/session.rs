@@ -2101,6 +2101,29 @@ async fn update_session_title_calls_set_title_and_reflects_title() {
 }
 
 #[tokio::test]
+async fn session_info_update_notification_retitles_the_live_session() {
+    let fake = FakeAcpAgent::new();
+    let args = vec![
+        arg("--prompt-update"),
+        update(json!({
+            "sessionUpdate": "session_info_update",
+            "title": "Hermes 自动标题",
+            "updatedAt": "2027-01-01T08:46:07.498221+00:00"
+        })),
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    prompt(&client, &session_id, "hi", "msg_info_update").await;
+    wait_idle(&client, &session_id).await;
+    let info = client
+        .session_info(&session_id, None)
+        .await
+        .expect("session info");
+    assert_eq!(info.title.as_deref(), Some("Hermes 自动标题"));
+}
+
+#[tokio::test]
 async fn update_session_title_without_capability_reports_unsupported_without_wire() {
     let fake = FakeAcpAgent::new();
     let client = AcpClient::new(fake.config(&[]));
