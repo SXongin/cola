@@ -750,6 +750,9 @@ fn parse_string_field(
     if options.is_empty() && raw.get("oneOf").is_some() {
         return Err("string `oneOf` must list at least one option".to_string());
     }
+    if options.is_empty() && raw.get("anyOf").is_some() {
+        return Err("string `anyOf` must list at least one option".to_string());
+    }
     let custom = options.is_empty();
     let default_value = match raw.get("default") {
         None | Some(Value::Null) => None,
@@ -819,17 +822,17 @@ fn parse_multiselect_field(
 }
 
 fn parse_enum_options(raw: &Map<String, Value>) -> Result<Vec<QuestionOption>, String> {
-    if let Some(entries) = one_of_entries(raw, "string")? {
+    if let Some((keyword, entries)) = one_of_entries(raw, "string")? {
         let mut options = Vec::new();
         for entry in entries {
-            let title = one_of_meta(entry, "title")?.filter(|title| !title.is_empty());
-            let description = one_of_meta(entry, "description")?;
+            let title = one_of_meta(entry, "title", keyword)?.filter(|title| !title.is_empty());
+            let description = one_of_meta(entry, "description", keyword)?;
             if let Some(const_value) = entry.get("const") {
                 let value = parse_string_scalar(const_value)?;
                 if let Some(enumerated) = entry.get("enum") {
                     let allowed = parse_string_array(enumerated)?;
                     if !allowed.contains(&value) {
-                        return Err("`oneOf` entry `const` is not in its `enum`".to_string());
+                        return Err(format!("`{keyword}` entry `const` is not in its `enum`"));
                     }
                 }
                 let label = title.clone().unwrap_or_else(|| value.clone());
@@ -855,7 +858,7 @@ fn parse_enum_options(raw: &Map<String, Value>) -> Result<Vec<QuestionOption>, S
             }
         }
         if options.is_empty() {
-            return Err("string `oneOf` must list at least one option".to_string());
+            return Err(format!("string `{keyword}` must list at least one option"));
         }
         return Ok(options);
     }
@@ -873,31 +876,41 @@ fn parse_enum_options(raw: &Map<String, Value>) -> Result<Vec<QuestionOption>, S
     Ok(Vec::new())
 }
 
+type OptionEntries<'a> = (&'static str, Vec<&'a Map<String, Value>>);
+
 fn one_of_entries<'a>(
     raw: &'a Map<String, Value>,
     type_name: &str,
-) -> Result<Option<Vec<&'a Map<String, Value>>>, String> {
-    let Some(one_of) = raw.get("oneOf") else {
-        return Ok(None);
+) -> Result<Option<OptionEntries<'a>>, String> {
+    let keyword = match (raw.get("oneOf"), raw.get("anyOf")) {
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "{type_name} schema cannot declare both `oneOf` and `anyOf`"
+            ));
+        }
+        (Some(_), None) => "oneOf",
+        (None, Some(_)) => "anyOf",
+        (None, None) => return Ok(None),
     };
     if raw.get("enum").is_some() {
         return Err(format!(
-            "{type_name} schema cannot declare both `enum` and `oneOf`"
+            "{type_name} schema cannot declare both `enum` and `{keyword}`"
         ));
     }
-    let entries = one_of
-        .as_array()
-        .ok_or_else(|| "`oneOf` must be an array".to_string())?;
+    let entries = raw
+        .get(keyword)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("`{keyword}` must be an array"))?;
     if entries.is_empty() {
-        return Err(format!("{type_name} `oneOf` must list at least one option"));
+        return Err(format!("{type_name} `{keyword}` must list at least one option"));
     }
     let mut parsed = Vec::with_capacity(entries.len());
     for entry in entries {
         let object = entry
             .as_object()
-            .ok_or_else(|| "`oneOf` entries must be objects".to_string())?;
+            .ok_or_else(|| format!("`{keyword}` entries must be objects"))?;
         if !object.contains_key("const") && !object.contains_key("enum") {
-            return Err("`oneOf` entry requires `const` or `enum`".to_string());
+            return Err(format!("`{keyword}` entry requires `const` or `enum`"));
         }
         for key in object.keys() {
             match key.as_str() {
@@ -906,26 +919,26 @@ fn one_of_entries<'a>(
                     let entry_type = object
                         .get("type")
                         .and_then(Value::as_str)
-                        .ok_or_else(|| "`oneOf` entry `type` must be a string".to_string())?;
+                        .ok_or_else(|| format!("`{keyword}` entry `type` must be a string"))?;
                     if entry_type != type_name && !(type_name == "number" && entry_type == "integer") {
                         return Err(format!(
-                            "`oneOf` entry type `{entry_type}` does not match `{type_name}`"
+                            "`{keyword}` entry type `{entry_type}` does not match `{type_name}`"
                         ));
                     }
                 }
-                other => return Err(format!("unsupported `oneOf` entry key `{other}`")),
+                other => return Err(format!("unsupported `{keyword}` entry key `{other}`")),
             }
         }
         parsed.push(object);
     }
-    Ok(Some(parsed))
+    Ok(Some((keyword, parsed)))
 }
 
-fn one_of_meta(entry: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+fn one_of_meta(entry: &Map<String, Value>, key: &str, keyword: &str) -> Result<Option<String>, String> {
     match entry.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.clone())),
-        Some(_) => Err(format!("`oneOf` entry `{key}` must be a string")),
+        Some(_) => Err(format!("`{keyword}` entry `{key}` must be a string")),
     }
 }
 
@@ -1008,7 +1021,7 @@ fn parse_boolean_array(value: &Value) -> Result<Vec<bool>, String> {
 }
 
 fn parse_number_values(raw: &Map<String, Value>) -> Result<Option<Vec<f64>>, String> {
-    let Some(entries) = one_of_entries(raw, "number")? else {
+    let Some((keyword, entries)) = one_of_entries(raw, "number")? else {
         let Some(enumerated) = raw.get("enum") else {
             return Ok(None);
         };
@@ -1030,13 +1043,13 @@ fn parse_number_values(raw: &Map<String, Value>) -> Result<Option<Vec<f64>>, Str
         }
     }
     if values.is_empty() {
-        return Err("number `oneOf` must list at least one allowed value".to_string());
+        return Err(format!("number `{keyword}` must list at least one allowed value"));
     }
     Ok(Some(values))
 }
 
 fn parse_integer_values(raw: &Map<String, Value>) -> Result<Option<Vec<i64>>, String> {
-    let Some(entries) = one_of_entries(raw, "integer")? else {
+    let Some((keyword, entries)) = one_of_entries(raw, "integer")? else {
         let Some(enumerated) = raw.get("enum") else {
             return Ok(None);
         };
@@ -1058,13 +1071,15 @@ fn parse_integer_values(raw: &Map<String, Value>) -> Result<Option<Vec<i64>>, St
         }
     }
     if values.is_empty() {
-        return Err("integer `oneOf` must list at least one allowed value".to_string());
+        return Err(format!(
+            "integer `{keyword}` must list at least one allowed value"
+        ));
     }
     Ok(Some(values))
 }
 
 fn parse_boolean_values(raw: &Map<String, Value>) -> Result<Option<Vec<bool>>, String> {
-    let Some(entries) = one_of_entries(raw, "boolean")? else {
+    let Some((keyword, entries)) = one_of_entries(raw, "boolean")? else {
         let Some(enumerated) = raw.get("enum") else {
             return Ok(None);
         };
@@ -1086,7 +1101,9 @@ fn parse_boolean_values(raw: &Map<String, Value>) -> Result<Option<Vec<bool>>, S
         }
     }
     if values.is_empty() {
-        return Err("boolean `oneOf` must list at least one allowed value".to_string());
+        return Err(format!(
+            "boolean `{keyword}` must list at least one allowed value"
+        ));
     }
     Ok(Some(values))
 }

@@ -5006,6 +5006,85 @@ fn codex_note_companion_merges_required_options_and_routes_custom_answer() {
 }
 
 #[test]
+fn titled_multiselect_anyof_items_decode_options_default_and_validate_lists() {
+    let schema = decode_form_schema(json!({
+        "type": "object",
+        "properties": {
+            "fruit": {
+                "type": "array",
+                "title": "水果",
+                "description": "可多选",
+                "minItems": 1,
+                "maxItems": 2,
+                "default": ["apple"],
+                "items": {
+                    "anyOf": [
+                        { "const": "apple", "title": "Apple", "description": "Red fruit" },
+                        { "const": "banana", "title": "Banana" },
+                        { "const": "cherry", "title": "Cherry" }
+                    ]
+                }
+            }
+        },
+        "required": ["fruit"]
+    }));
+    assert_eq!(schema.fields.len(), 1);
+    let field = &schema.fields[0];
+    assert_eq!(field.info.kind, FormFieldKind::Multiselect);
+    assert_eq!(field.info.key, "fruit");
+    assert_eq!(field.info.header, "水果");
+    assert_eq!(field.info.question, "可多选");
+    assert_eq!(
+        field
+            .info
+            .options
+            .iter()
+            .map(|option| (
+                option.value.as_str(),
+                option.label.as_str(),
+                option.description.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            ("apple", "Apple", "Red fruit"),
+            ("banana", "Banana", ""),
+            ("cherry", "Cherry", ""),
+        ]
+    );
+    assert_eq!(
+        field.info.default_value,
+        Some(FormValue::List(vec!["apple".to_string()]))
+    );
+
+    let accepted = crate::acp::elicitation::accept_content(
+        &schema,
+        &[answer(
+            "fruit",
+            FormValue::List(vec!["apple".into(), "cherry".into()]),
+        )],
+    )
+    .expect("valid titled multiselect answer");
+    assert_eq!(accepted.get("fruit"), Some(&json!(["apple", "cherry"])));
+
+    let invalid = crate::acp::elicitation::accept_content(
+        &schema,
+        &[answer("fruit", FormValue::List(vec!["carrot".into()]))],
+    )
+    .expect_err("unknown choice rejected");
+    assert!(invalid.contains("allowed values"), "{invalid}");
+
+    let too_many = crate::acp::elicitation::accept_content(
+        &schema,
+        &[answer(
+            "fruit",
+            FormValue::List(vec!["apple".into(), "banana".into(), "cherry".into()]),
+        )],
+    )
+    .expect_err("maxItems enforced");
+    assert!(too_many.contains("at most 2"), "{too_many}");
+}
+
+#[test]
 fn generic_option_schema_without_companion_disables_custom_and_rejects_non_options() {
     let schema = decode_form_schema(json!({
         "type": "object",
