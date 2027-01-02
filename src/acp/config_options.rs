@@ -351,12 +351,15 @@ impl AcpClient {
                     detail: format!("unknown ACP session mode `{value}`"),
                 })?;
             let selected = SessionConfigOptionValue::Select(choice.value);
+            let mut updated_option = option.clone();
+            updated_option.current_value = selected.clone();
             let options = self
                 .set_config_option_locked(&process, generation, session_id, &option, &selected)
                 .await?;
             return Ok(options
                 .and_then(|options| options.into_iter().find(|option| option.is_mode()))
-                .or_else(|| self.config_mode_option(session_id)));
+                .or_else(|| self.config_mode_option(session_id))
+                .or(Some(updated_option)));
         }
         if self.sessions.config_options(session_id).is_some() {
             return Ok(None);

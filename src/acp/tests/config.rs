@@ -2085,6 +2085,125 @@ async fn mode_text_pick_writes_config_option_and_invalid_values_refuse() {
 }
 
 #[tokio::test]
+async fn mode_text_usage_on_acp_names_session_mode_syntax_without_mutation() {
+    let options = vec![select_option(
+        "mode",
+        "Mode",
+        "mode",
+        "ask",
+        choices(&[("ask", "Default"), ("plan", "Plan")]),
+    )];
+    let args = config_args(&options);
+    let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+    send_command(&app, "/mode one two three", "msg_mode_usage").await;
+    let text = platform.texts().await.join("\n");
+    assert!(
+        text.contains("`/mode <模式>`") && text.contains("`/mode --reset`"),
+        "ACP usage names the session mode syntax: {text}"
+    );
+    assert!(
+        !text.contains("/mode <approval> [sandbox]"),
+        "ACP usage does not show Codex approval/sandbox syntax: {text}"
+    );
+    assert_eq!(request_count(&fake, "session/set_config_option"), 0);
+}
+
+#[tokio::test]
+async fn mode_set_with_empty_config_options_reports_success() {
+    let options = vec![select_option(
+        "mode",
+        "Mode",
+        "mode",
+        "ask",
+        choices(&[("ask", "Default"), ("plan", "Plan")]),
+    )];
+    let mut args = config_args(&options);
+    args.extend([arg("--config-set-result"), arg("[]")]);
+    let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+    send_command(&app, "/mode plan", "msg_mode_empty_result").await;
+    let text = platform.texts().await.join("\n");
+    assert!(
+        text.contains("会话模式已更新") && text.contains("Plan"),
+        "a successful set with an empty option list is still success: {text}"
+    );
+    assert!(
+        !text.contains("不提供会话模式"),
+        "an empty option list must not be reported as an absent capability: {text}"
+    );
+    assert_eq!(request_count(&fake, "session/set_config_option"), 1);
+}
+
+#[tokio::test]
+async fn slow_think_option_click_acks_progress_and_patches_after_completion() {
+    let updated = Value::Array(vec![json!({
+        "id": "reasoning",
+        "name": "Reasoning",
+        "description": "Reasoning description",
+        "category": "thought_level",
+        "type": "select",
+        "currentValue": "high",
+        "options": [
+            { "value": "low", "name": "Low" },
+            { "value": "high", "name": "High" }
+        ]
+    })]);
+    let options = vec![select_option(
+        "reasoning",
+        "Reasoning",
+        "thought_level",
+        "low",
+        choices(&[("low", "Low"), ("high", "High")]),
+    )];
+    let mut args = config_args(&options);
+    args.extend([
+        arg("--set-config-delay-ms"),
+        arg("1500"),
+        arg("--config-set-result"),
+        updated.to_string(),
+    ]);
+    let (fake, app, platform, _session_id, _project) = acp_bridge_app(&args).await;
+    send_command(&app, "/think", "msg_slow_think_card").await;
+    let card = platform
+        .replied_cards()
+        .await
+        .into_iter()
+        .last()
+        .expect("think option card");
+    assert!(card_text(&card).contains("当前：Low"), "{}", card_text(&card));
+    let high = card_buttons(&card)
+        .into_iter()
+        .find(|button| button["value"]["action"] == "think" && button["value"]["value"] == "high")
+        .expect("high button")
+        .clone();
+    let started = std::time::Instant::now();
+    let ack = app
+        .host_action_on_message(high["value"].clone(), "msg_slow_think_click")
+        .await
+        .expect("slow think click acks");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(
+        card_text(ack.card.as_ref().expect("progress card")).contains("正在更新思考等级"),
+        "slow think click returns a progress card"
+    );
+    wait_until("slow think patch shows the updated current value", || async {
+        platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .any(|call| match call {
+                PlatformCall::UpdateMessage { message_id, card } if message_id == "msg_slow_think_click" => {
+                    card_text(card).contains("当前：High")
+                }
+                _ => false,
+            })
+            .then_some(())
+    })
+    .await;
+    assert_eq!(request_count(&fake, "session/set_config_option"), 1);
+}
+
+#[tokio::test]
 async fn think_error_uses_agent_choice_label_without_leading_slash_for_providerless_model() {
     let options = vec![select_option(
         "model",

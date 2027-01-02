@@ -384,10 +384,6 @@ pub(crate) async fn handle_command(
     thread_key: ThreadKey,
     message_id: &str,
 ) -> crate::error::Result<()> {
-    if matches!(action, ModeAction::Usage) {
-        reply(handles, message_id, MODE_USAGE).await?;
-        return Ok(());
-    }
     let (session_id, directory) = match resolve_target(handles, &thread_key).await {
         ModeTarget::NoSession => {
             reply(handles, message_id, &no_session_text(&thread_key)).await?;
@@ -468,7 +464,9 @@ pub(crate) async fn handle_command(
             )
             .await?;
         }
-        ModeAction::Usage => unreachable!("handled above"),
+        ModeAction::Usage => {
+            reply(handles, message_id, MODE_USAGE).await?;
+        }
     }
     Ok(())
 }

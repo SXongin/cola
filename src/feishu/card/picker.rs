@@ -1075,6 +1075,16 @@ pub(crate) fn build_model_error_card(text: &str) -> serde_json::Value {
     card_shell("🎯 选择模型", "orange", vec![markdown_element(text)])
 }
 
+/// The control-free card that acknowledges a slow `/think` pick before the
+/// background update finishes.
+pub(crate) fn build_think_progress_card() -> serde_json::Value {
+    card_shell("🧠 思考等级", "blue", vec![markdown_element("正在更新思考等级…")])
+}
+
+pub(crate) fn build_think_error_card(text: &str) -> serde_json::Value {
+    card_shell("🧠 思考等级", "orange", vec![markdown_element(text)])
+}
+
 pub(crate) fn build_agent_error_card(text: &str) -> serde_json::Value {
     card_shell("🤖 选择 Agent", "orange", vec![markdown_element(text)])
 }
