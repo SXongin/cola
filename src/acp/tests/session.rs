@@ -2063,6 +2063,39 @@ async fn list_sessions_directory_filter_stops_after_matching_limit() {
 }
 
 #[tokio::test]
+async fn list_sessions_directory_limit_ignores_nonmatching_tail_without_next_cursor() {
+    use crate::backend::types::ParentFilter;
+    let fake = FakeAcpAgent::new();
+    let cwd_a = fake.dir().join("project-a").to_string_lossy().into_owned();
+    let cwd_b = fake.dir().join("project-b").to_string_lossy().into_owned();
+    let mut args = vec![
+        arg("--session-capability"),
+        arg("list"),
+        arg("--list-page-size"),
+        arg("2"),
+    ];
+    for (id, cwd, day) in [
+        ("a-0", cwd_a.as_str(), "2025-10-21"),
+        ("b-0", cwd_b.as_str(), "2025-10-20"),
+    ] {
+        args.push(arg("--listed-session"));
+        args.push(listed_row(id, cwd, &format!("{day}T00:00:00Z")));
+    }
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let list = client
+        .list_sessions(list_query(ParentFilter::RootsOnly, Some(&cwd_a), Some(1)))
+        .await
+        .expect("filtered session/list");
+    assert_eq!(list.sessions.len(), 1);
+    assert_eq!(list.sessions[0].id, "a-0");
+    assert!(
+        !list.truncated,
+        "a nonmatching tail with no next cursor is not truncation"
+    );
+    assert_eq!(request_count(&fake, "session/list"), 1);
+}
+
+#[tokio::test]
 async fn list_sessions_without_capability_is_empty_without_session_list_wire() {
     let fake = FakeAcpAgent::new();
     let client = AcpClient::new(fake.config(&[]));
