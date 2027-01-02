@@ -141,6 +141,7 @@ impl ListedBatch<'_> {
                 wire_id: wire_id.to_string(),
                 cwd: String::new(),
                 title: None,
+                title_updated_ms: None,
                 created_ms: 0,
                 updated_ms: 0,
                 lost: None,
@@ -172,12 +173,14 @@ impl ListedBatch<'_> {
         let mut record = self.base_record(&neutral, &wire_id);
         record.cwd = next_cwd.clone();
         record.title = next_title.clone();
+        record.title_updated_ms = Some(next_updated);
         record.updated_ms = next_updated;
         record.lost = None;
         self.persisted.insert(&self.store.client_id, &neutral, record);
         if let Some(session) = self.staged_new.get_mut(&neutral) {
             session.cwd = next_cwd;
             session.title = next_title;
+            session.title_updated_ms = Some(next_updated);
             session.updated_ms = next_updated;
             session.last_time_ms = session.last_time_ms.max(next_updated);
         } else {
@@ -204,6 +207,7 @@ impl ListedBatch<'_> {
             if let Some(session) = self.state.sessions.get_mut(&neutral) {
                 session.cwd = update.cwd;
                 session.title = update.title;
+                session.title_updated_ms = Some(update.updated_ms);
                 session.updated_ms = update.updated_ms;
                 session.last_time_ms = session.last_time_ms.max(update.updated_ms);
             }
