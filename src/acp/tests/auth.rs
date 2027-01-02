@@ -846,6 +846,63 @@ async fn unauthenticated_auth_status_on_prompt_waits_before_sending_and_continue
 }
 
 #[tokio::test]
+async fn prompt_with_model_footer_returns_no_snapshot_while_auth_is_pending() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let model = json!({
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "model-a",
+        "options": [{ "value": "model-a", "name": "Model A" }]
+    })
+    .to_string();
+    let args = vec![
+        "--auth-method".to_string(),
+        auth_method("login", "浏览器登录"),
+        "--auth-status-state".to_string(),
+        "authenticated".to_string(),
+        "--auth-status-state".to_string(),
+        "unauthenticated".to_string(),
+        "--config-option".to_string(),
+        model,
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = client
+        .create_session(&session_input(&project_text))
+        .await
+        .expect("create session")
+        .id;
+    let footer = client
+        .prompt_with_model_footer(
+            &session,
+            "问题",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_auth_footer"),
+        )
+        .await
+        .expect("prompt accepted");
+    assert!(
+        footer.is_none(),
+        "a deferred auth prompt must not return a pre-auth footer snapshot"
+    );
+    let pending = wait_auth(&client, &project_text, 1).await;
+    assert_eq!(request_count(&fake, "session/prompt"), 0);
+    client
+        .select_auth_method(&session, &pending[0].id, "login", Some(&project_text))
+        .await
+        .expect("authenticate")
+        .expect_none("success resolves");
+}
+
+#[tokio::test]
 async fn cancel_during_auth_wait_removes_request_and_stale_click_cannot_authenticate() {
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join("project");

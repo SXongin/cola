@@ -1029,7 +1029,10 @@ impl AcpClient {
             Ok(Some(pending)) => {
                 drop(_operation);
                 spawn_after_auth(start, pending);
-                return Ok(model_footer);
+                // The prompt is deferred until authentication resolves; do not
+                // return a pre-auth footer snapshot that can disagree with the
+                // eventual model chosen during the auth wait.
+                return Ok(None);
             }
             Ok(None) => {}
             Err(error) => {

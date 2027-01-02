@@ -152,6 +152,8 @@ struct PersistedAcpSession {
     cwd: String,
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    title_updated_ms: Option<i64>,
     created_ms: i64,
     updated_ms: i64,
     #[serde(default)]
@@ -170,6 +172,7 @@ impl PersistedAcpSession {
             wire_id: session.wire_id.clone(),
             cwd: session.cwd.clone(),
             title: session.title.clone(),
+            title_updated_ms: session.title_updated_ms,
             created_ms: session.created_ms,
             updated_ms: session.updated_ms,
             lost: session.lost.clone(),
@@ -1227,6 +1230,7 @@ struct AcpSession {
     wire_id: String,
     cwd: String,
     title: Option<String>,
+    title_updated_ms: Option<i64>,
     generation: u64,
     created_ms: i64,
     updated_ms: i64,
@@ -1275,6 +1279,7 @@ impl AcpSession {
             wire_id,
             cwd,
             title: None,
+            title_updated_ms: None,
             generation,
             created_ms: now_ms,
             updated_ms: now_ms,
@@ -1311,6 +1316,7 @@ impl AcpSession {
             wire_id,
             cwd,
             title,
+            title_updated_ms: Some(now_ms),
             generation: 0,
             created_ms: now_ms,
             updated_ms: now_ms,
@@ -1352,6 +1358,7 @@ impl AcpSession {
             wire_id: record.wire_id,
             cwd: record.cwd,
             title: record.title,
+            title_updated_ms: record.title_updated_ms,
             generation: 0,
             created_ms: record.created_ms,
             updated_ms: record.updated_ms,
@@ -1674,6 +1681,16 @@ impl AcpSession {
     }
 
     fn apply_session_info_update(&mut self, update: &Value) -> bool {
+        let timestamp_ms = update
+            .get("updatedAt")
+            .and_then(Value::as_str)
+            .and_then(|updated| updated.parse::<jiff::Timestamp>().ok())
+            .map(|timestamp| timestamp.as_millisecond());
+        if let Some(ms) = timestamp_ms
+            && self.title_updated_ms.is_some_and(|known| ms < known)
+        {
+            return false;
+        }
         let mut changed = false;
         match update.get("title") {
             Some(Value::String(title)) => {
@@ -1689,12 +1706,7 @@ impl AcpSession {
             }
             _ => {}
         }
-        let mut timestamp_applied = false;
-        if let Some(updated) = update.get("updatedAt").and_then(Value::as_str)
-            && let Ok(timestamp) = updated.parse::<jiff::Timestamp>()
-        {
-            let ms = timestamp.as_millisecond();
-            timestamp_applied = true;
+        if let Some(ms) = timestamp_ms {
             if ms > self.updated_ms {
                 self.updated_ms = ms;
                 changed = true;
@@ -1702,8 +1714,11 @@ impl AcpSession {
             if ms > self.last_time_ms {
                 self.last_time_ms = ms;
             }
-        }
-        if changed && !timestamp_applied {
+            if self.title_updated_ms.is_none_or(|known| ms > known) {
+                self.title_updated_ms = Some(ms);
+                changed = true;
+            }
+        } else if changed {
             self.touch_updated();
         }
         changed

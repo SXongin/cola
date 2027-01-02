@@ -95,6 +95,14 @@ impl AcpSessionStore {
     }
 
     fn apply_session_info_update(&self, state: &mut super::StoreState, target: &str, update: &Value) {
+        let previous = state.sessions.get(target).map(|session| {
+            (
+                session.title.clone(),
+                session.title_updated_ms,
+                session.updated_ms,
+                session.last_time_ms,
+            )
+        });
         let changed = state
             .sessions
             .get_mut(target)
@@ -111,10 +119,19 @@ impl AcpSessionStore {
             .cloned()
             .unwrap_or_else(|| PersistedAcpSession::from_session(session));
         record.title = session.title.clone();
+        record.title_updated_ms = session.title_updated_ms;
         record.updated_ms = session.updated_ms;
         record.lost = session.lost.clone();
         persisted.insert(&self.client_id, target, record);
         if let Err(error) = self.persist_records(&persisted) {
+            if let (Some((title, title_updated_ms, updated_ms, last_time_ms)), Some(session)) =
+                (previous, state.sessions.get_mut(target))
+            {
+                session.title = title;
+                session.title_updated_ms = title_updated_ms;
+                session.updated_ms = updated_ms;
+                session.last_time_ms = last_time_ms;
+            }
             tracing::warn!(
                 session = %target,
                 "ACP session_info_update could not be persisted: {error}"

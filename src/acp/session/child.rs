@@ -1201,6 +1201,7 @@ impl AcpSession {
             wire_id,
             cwd: String::new(),
             title: None,
+            title_updated_ms: None,
             generation,
             created_ms: now_ms,
             updated_ms: now_ms,

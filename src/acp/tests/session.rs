@@ -2157,6 +2157,76 @@ async fn session_info_update_notification_retitles_the_live_session() {
 }
 
 #[tokio::test]
+async fn session_info_update_ignores_an_older_title_timestamp() {
+    let fake = FakeAcpAgent::new();
+    let args = vec![
+        arg("--prompt-update"),
+        update(json!({
+            "sessionUpdate": "session_info_update",
+            "title": "新标题",
+            "updatedAt": "2026-06-02T08:00:00Z"
+        })),
+        arg("--prompt-update"),
+        update(json!({
+            "sessionUpdate": "session_info_update",
+            "title": "旧标题",
+            "updatedAt": "2026-06-01T08:00:00Z"
+        })),
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    prompt(&client, &session_id, "hi", "msg_info_update_older").await;
+    wait_idle(&client, &session_id).await;
+    let info = client
+        .session_info(&session_id, None)
+        .await
+        .expect("session info");
+    assert_eq!(
+        info.title.as_deref(),
+        Some("新标题"),
+        "an older session_info_update must not replace a newer title"
+    );
+}
+
+#[tokio::test]
+async fn session_info_update_persistence_failure_keeps_live_title_unchanged() {
+    let fake = FakeAcpAgent::new();
+    let session_file = fake.dir().join("acp_sessions.json");
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project = project.to_string_lossy().into_owned();
+    let args = vec![
+        arg("--prompt-update"),
+        update(json!({
+            "sessionUpdate": "session_info_update",
+            "title": "持久标题",
+            "updatedAt": "2026-06-02T08:00:00Z"
+        })),
+    ];
+    let client = persistent_client(&fake, &args, &session_file);
+    let session_id = create_session(&client, &project).await;
+    client.sessions.set_persist_failure(true);
+    prompt(&client, &session_id, "hi", "msg_info_persist_fail").await;
+    wait_idle(&client, &session_id).await;
+    let info = client
+        .session_info(&session_id, None)
+        .await
+        .expect("session info");
+    assert_eq!(
+        info.title, None,
+        "a failed sidecar write must roll back the live title"
+    );
+    let reopened = crate::acp::session::AcpSessionStore::open(session_file, "acp").expect("reopen");
+    assert_eq!(
+        reopened.session_info(&session_id).and_then(|info| info.title),
+        None,
+        "the persisted title stays unchanged after a failed write"
+    );
+    client.sessions.set_persist_failure(false);
+}
+
+#[tokio::test]
 async fn update_session_title_without_capability_reports_unsupported_without_wire() {
     let fake = FakeAcpAgent::new();
     let client = AcpClient::new(fake.config(&[]));
