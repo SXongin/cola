@@ -27,9 +27,10 @@ use crate::backend::lifecycle::{
 };
 use crate::backend::types::{
     AgentCapabilities, AgentInfo, AuthRequest, AuthRetryOutcome, CreateSessionInput, FormAnswer, ModelInfo,
-    ModelSurface, ModelSurfaceQuery, PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session,
-    SessionCapabilities, SessionConfigOption, SessionConfigOptionValue, SessionInfo, SessionList,
-    SessionListInfo, SessionListQuery, SessionStatus, SessionTime, ThreadSettings, ThreadSettingsPatch,
+    ModelSurface, ModelSurfaceQuery, PermissionRequest, PromptFile, PromptModelFooter, ProviderModels,
+    QuestionRequest, Session, SessionCapabilities, SessionConfigOption, SessionConfigOptionValue,
+    SessionInfo, SessionList, SessionListInfo, SessionListQuery, SessionStatus, SessionTime, ThreadSettings,
+    ThreadSettingsPatch,
 };
 use crate::backend::{
     Backend, BackendDirectory, ChildEvidence, MessageError, PendingRequestRecovery, PromptSkill,
@@ -915,6 +916,161 @@ fn decode_listed_page(page: WireListedSessions) -> BridgeResult<(Vec<ListedAcpSe
     Ok((batch, next_cursor))
 }
 
+/// The agent-owned model label from a Session Config Option set: the model
+/// option's current choice name, falling back to its value.
+fn model_label_from_options(options: &[SessionConfigOption]) -> Option<String> {
+    let option = options.iter().find(|option| option.is_model())?;
+    let current = option.current_value.as_select()?;
+    Some(
+        option
+            .choice(current)
+            .map(|choice| choice.name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| current.to_string()),
+    )
+}
+
+/// The thought-level variant from a Session Config Option set.
+fn thought_variant_from_options(options: &[SessionConfigOption]) -> Option<String> {
+    options
+        .iter()
+        .find(|option| option.is_thought_level())
+        .and_then(|option| option.current_value.as_select())
+        .map(str::to_string)
+}
+
+fn model_footer_from_options(options: &[SessionConfigOption]) -> Option<PromptModelFooter> {
+    Some(PromptModelFooter {
+        label: model_label_from_options(options)?,
+        variant: thought_variant_from_options(options),
+    })
+}
+
+impl AcpClient {
+    fn model_footer_for_prompt(&self, session_id: &str) -> Option<PromptModelFooter> {
+        self.sessions
+            .config_options(session_id)
+            .as_deref()
+            .and_then(model_footer_from_options)
+    }
+
+    /// Submit one ACP prompt and return the model footer snapshot taken under
+    /// the same per-Session lock as the submit. Config-option writes use that
+    /// lock, so the captured label/variant is the configuration this prompt
+    /// actually runs with.
+    #[allow(clippy::too_many_arguments)] // the prompt axes, unchanged (#1602)
+    async fn prompt_inner(
+        &self,
+        session_id: &str,
+        text: &str,
+        files: &[PromptFile],
+        skills: &[PromptSkill],
+        _model: Option<&ModelInfo>,
+        _variant: Option<&str>,
+        _agent: Option<&str>,
+        message_id: Option<&str>,
+    ) -> BridgeResult<Option<PromptModelFooter>> {
+        self.reject_child_request(session_id, "session/prompt")?;
+        if !skills.is_empty() {
+            return Err(unsupported("ACP prompt skills are not available yet"));
+        }
+        let session_lock = self.session_lock(session_id);
+        let _operation = session_lock.lock().await;
+        let (process, generation) = self.ensure_session_live(session_id).await?;
+        let (host, auth) = self.host_and_auth(generation).await?;
+        let prompt_capabilities = self.prompt_capabilities_for_generation(generation).await?;
+        let directory = self
+            .sessions
+            .session_info(session_id)
+            .map(|info| info.directory)
+            .unwrap_or_default();
+        let chosen_id = message_id
+            .map(str::to_string)
+            .unwrap_or_else(crate::backend::parsing::cola_message_id);
+        self.sessions.check_prompt(session_id, generation)?;
+        let model_footer = self.model_footer_for_prompt(session_id);
+        self.authored
+            .record_authored(session_id, &chosen_id)
+            .map_err(|detail| BridgeError::Client {
+                client: "acp",
+                detail,
+            })?;
+        let (turn_id, cancel_rx) = self
+            .sessions
+            .begin_prompt(session_id, generation, &chosen_id, text)?;
+        let wire_session_id = self
+            .sessions
+            .wire_id(session_id)
+            .ok_or_else(|| BridgeError::SessionNotFound(session_id.to_string()))?;
+        let params = json!({
+            "sessionId": wire_session_id,
+            "prompt": prompt_blocks(text, files, prompt_capabilities),
+        });
+        let start = PromptStart {
+            store: Arc::clone(&self.sessions),
+            session_lock: Arc::clone(&session_lock),
+            session: session_id.to_string(),
+            generation,
+            turn_id,
+            wire_session_id: wire_session_id.clone(),
+            params,
+            origins: Arc::clone(&self.request_origins),
+            process: Arc::clone(&process),
+            host,
+            auth: Arc::clone(&auth),
+            directory,
+            timeouts: self.timeouts,
+            cancel_rx,
+        };
+        match self
+            .register_prompt_auth(&auth, &process, session_id, &start.directory)
+            .await
+        {
+            Ok(Some(pending)) => {
+                drop(_operation);
+                spawn_after_auth(start, pending);
+                return Ok(model_footer);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.sessions.fail_prompt(
+                    session_id,
+                    generation,
+                    turn_id,
+                    MessageError::unclassified(error.to_string()),
+                );
+                return Err(error);
+            }
+        }
+        let request_epoch = auth.epoch();
+        let pending = match process
+            .start_request_with_origin(
+                "session/prompt",
+                start.params.clone(),
+                Arc::clone(&self.request_origins),
+                session_id,
+                self.timeouts.request,
+            )
+            .await
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                let error = Self::client_error(error);
+                self.sessions.fail_prompt(
+                    session_id,
+                    generation,
+                    turn_id,
+                    MessageError::unclassified(error.to_string()),
+                );
+                return Err(error);
+            }
+        };
+        drop(_operation);
+        spawn_waiter(start, pending, request_epoch);
+        Ok(model_footer)
+    }
+}
+
 #[async_trait]
 impl Backend for AcpClient {
     fn capabilities(&self) -> AgentCapabilities {
@@ -1229,6 +1385,22 @@ impl Backend for AcpClient {
         })?
     }
 
+    #[allow(clippy::too_many_arguments)] // the prompt axes, unchanged (#1602)
+    async fn prompt_with_model_footer(
+        &self,
+        session_id: &str,
+        text: &str,
+        files: &[PromptFile],
+        skills: &[PromptSkill],
+        model: Option<&ModelInfo>,
+        variant: Option<&str>,
+        agent: Option<&str>,
+        message_id: Option<&str>,
+    ) -> BridgeResult<Option<PromptModelFooter>> {
+        self.prompt_inner(session_id, text, files, skills, model, variant, agent, message_id)
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)] // session/text/files/skills/model/variant/agent/message-id (#1602)
     async fn prompt(
         &self,
@@ -1236,109 +1408,14 @@ impl Backend for AcpClient {
         text: &str,
         files: &[PromptFile],
         skills: &[PromptSkill],
-        _model: Option<&ModelInfo>,
-        _variant: Option<&str>,
-        _agent: Option<&str>,
+        model: Option<&ModelInfo>,
+        variant: Option<&str>,
+        agent: Option<&str>,
         message_id: Option<&str>,
     ) -> BridgeResult<()> {
-        self.reject_child_request(session_id, "session/prompt")?;
-        if !skills.is_empty() {
-            return Err(unsupported("ACP prompt skills are not available yet"));
-        }
-        let session_lock = self.session_lock(session_id);
-        let _operation = session_lock.lock().await;
-        let (process, generation) = self.ensure_session_live(session_id).await?;
-        let (host, auth) = self.host_and_auth(generation).await?;
-        let prompt_capabilities = self.prompt_capabilities_for_generation(generation).await?;
-        let directory = self
-            .sessions
-            .session_info(session_id)
-            .map(|info| info.directory)
-            .unwrap_or_default();
-        let chosen_id = message_id
-            .map(str::to_string)
-            .unwrap_or_else(crate::backend::parsing::cola_message_id);
-        self.sessions.check_prompt(session_id, generation)?;
-        self.authored
-            .record_authored(session_id, &chosen_id)
-            .map_err(|detail| BridgeError::Client {
-                client: "acp",
-                detail,
-            })?;
-        let (turn_id, cancel_rx) = self
-            .sessions
-            .begin_prompt(session_id, generation, &chosen_id, text)?;
-        let wire_session_id = self
-            .sessions
-            .wire_id(session_id)
-            .ok_or_else(|| BridgeError::SessionNotFound(session_id.to_string()))?;
-        let cancel_wire_session_id = wire_session_id.clone();
-        let params = json!({
-            "sessionId": wire_session_id,
-            "prompt": prompt_blocks(text, files, prompt_capabilities),
-        });
-        let start = PromptStart {
-            store: Arc::clone(&self.sessions),
-            session_lock: Arc::clone(&session_lock),
-            session: session_id.to_string(),
-            generation,
-            turn_id,
-            wire_session_id: cancel_wire_session_id,
-            params,
-            origins: Arc::clone(&self.request_origins),
-            process: Arc::clone(&process),
-            host,
-            auth: Arc::clone(&auth),
-            directory,
-            timeouts: self.timeouts,
-            cancel_rx,
-        };
-        match self
-            .register_prompt_auth(&auth, &process, session_id, &start.directory)
+        self.prompt_inner(session_id, text, files, skills, model, variant, agent, message_id)
             .await
-        {
-            Ok(Some(pending)) => {
-                drop(_operation);
-                spawn_after_auth(start, pending);
-                return Ok(());
-            }
-            Ok(None) => {}
-            Err(error) => {
-                self.sessions.fail_prompt(
-                    session_id,
-                    generation,
-                    turn_id,
-                    MessageError::unclassified(error.to_string()),
-                );
-                return Err(error);
-            }
-        }
-        let request_epoch = auth.epoch();
-        let pending = match process
-            .start_request_with_origin(
-                "session/prompt",
-                start.params.clone(),
-                Arc::clone(&self.request_origins),
-                session_id,
-                self.timeouts.request,
-            )
-            .await
-        {
-            Ok(pending) => pending,
-            Err(error) => {
-                let error = Self::client_error(error);
-                self.sessions.fail_prompt(
-                    session_id,
-                    generation,
-                    turn_id,
-                    MessageError::unclassified(error.to_string()),
-                );
-                return Err(error);
-            }
-        };
-        drop(_operation);
-        spawn_waiter(start, pending, request_epoch);
-        Ok(())
+            .map(|_| ())
     }
 
     async fn list_auth_requests(&self, directory: Option<&str>) -> BridgeResult<Vec<AuthRequest>> {
@@ -1597,11 +1674,7 @@ impl Backend for AcpClient {
 
     async fn current_model_selection(&self, session_id: &str, _directory: Option<&str>) -> Option<ModelInfo> {
         let options = self.config_options_for_session(session_id).await.ok()??;
-        let variant = options
-            .iter()
-            .find(|option| option.is_thought_level())
-            .and_then(|option| option.current_value.as_select())
-            .map(str::to_string);
+        let variant = thought_variant_from_options(&options);
         let option = options.into_iter().find(|option| option.is_model())?;
         let value = option.current_value.as_select()?;
         let mut model = crate::backend::parsing::parse_model(value)
@@ -1632,19 +1705,7 @@ impl Backend for AcpClient {
         let Some(options) = self.config_options_for_session(session_id).await? else {
             return Ok(None);
         };
-        let Some(option) = options.into_iter().find(|option| option.is_model()) else {
-            return Ok(None);
-        };
-        let Some(current) = option.current_value.as_select() else {
-            return Ok(None);
-        };
-        Ok(Some(
-            option
-                .choice(current)
-                .map(|choice| choice.name.clone())
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| current.to_string()),
-        ))
+        Ok(model_label_from_options(&options))
     }
 
     async fn list_agents(&self) -> Vec<AgentInfo> {

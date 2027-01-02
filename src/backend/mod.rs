@@ -497,6 +497,27 @@ pub trait Backend: ServerLifecycle + Send + Sync {
         message_id: Option<&str>,
     ) -> Result<()>;
 
+    /// Submit one prompt and return the agent-owned model display captured
+    /// under the same Session snapshot as the submit, when the client owns its
+    /// model surface as Session Config Options. The default delegates to
+    /// [`Self::prompt`] and reports no extra snapshot.
+    #[allow(clippy::too_many_arguments)] // the prompt axes, unchanged (#1602)
+    async fn prompt_with_model_footer(
+        &self,
+        session_id: &str,
+        text: &str,
+        files: &[PromptFile],
+        skills: &[PromptSkill],
+        model: Option<&ModelInfo>,
+        variant: Option<&str>,
+        agent: Option<&str>,
+        message_id: Option<&str>,
+    ) -> Result<Option<crate::backend::types::PromptModelFooter>> {
+        self.prompt(session_id, text, files, skills, model, variant, agent, message_id)
+            .await?;
+        Ok(None)
+    }
+
     /// Submit a **Supplement**: merge this message into the Turn already running
     /// on `session_id` instead of starting a second one, so the user can append
     /// context mid-run without `/stop`. The message is persisted and observed

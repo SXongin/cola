@@ -683,6 +683,98 @@ async fn current_model_selection_splits_colon_provider_prefix() {
 }
 
 #[tokio::test]
+async fn prompt_with_model_footer_snapshots_the_prompt_lock_model_and_variant() {
+    let updated = Value::Array(vec![
+        json!({
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "model-b",
+            "options": [
+                { "value": "model-a", "name": "Model A" },
+                { "value": "model-b", "name": "Model B" }
+            ]
+        }),
+        json!({
+            "id": "reasoning",
+            "name": "Reasoning",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "high",
+            "options": [
+                { "value": "low", "name": "Low" },
+                { "value": "high", "name": "High" }
+            ]
+        }),
+    ]);
+    let options = vec![
+        select_option(
+            "model",
+            "Model",
+            "model",
+            "model-a",
+            choices(&[("model-a", "Model A"), ("model-b", "Model B")]),
+        ),
+        select_option(
+            "reasoning",
+            "Reasoning",
+            "thought_level",
+            "low",
+            choices(&[("low", "Low"), ("high", "High")]),
+        ),
+    ];
+    let mut args = config_args(&options);
+    args.extend([
+        arg("--set-config-delay-ms"),
+        arg("300"),
+        arg("--config-set-result"),
+        updated.to_string(),
+    ]);
+    let fake = FakeAcpAgent::new();
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    let setter = {
+        let client = Arc::clone(&client);
+        let directory = directory.clone();
+        let session_id = session_id.clone();
+        tokio::spawn(async move {
+            client
+                .set_session_config_option(
+                    &session_id,
+                    "model",
+                    &SessionConfigOptionValue::Select("model-b".into()),
+                    Some(&directory),
+                )
+                .await
+        })
+    };
+    fake.wait_for_requests("session/set_config_option", 1).await;
+    let footer = client
+        .prompt_with_model_footer(
+            &session_id,
+            "hi",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_prompt_footer_snapshot"),
+        )
+        .await
+        .expect("prompt")
+        .expect("ACP footer snapshot");
+    setter
+        .await
+        .expect("set task")
+        .expect("set config")
+        .expect("updated options");
+    assert_eq!(footer.label, "Model B");
+    assert_eq!(footer.variant.as_deref(), Some("high"));
+}
+
+#[tokio::test]
 async fn status_command_reports_the_acp_model_config_option_current_value() {
     let options = vec![select_option(
         "model",

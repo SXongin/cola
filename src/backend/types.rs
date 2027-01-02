@@ -516,6 +516,15 @@ pub struct ModelInfo {
     pub variant: Option<String>,
 }
 
+/// The agent-owned model display label and thought-level variant captured under
+/// the same Session snapshot as a prompt submit (ACP model-category Session
+/// Config Options).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptModelFooter {
+    pub label: String,
+    pub variant: Option<String>,
+}
+
 pub use super::config_option::{
     SessionConfigOption, SessionConfigOptionChoice, SessionConfigOptionGroup, SessionConfigOptionKind,
     SessionConfigOptionValue,

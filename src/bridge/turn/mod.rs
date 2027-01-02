@@ -1099,14 +1099,9 @@ impl Turn {
         // every `/model` and `/think`. A durable V2 switch landing meanwhile is a
         // user action and governs the next turn; this turn keeps the snapshot above.
         drop(_switching);
-        if let Some(footer_variant) =
-            render::capture_config_footer_model(handles, &self.session_id, &self.directory).await
-        {
-            self.turn_variant = Some(footer_variant);
-        }
         let prompt_resp = handles
             .backend
-            .prompt(
+            .prompt_with_model_footer(
                 &self.session_id,
                 &platform_context::prompt_text_for(handles, &self.session_id, &self.text),
                 &self.files,
@@ -1121,6 +1116,10 @@ impl Turn {
                 Some(&self.cola_message_id),
             )
             .await;
+        if let Ok(Some(footer)) = &prompt_resp {
+            self.apply_prompt_model_footer(handles, footer).await;
+        }
+        let prompt_resp = prompt_resp.map(|_| ());
         platform_context::note(
             handles,
             &self.session_id,
