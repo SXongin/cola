@@ -1312,13 +1312,21 @@ impl AcpSession {
         }
     }
 
-    fn new_listed(id: String, wire_id: String, cwd: String, title: Option<String>, now_ms: i64) -> Self {
+    fn new_listed(
+        id: String,
+        wire_id: String,
+        cwd: String,
+        title: Option<String>,
+        listed_updated_ms: Option<i64>,
+    ) -> Self {
+        let now_ms = listed_updated_ms.unwrap_or_else(|| jiff::Timestamp::now().as_millisecond());
+        let title_updated_ms = title.as_ref().and(listed_updated_ms);
         Self {
             id,
             wire_id,
             cwd,
             title,
-            title_updated_ms: Some(now_ms),
+            title_updated_ms,
             generation: 0,
             created_ms: now_ms,
             updated_ms: now_ms,
