@@ -2190,6 +2190,68 @@ async fn session_info_update_ignores_an_older_title_timestamp() {
 }
 
 #[tokio::test]
+async fn unversioned_list_row_does_not_replace_a_newer_session_info_title() {
+    let fake = FakeAcpAgent::new();
+    let session_file = fake.dir().join("acp_sessions.json");
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project = project.to_string_lossy().into_owned();
+    let wire_id = "fixed-listed-title";
+    let args = vec![
+        arg("--fixed-session-id"),
+        arg(wire_id),
+        arg("--session-capability"),
+        arg("list"),
+        arg("--listed-session"),
+        json!({
+            "sessionId": wire_id,
+            "cwd": project,
+            "title": "旧列表标题"
+        })
+        .to_string(),
+        arg("--prompt-update"),
+        update(json!({
+            "sessionUpdate": "session_info_update",
+            "title": "新标题",
+            "updatedAt": "2026-06-02T08:00:00Z"
+        })),
+    ];
+    let client = persistent_client(&fake, &args, &session_file);
+    let session_id = create_session(&client, &project).await;
+    prompt(&client, &session_id, "hi", "msg_info_list_title").await;
+    wait_idle(&client, &session_id).await;
+    assert_eq!(
+        client
+            .session_info(&session_id, None)
+            .await
+            .expect("session info")
+            .title
+            .as_deref(),
+        Some("新标题")
+    );
+    client
+        .list_sessions(crate::backend::types::SessionListQuery::default())
+        .await
+        .expect("session/list refresh");
+    assert_eq!(
+        client
+            .session_info(&session_id, None)
+            .await
+            .expect("session info")
+            .title
+            .as_deref(),
+        Some("新标题"),
+        "an unversioned list row must not overwrite a timestamped title update"
+    );
+    let reopened = crate::acp::session::AcpSessionStore::open(session_file, "acp").expect("reopen");
+    assert_eq!(
+        reopened.session_info(&session_id).and_then(|info| info.title),
+        Some("新标题".to_string()),
+        "the newer title stays persisted across restart"
+    );
+}
+
+#[tokio::test]
 async fn session_info_update_persistence_failure_keeps_live_title_unchanged() {
     let fake = FakeAcpAgent::new();
     let session_file = fake.dir().join("acp_sessions.json");
