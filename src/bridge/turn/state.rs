@@ -6978,7 +6978,7 @@ mod tests {
         assert!(!text.contains("custom:deepseek"), "{text}");
     }
 
-    /// `apply_footer_model` always advances the model id, but an EMPTY provider    /// `apply_footer_model` always advances the model id, but an EMPTY provider
+    /// `apply_footer_model` always advances the model id, but an EMPTY provider
     /// (V1's decoder emits `""` for "none") or an absent variant leaves the last
     /// known fact in place — the footer never drops a provider/variant it had
     /// (ADR-0019, ADR-0044).

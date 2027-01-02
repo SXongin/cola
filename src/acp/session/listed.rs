@@ -47,7 +47,10 @@ fn next_listed_metadata(
         cwd
     };
     let (next_title, next_title_updated_ms) = match updated_ms {
-        Some(ms) if ms >= current_updated => (title.or_else(|| current_title.map(str::to_string)), Some(ms)),
+        Some(ms) if ms >= current_updated => match title {
+            Some(title) => (Some(title), Some(ms)),
+            None => (current_title.map(str::to_string), current_title_updated_ms),
+        },
         Some(_) => (current_title.map(str::to_string), current_title_updated_ms),
         None if current_title.is_some() => (current_title.map(str::to_string), current_title_updated_ms),
         None => (title, current_title_updated_ms),
@@ -103,11 +106,10 @@ impl ListedBatch<'_> {
             self.stage_existing(neutral, wire_id, cwd, title, updated_ms);
             return;
         }
-        let now = updated_ms.unwrap_or_else(|| jiff::Timestamp::now().as_millisecond());
         let neutral = allocate_neutral_in(&wire_id, self.generation, |candidate| {
             self.state.sessions.contains_key(candidate) || self.staged_new.contains_key(candidate)
         });
-        let session = AcpSession::new_listed(neutral.clone(), wire_id.clone(), cwd, title, now);
+        let session = AcpSession::new_listed(neutral.clone(), wire_id.clone(), cwd, title, updated_ms);
         self.persisted.insert(
             &self.store.client_id,
             &neutral,

@@ -1080,6 +1080,154 @@ fn listed_batch(rows: &[(&str, &str, Option<&str>, Option<i64>)]) -> Vec<ListedA
 }
 
 #[test]
+fn list_row_without_title_keeps_the_title_timestamp_for_an_older_title_update() {
+    let (_dir, path, store) = open_sidecar();
+    let t1 = "2026-06-01T08:00:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_millisecond();
+    let t2 = "2026-06-03T08:00:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_millisecond();
+    let neutral = store
+        .upsert_listed(
+            ListedAcpSession {
+                wire_id: "title-row".into(),
+                cwd: "/work".into(),
+                title: Some("A".into()),
+                updated_ms: Some(t1),
+            },
+            0,
+        )
+        .expect("initial list row")
+        .expect("listed session");
+    store
+        .upsert_listed(
+            ListedAcpSession {
+                wire_id: "title-row".into(),
+                cwd: "/work".into(),
+                title: None,
+                updated_ms: Some(t2),
+            },
+            0,
+        )
+        .expect("newer list row without title");
+    assert_eq!(
+        store.session_info(&neutral).and_then(|info| info.title),
+        Some("A".to_string()),
+        "a row without a title preserves the known title"
+    );
+    store.apply_update(
+        0,
+        &json!({
+            "sessionId": "title-row",
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "title": "B",
+                "updatedAt": "2026-06-02T08:00:00Z"
+            }
+        }),
+    );
+    assert_eq!(
+        store.session_info(&neutral).and_then(|info| info.title),
+        Some("B".to_string()),
+        "a newer title update is accepted even after a title-less list refresh"
+    );
+    drop(store);
+    let reopened = AcpSessionStore::open(path, "acp").expect("reopen store");
+    assert_eq!(
+        reopened.session_info(&neutral).and_then(|info| info.title),
+        Some("B".to_string()),
+        "the accepted title update is persisted"
+    );
+}
+
+#[test]
+fn titleless_new_list_row_accepts_an_earlier_title_update() {
+    let (_dir, path, store) = open_sidecar();
+    let t2 = "2026-06-03T08:00:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_millisecond();
+    let neutral = store
+        .upsert_listed(
+            ListedAcpSession {
+                wire_id: "fresh-title-row".into(),
+                cwd: "/work".into(),
+                title: None,
+                updated_ms: Some(t2),
+            },
+            0,
+        )
+        .expect("initial titleless list row")
+        .expect("listed session");
+    store.apply_update(
+        0,
+        &json!({
+            "sessionId": "fresh-title-row",
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "title": "B",
+                "updatedAt": "2026-06-02T08:00:00Z"
+            }
+        }),
+    );
+    assert_eq!(
+        store.session_info(&neutral).and_then(|info| info.title),
+        Some("B".to_string()),
+        "a titleless list row does not assert a title timestamp"
+    );
+    drop(store);
+    let reopened = AcpSessionStore::open(path, "acp").expect("reopen store");
+    assert_eq!(
+        reopened.session_info(&neutral).and_then(|info| info.title),
+        Some("B".to_string()),
+        "the title update is persisted"
+    );
+}
+
+#[test]
+fn unversioned_title_list_row_accepts_a_delayed_title_update() {
+    let (_dir, path, store) = open_sidecar();
+    let neutral = store
+        .upsert_listed(
+            ListedAcpSession {
+                wire_id: "unversioned-title-row".into(),
+                cwd: "/work".into(),
+                title: Some("A".into()),
+                updated_ms: None,
+            },
+            0,
+        )
+        .expect("initial unversioned list row")
+        .expect("listed session");
+    store.apply_update(
+        0,
+        &json!({
+            "sessionId": "unversioned-title-row",
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "title": "B",
+                "updatedAt": "2020-01-01T00:00:00Z"
+            }
+        }),
+    );
+    assert_eq!(
+        store.session_info(&neutral).and_then(|info| info.title),
+        Some("B".to_string()),
+        "an unversioned list title has no timestamp that can reject a delayed update"
+    );
+    drop(store);
+    let reopened = AcpSessionStore::open(path, "acp").expect("reopen store");
+    assert_eq!(
+        reopened.session_info(&neutral).and_then(|info| info.title),
+        Some("B".to_string()),
+        "the delayed title update is persisted"
+    );
+}
+
+#[test]
 fn upsert_listed_batch_persists_all_rows_once_and_skips_unchanged_writes() {
     let (_dir, path, store) = open_sidecar();
     let rows = listed_batch(&[
