@@ -1233,14 +1233,13 @@ impl Backend for AcpClient {
             let page: WireListedSessions = serde_json::from_value(result)
                 .map_err(|error| unsupported(&format!("ACP session/list result is malformed: {error}")))?;
             let (batch, next_cursor) = decode_listed_page(page)?;
-            let row_count = batch.len();
             let neutrals = self.sessions.upsert_listed_batch(batch, generation)?;
             let mut limit_reached = false;
-            for (index, neutral) in neutrals.into_iter().enumerate() {
-                let Some(neutral) = neutral else {
+            for (index, neutral) in neutrals.iter().enumerate() {
+                let Some(neutral) = neutral.as_deref() else {
                     continue;
                 };
-                let info = listed_session_info(&self.sessions, neutral)?;
+                let info = listed_session_info(&self.sessions, neutral.to_string())?;
                 if !query.matches(&info) {
                     continue;
                 }
@@ -1251,9 +1250,12 @@ impl Backend for AcpClient {
                 }
                 rows.push(info);
                 if query.limit.is_some_and(|limit| rows.len() >= limit) {
-                    if index + 1 < row_count || next_cursor.is_some() {
-                        truncated = true;
-                    }
+                    let more_matching = next_cursor.is_some()
+                        || neutrals[index + 1..].iter().flatten().any(|neutral| {
+                            listed_session_info(&self.sessions, neutral.clone())
+                                .is_ok_and(|info| query.matches(&info))
+                        });
+                    truncated = more_matching;
                     limit_reached = true;
                     break;
                 }
