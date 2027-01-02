@@ -624,6 +624,7 @@ impl AcpSessionStore {
             .cloned()
             .unwrap_or_else(|| PersistedAcpSession::from_session(session));
         record.title = Some(title.to_string());
+        record.title_updated_ms = Some(updated_ms);
         record.updated_ms = updated_ms;
         record.lost = session.lost.clone();
         let mut persisted = state.persisted.clone();
@@ -631,6 +632,7 @@ impl AcpSessionStore {
         self.persist_records(&persisted)?;
         if let Some(session) = state.sessions.get_mut(session_id) {
             session.title = Some(title.to_string());
+            session.title_updated_ms = Some(updated_ms);
             session.updated_ms = updated_ms;
             session.last_time_ms = session.last_time_ms.max(now_ms);
         }

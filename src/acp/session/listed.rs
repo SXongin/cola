@@ -27,6 +27,7 @@ struct StagedListedSession {
     cwd: String,
     title: Option<String>,
     updated_ms: i64,
+    title_updated_ms: Option<i64>,
 }
 
 /// Apply one listed row's display metadata to a session's current values.
@@ -37,22 +38,24 @@ fn next_listed_metadata(
     current_cwd: &str,
     current_title: Option<&str>,
     current_updated: i64,
-) -> (String, Option<String>, i64) {
+    current_title_updated_ms: Option<i64>,
+) -> (String, Option<String>, i64, Option<i64>) {
     let listed_is_current = updated_ms.is_none_or(|ms| ms >= current_updated);
     let next_cwd = if cwd.is_empty() || !listed_is_current {
         current_cwd.to_string()
     } else {
         cwd
     };
-    let next_title = if listed_is_current {
-        title.or_else(|| current_title.map(str::to_string))
-    } else {
-        current_title.map(str::to_string)
+    let (next_title, next_title_updated_ms) = match updated_ms {
+        Some(ms) if ms >= current_updated => (title.or_else(|| current_title.map(str::to_string)), Some(ms)),
+        Some(_) => (current_title.map(str::to_string), current_title_updated_ms),
+        None if current_title.is_some() => (current_title.map(str::to_string), current_title_updated_ms),
+        None => (title, current_title_updated_ms),
     };
     let next_updated = updated_ms
         .map(|ms| current_updated.max(ms))
         .unwrap_or(current_updated);
-    (next_cwd, next_title, next_updated)
+    (next_cwd, next_title, next_updated, next_title_updated_ms)
 }
 
 struct ListedBatch<'a> {
@@ -114,17 +117,31 @@ impl ListedBatch<'_> {
         self.push_success(wire_id, neutral);
     }
 
-    fn current_listed(&self, neutral: &str) -> Option<(String, Option<String>, i64)> {
+    fn current_listed(&self, neutral: &str) -> Option<(String, Option<String>, i64, Option<i64>)> {
         if let Some(session) = self.staged_new.get(neutral) {
-            return Some((session.cwd.clone(), session.title.clone(), session.updated_ms));
+            return Some((
+                session.cwd.clone(),
+                session.title.clone(),
+                session.updated_ms,
+                session.title_updated_ms,
+            ));
         }
         if let Some(update) = self.staged_updates.get(neutral) {
-            return Some((update.cwd.clone(), update.title.clone(), update.updated_ms));
+            return Some((
+                update.cwd.clone(),
+                update.title.clone(),
+                update.updated_ms,
+                update.title_updated_ms,
+            ));
         }
-        self.state
-            .sessions
-            .get(neutral)
-            .map(|session| (session.cwd.clone(), session.title.clone(), session.updated_ms))
+        self.state.sessions.get(neutral).map(|session| {
+            (
+                session.cwd.clone(),
+                session.title.clone(),
+                session.updated_ms,
+                session.title_updated_ms,
+            )
+        })
     }
 
     fn base_record(&self, neutral: &str, wire_id: &str) -> PersistedAcpSession {
@@ -158,29 +175,32 @@ impl ListedBatch<'_> {
         title: Option<String>,
         updated_ms: Option<i64>,
     ) {
-        let Some((current_cwd, current_title, current_updated)) = self.current_listed(&neutral) else {
+        let Some((current_cwd, current_title, current_updated, current_title_updated_ms)) =
+            self.current_listed(&neutral)
+        else {
             self.push_success(wire_id, neutral);
             return;
         };
-        let (next_cwd, next_title, next_updated) = next_listed_metadata(
+        let (next_cwd, next_title, next_updated, next_title_updated_ms) = next_listed_metadata(
             cwd,
             title,
             updated_ms,
             &current_cwd,
             current_title.as_deref(),
             current_updated,
+            current_title_updated_ms,
         );
         let mut record = self.base_record(&neutral, &wire_id);
         record.cwd = next_cwd.clone();
         record.title = next_title.clone();
-        record.title_updated_ms = Some(next_updated);
+        record.title_updated_ms = next_title_updated_ms;
         record.updated_ms = next_updated;
         record.lost = None;
         self.persisted.insert(&self.store.client_id, &neutral, record);
         if let Some(session) = self.staged_new.get_mut(&neutral) {
             session.cwd = next_cwd;
             session.title = next_title;
-            session.title_updated_ms = Some(next_updated);
+            session.title_updated_ms = next_title_updated_ms;
             session.updated_ms = next_updated;
             session.last_time_ms = session.last_time_ms.max(next_updated);
         } else {
@@ -190,6 +210,7 @@ impl ListedBatch<'_> {
                     cwd: next_cwd,
                     title: next_title,
                     updated_ms: next_updated,
+                    title_updated_ms: next_title_updated_ms,
                 },
             );
         }
@@ -207,7 +228,7 @@ impl ListedBatch<'_> {
             if let Some(session) = self.state.sessions.get_mut(&neutral) {
                 session.cwd = update.cwd;
                 session.title = update.title;
-                session.title_updated_ms = Some(update.updated_ms);
+                session.title_updated_ms = update.title_updated_ms;
                 session.updated_ms = update.updated_ms;
                 session.last_time_ms = session.last_time_ms.max(update.updated_ms);
             }
