@@ -431,6 +431,10 @@ mod platform {
     use rustix::fs::{CWD, Mode, OFlags};
     use std::os::unix::fs::MetadataExt;
 
+    /// macOS rejects `O_NOFOLLOW` combined with `O_NOFOLLOW_ANY` with `EINVAL`;
+    /// `O_NOFOLLOW_ANY` already rejects a symlink at the final component.
+    const PATH_NOFOLLOW: OFlags = OFlags::NOFOLLOW_ANY;
+
     pub(crate) struct VerifiedDir {
         dir: File,
     }
@@ -445,7 +449,7 @@ mod platform {
                 rustix::fs::openat(
                     &root,
                     &relative,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW_ANY,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | PATH_NOFOLLOW,
                     Mode::empty(),
                 )
                 .map_err(|error| format!("could not open directory `{}`: {error}", path.display()))?
@@ -477,7 +481,7 @@ mod platform {
         let fd = rustix::fs::openat(
             &root,
             &relative,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NOFOLLOW_ANY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            OFlags::RDONLY | PATH_NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(|error| format!("could not open `{}`: {error}", path.display()))?;
@@ -495,8 +499,7 @@ mod platform {
             ));
         }
         super::verify_open_file(anchor, path, &file, false)?;
-        let read_flags =
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NOFOLLOW_ANY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let read_flags = OFlags::RDONLY | PATH_NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let (content, file) = if line.is_none() && limit.is_none() {
             let mut content = String::new();
             let mut file = file;
@@ -548,8 +551,7 @@ mod platform {
         } else {
             parent_relative.join(&temp_name)
         };
-        let read_flags =
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NOFOLLOW_ANY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let read_flags = OFlags::RDONLY | PATH_NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         if let Err(error) = verify_opened_at_root(root, &temp_relative, &temp, read_flags, path) {
             let _ = rustix::fs::unlinkat(parent_fd, &temp_name, rustix::fs::AtFlags::empty());
             return Err(error);
@@ -569,7 +571,7 @@ mod platform {
         let parent_fd = rustix::fs::openat(
             &root,
             parent_arg,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW_ANY | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::DIRECTORY | PATH_NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(|error| format!("could not open parent of `{}`: {error}", path.display()))?;
@@ -661,9 +663,9 @@ mod platform {
         let root = open_anchor(anchor)?;
         let relative = relative_to_anchor(anchor, path)?;
         let flags = if writable {
-            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NOFOLLOW_ANY | OFlags::NONBLOCK | OFlags::CLOEXEC
+            OFlags::WRONLY | PATH_NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
         } else {
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NOFOLLOW_ANY | OFlags::NONBLOCK | OFlags::CLOEXEC
+            OFlags::RDONLY | PATH_NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
         };
         verify_opened_at_root(&root, &relative, file, flags, path)
     }
@@ -686,7 +688,7 @@ mod platform {
         rustix::fs::openat(
             &root,
             &relative,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW_ANY,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | PATH_NOFOLLOW,
             Mode::empty(),
         )
         .map_err(|error| format!("could not open anchor `{}`: {error}", anchor.display()))
@@ -948,7 +950,9 @@ mod platform {
         if !meta.is_file() {
             return Err(format!("`{}` is not a regular file", path.display()));
         }
-        if matches!(meta.number_of_links(), Some(links) if links > 1) {
+        let info = winapi_util::file::information(file)
+            .map_err(|error| format!("could not inspect `{}`: {error}", path.display()))?;
+        if info.number_of_links() > 1 {
             return Err(format!(
                 "`{}` has multiple hard links and cannot be confined to the root set",
                 path.display()
