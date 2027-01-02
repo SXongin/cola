@@ -1177,7 +1177,8 @@ fn posix_background_agent_settings(
     let wrapper_pid_path = fake.dir().join("wrapper.pid");
     let quoted_executable = format!("'{}'", executable.replace('\'', "'\\''"));
     let quoted_pid = format!("'{}'", wrapper_pid_path.to_string_lossy().replace('\'', "'\\''"));
-    let script = format!("#!/bin/sh\necho $$ > {quoted_pid}\n{quoted_executable} \"$@\" <&0 &\n");
+    let script =
+        format!("#!/bin/sh\necho $$ > {quoted_pid}\nexec 3<&0\n{quoted_executable} \"$@\" <&3 3<&- &\n");
     std::fs::write(&script_path, script).expect("write background wrapper script");
     let mut permissions = std::fs::metadata(&script_path)
         .expect("wrapper metadata")
